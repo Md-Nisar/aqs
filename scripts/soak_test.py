@@ -6,10 +6,11 @@ tests cannot show: memory, open files and storage that keep growing, and stuck w
   scripts/soak_test.py --hours 1 --chaos-minutes 5      # also kills and freezes services
 
 Runs in its own Compose project (aqs-soak) and removes it afterwards. Retention is set to
-minutes, so that clean-up has to keep pace. Every answer is checked. Growth is judged from 45
-minutes on. Run it as root to see open files and exact memory. Prints a sample a minute,
-also to --samples, and exits with 1 if something is wrong. Memory is judged only without
-chaos, because a restarted process starts from nothing.
+minutes, so that clean-up has to keep pace. Every answer is checked, and at the end that no
+stored object was forgotten. Growth is judged from 45 minutes on. Run it as root to see open
+files and exact memory. Prints a sample a minute, also to --samples, and exits with 1 if
+something is wrong. Memory is judged only without chaos, because a restarted process starts
+from nothing.
 """
 import argparse, collections, json, os, pathlib, random, statistics, subprocess, sys, tempfile, threading, time
 import urllib.error, urllib.request
@@ -261,6 +262,17 @@ def sample():
     return row | {"database MB": float(size), "queries": int(queries), "late": int(late), "stuck": int(opened)}
 
 
+def strays():
+    """Stored objects that the database does not know, so that nothing will ever delete them."""
+    known = set(sql("SELECT object_key FROM dataset_files UNION SELECT object_key FROM dataset_uploads"
+                    " UNION SELECT object_key FROM object_deletions UNION SELECT c.prefix || '/q/' || r.query_id || '/'"
+                    " FROM query_results r JOIN storage_connections c USING (project_id) WHERE r.manifest_key IS NOT NULL").splitlines())
+    stored = dc("exec", "-T", "storage", "find", "/data/aqs", "-name", "xl.meta", check=False).splitlines()
+    expect(stored, "cannot list the stored objects")
+    keys = [f.removeprefix("/data/aqs/").removesuffix("/xl.meta") for f in stored]
+    return [k for k in keys if k not in known and not any(k[: i + 1] in known for i, c in enumerate(k) if c == "/")], len(keys)
+
+
 def judge(samples):
     """Compares the second quarter of the run with the last. The first is for warming up."""
     n = len(samples)
@@ -307,10 +319,14 @@ try:
     stop.set()
     [c.join(180) for c in clients]
     problems += [f"client {c.n} hangs" for c in clients if c.is_alive()]
-    time.sleep(90)  # longer than any query may take now, and several clean-up runs
+    time.sleep(90)  # longer than any query may take now, and than write_grace_secs with a clean-up run
     last = sample()
     if last["stuck"] or last["late"]:
         problems.append(f"at the end: {last}")
+    unknown, stored = strays()
+    print(f"\n{len(unknown)} of {stored} stored objects are unknown to the database")
+    if unknown:
+        problems.append(f"{len(unknown)} stray objects, such as {unknown[:3]}")
     judge(samples)
     print("\n| Step | ok | disturbed | failed |\n| --- | --- | --- | --- |")
     for step in sorted({k[0] for k in outcomes}):

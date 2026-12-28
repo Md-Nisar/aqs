@@ -17,12 +17,15 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
 use uuid::Uuid;
 
 pub fn env(name: &str, default: &str) -> String {
@@ -70,6 +73,61 @@ impl Link {
     }
     pub fn restore(&self) {
         self.up.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A forwarder that keeps every `PUT` until its sender is gone and `release` is called: the
+/// store has received a write but not finished it when the server dies.
+pub struct SlowWrites {
+    pub addr: String,
+    pub held: Arc<AtomicUsize>,
+    release: Arc<AtomicBool>,
+}
+
+impl SlowWrites {
+    pub async fn to(target: String) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (held, release) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let (h, r) = (held.clone(), release.clone());
+        tokio::spawn(async move {
+            while let Ok((a, _)) = listener.accept().await {
+                tokio::spawn(Self::forward(a, target.clone(), h.clone(), r.clone()));
+            }
+        });
+        Self { addr, held, release }
+    }
+
+    async fn forward(a: TcpStream, target: String, held: Arc<AtomicUsize>, release: Arc<AtomicBool>) {
+        let Ok(b) = TcpStream::connect(target).await else { return };
+        let ((mut from, mut to), (mut answer, mut store)) = (a.into_split(), b.into_split());
+        let answers = tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut answer, &mut to).await;
+            // The sender is gone; wait for the answer all the same.
+            let _ = tokio::io::copy(&mut answer, &mut tokio::io::sink()).await;
+        });
+        let mut buf = vec![0; 64 << 10];
+        while let Ok(n @ 1..) = from.read(&mut buf).await {
+            if buf.starts_with(b"PUT ") && !release.load(Ordering::SeqCst) {
+                let mut request = buf[..n].to_vec();
+                held.fetch_add(1, Ordering::SeqCst);
+                let _ = from.read_to_end(&mut request).await;
+                while !release.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let _ = store.write_all(&request).await;
+                break;
+            }
+            if store.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+        }
+        // Closing at once could make the store drop the request.
+        let _ = tokio::time::timeout(Duration::from_secs(5), answers).await;
+    }
+
+    pub fn release(&self) {
+        self.release.store(true, Ordering::SeqCst);
     }
 }
 
@@ -147,6 +205,7 @@ impl Stack {
             set("AQS_STORAGE__ALLOW_HTTP", "true".into()),
             set("AQS_SECRETS__MASTER_KEY", "ab".repeat(32)),
             set("AQS_RETENTION__SWEEP_EVERY_SECS", "1".into()),
+            set("AQS_RETENTION__WRITE_GRACE_SECS", "3".into()),
             set("AQS_LOG", env("AQS_LOG", "warn")),
         ];
         envs.extend(settings.iter().map(|(k, v)| set(k, (*v).into())));

@@ -75,6 +75,35 @@ async fn repeated_server_crashes_leave_nothing_open() {
     s.assert_no_stray_objects(&a).await;
 }
 
+async fn wait(what: &str, done: impl AsyncFn() -> bool) {
+    let until = Instant::now() + Duration::from_secs(15);
+    while !done().await {
+        assert!(Instant::now() < until, "{what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The store finishes a write of the crashed server after the next one has cleaned up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_that_outlives_its_server_is_cleaned_up() {
+    let store = env("AQS_TEST_S3", "http://127.0.0.1:19000");
+    let slow = SlowWrites::to(store.trim_start_matches("http://").to_owned()).await;
+    let endpoint = format!("http://{}", slow.addr);
+    let settings = [("AQS_RESULTS__INLINE_BYTES", "1000"), ("AQS_STORAGE__ENDPOINT", endpoint.as_str())];
+    let mut s = Stack::with(1, &settings).await;
+    let a = s.project("a").await;
+    let id = a.submit("SELECT range, md5(range::VARCHAR) FROM range(60000)").await;
+    wait("write started", async || slow.held.load(std::sync::atomic::Ordering::SeqCst) > 0).await;
+    s.server.take().unwrap().crash();
+    s.start_server();
+    s.wait_ready().await;
+    assert_eq!(a.wait_final(&id).await["error"]["code"], "SERVER_RESTARTED");
+    tokio::time::sleep(Duration::from_millis(1200)).await; // at least one clean-up run
+    slow.release();
+    wait("write finished", async || !s.objects(&a).await.is_empty()).await;
+    s.assert_no_stray_objects(&a).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_worker_fails_only_its_query() {
     let mut s = Stack::start(2).await;

@@ -226,7 +226,7 @@ pub async fn upload(
         let stored = match app.objects.put_stream(&key, body, cfg.max_file_bytes, idle).await {
             Ok(s) => s,
             Err(e) => {
-                let _ = app.db.abandon_objects(std::slice::from_ref(&key)).await;
+                let _ = app.db.abandon_objects(std::slice::from_ref(&key), app.cfg.retention.write_grace()).await;
                 return Err(e.into());
             }
         };

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE object_deletions SET delete_after = $2 WHERE object_key = ANY($1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ba02039a2748a47656a8e1336ae9a937e882d674fd6847704efbfa7d81a11f79"
+}

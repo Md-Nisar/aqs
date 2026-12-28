@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 pub async fn recover(app: &App) -> anyhow::Result<()> {
     let versions = app.db.recover_versions(&[], time::Duration::ZERO).await?;
-    let (failed, queued) = app.db.recover_queries().await?;
+    let (failed, queued) = app.db.recover_queries(app.cfg.retention.write_grace()).await?;
     let mut limits = HashMap::new();
     let mut resumed = 0;
     for q in queued {
@@ -93,7 +93,7 @@ async fn sweep(app: &App) {
 }
 
 async fn fail_orphans(app: &App, known: &[Uuid]) -> StoreResult<()> {
-    let orphans = app.db.fail_orphans(known).await?;
+    let orphans = app.db.fail_orphans(known, app.cfg.retention.write_grace()).await?;
     if orphans > 0 {
         counter!("aqs_orphaned_queries_total").increment(orphans);
         tracing::error!(orphans, "unfinished queries without a task were failed");

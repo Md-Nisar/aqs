@@ -174,7 +174,7 @@ impl Db {
 
     /// Fails unfinished queries that no task is working on. `known` lists the ones that
     /// are; recent rows are left alone because their task may just be starting.
-    pub async fn fail_orphans(&self, known: &[Uuid]) -> StoreResult<u64> {
+    pub async fn fail_orphans(&self, known: &[Uuid], write_grace: time::Duration) -> StoreResult<u64> {
         let mut tx = self.begin(Scope::System).await?;
         let error = AqsError::new(ErrorCode::ServerRestarted, "the server lost track of the query");
         let n = sqlx::query_scalar!(
@@ -185,14 +185,15 @@ impl Db {
                RETURNING id, project_id, attempt),
              objects AS (
                INSERT INTO object_deletions (object_key, delete_after)
-               SELECT c.prefix || '/q/' || lost.id || '/', now()
+               SELECT c.prefix || '/q/' || lost.id || '/', $4
                FROM lost JOIN storage_connections c ON c.project_id = lost.project_id AND c.provider = 'managed'
                WHERE lost.attempt > 0
                ON CONFLICT DO NOTHING)
              SELECT count(*) AS "n!" FROM lost"#,
             known,
             error.code.as_str(),
-            error.message
+            error.message,
+            OffsetDateTime::now_utc() + write_grace
         )
         .fetch_one(&mut *tx)
         .await?;
@@ -201,18 +202,27 @@ impl Db {
     }
 
     /// Queues the objects of an attempt for deletion, unless its result was saved after all
-    /// and only the answer of the database got lost.
-    pub async fn discard_attempt(&self, query: Uuid, attempt: i32, prefix: &str) -> StoreResult<()> {
+    /// and only the answer of the database got lost. Like every deletion of something
+    /// unfinished it waits for `write_grace`: the store may still be busy with a write whose
+    /// sender gave up or died, and would create the object after its deletion.
+    pub async fn discard_attempt(
+        &self,
+        query: Uuid,
+        attempt: i32,
+        prefix: &str,
+        write_grace: time::Duration,
+    ) -> StoreResult<()> {
         let mut tx = self.begin(Scope::System).await?;
         sqlx::query!(
             "INSERT INTO object_deletions (object_key, delete_after)
-             SELECT $1, now() WHERE NOT EXISTS (SELECT 1 FROM queries
+             SELECT $1, $5 WHERE NOT EXISTS (SELECT 1 FROM queries
                WHERE id = $2 AND created_at = $3 AND attempt = $4 AND state IN ('FINALIZING', 'SUCCEEDED'))
              ON CONFLICT DO NOTHING",
             prefix,
             query,
             aqs_core::id::created_at(query),
-            attempt
+            attempt,
+            OffsetDateTime::now_utc() + write_grace
         )
         .execute(&mut *tx)
         .await?;
@@ -237,10 +247,11 @@ impl Db {
         Ok(())
     }
 
-    /// Deletes planned objects now. Claimed ones are no longer planned and stay.
-    pub async fn abandon_objects(&self, keys: &[String]) -> StoreResult<()> {
+    /// Deletes planned objects after `write_grace`. Claimed ones are no longer planned and stay.
+    pub async fn abandon_objects(&self, keys: &[String], write_grace: time::Duration) -> StoreResult<()> {
         let mut tx = self.begin(Scope::System).await?;
-        sqlx::query!("UPDATE object_deletions SET delete_after = now() WHERE object_key = ANY($1)", keys)
+        let at = OffsetDateTime::now_utc() + write_grace;
+        sqlx::query!("UPDATE object_deletions SET delete_after = $2 WHERE object_key = ANY($1)", keys, at)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;

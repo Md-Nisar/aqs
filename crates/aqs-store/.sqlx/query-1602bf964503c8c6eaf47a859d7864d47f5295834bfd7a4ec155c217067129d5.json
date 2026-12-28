@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH lost AS (\n               UPDATE queries SET\n                 state = CASE WHEN cancel_requested_at IS NULL THEN 'FAILED' ELSE 'CANCELLED' END,\n                 error_code = CASE WHEN cancel_requested_at IS NULL THEN $1 ELSE 'QUERY_CANCELLED' END,\n                 error_message = CASE WHEN cancel_requested_at IS NULL THEN $2 ELSE 'cancelled' END,\n                 retryable = cancel_requested_at IS NULL, finished_at = now()\n               WHERE state IN ('RUNNING', 'FINALIZING') RETURNING id, project_id),\n             objects AS (\n               INSERT INTO object_deletions (object_key, delete_after)\n               SELECT c.prefix || '/q/' || lost.id || '/', $3\n               FROM lost JOIN storage_connections c ON c.project_id = lost.project_id AND c.provider = 'managed'\n               ON CONFLICT DO NOTHING)\n             SELECT count(*) AS \"n!\" FROM lost",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1602bf964503c8c6eaf47a859d7864d47f5295834bfd7a4ec155c217067129d5"
+}

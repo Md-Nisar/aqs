@@ -458,7 +458,7 @@ impl Db {
 
     /// Start-up recovery: whatever was running is failed as retryable, and the queries
     /// still queued are returned in submission order.
-    pub async fn recover_queries(&self) -> StoreResult<(u64, Vec<QueryRow>)> {
+    pub async fn recover_queries(&self, write_grace: time::Duration) -> StoreResult<(u64, Vec<QueryRow>)> {
         let mut tx = self.begin(Scope::System).await?;
         let error = AqsError::new(ErrorCode::ServerRestarted, "the server restarted while the query was running");
         let failed = sqlx::query_scalar!(
@@ -471,12 +471,13 @@ impl Db {
                WHERE state IN ('RUNNING', 'FINALIZING') RETURNING id, project_id),
              objects AS (
                INSERT INTO object_deletions (object_key, delete_after)
-               SELECT c.prefix || '/q/' || lost.id || '/', now()
+               SELECT c.prefix || '/q/' || lost.id || '/', $3
                FROM lost JOIN storage_connections c ON c.project_id = lost.project_id AND c.provider = 'managed'
                ON CONFLICT DO NOTHING)
              SELECT count(*) AS "n!" FROM lost"#,
             error.code.as_str(),
-            error.message
+            error.message,
+            OffsetDateTime::now_utc() + write_grace
         )
         .fetch_one(&mut *tx)
         .await? as u64;

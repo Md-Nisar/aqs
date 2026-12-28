@@ -211,7 +211,7 @@ async fn audit_and_usage_are_append_only_and_versions_are_frozen() {
     assert_eq!(code(db.finish_version(p, v4.id, &missing).await), ErrorCode::Conflict);
     db.plan_objects(&["y".into()], Duration::hours(1)).await.unwrap();
     db.finish_version(p, v4.id, &missing).await.unwrap();
-    db.abandon_objects(&["y".into()]).await.unwrap();
+    db.abandon_objects(&["y".into()], time::Duration::ZERO).await.unwrap();
     assert!(!db.due_deletions().await.unwrap().contains(&"y".into()), "claimed objects stay");
 }
 
@@ -269,7 +269,7 @@ async fn idempotency_and_recovery() {
         db.start_query(p, r.id, Uuid::new_v4()).await.unwrap().unwrap();
     }
     db.request_cancel(p, cancelling.id).await.unwrap();
-    let (failed, queued) = db.recover_queries().await.unwrap();
+    let (failed, queued) = db.recover_queries(time::Duration::ZERO).await.unwrap();
     assert_eq!((failed, queued.len()), (2, 1));
     let row = db.query(p, running.id).await.unwrap();
     assert_eq!(
@@ -291,8 +291,8 @@ async fn idempotency_and_recovery() {
     for _ in 0..2 {
         assert!(db.complete_query(p, q.id, 1, &result(), &[]).await.unwrap());
     }
-    db.discard_attempt(q.id, 1, "kept/").await.unwrap();
-    db.discard_attempt(running.id, 1, "lost/").await.unwrap();
+    db.discard_attempt(q.id, 1, "kept/", time::Duration::ZERO).await.unwrap();
+    db.discard_attempt(running.id, 1, "lost/", time::Duration::ZERO).await.unwrap();
     let due = db.due_deletions().await.unwrap();
     assert!(due.contains(&"lost/".into()) && !due.contains(&"kept/".into()), "{due:?}");
     assert!(due.iter().any(|k| k.ends_with(&format!("/q/{}/", cancelling.id))), "recovery discards objects: {due:?}");

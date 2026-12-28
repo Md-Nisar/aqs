@@ -16,6 +16,7 @@ The server reads a TOML file (`--config` or `AQS_CONFIG`), then environment vari
 | `AQS_TRUST_FORWARDED_FOR` | `false` | Set to `true` only behind your own proxy, so that the audit log has client addresses |
 | `AQS_RESULTS__TTL_SECS` | 86400 | Life of results |
 | `AQS_RETENTION__SQL_TEXT_SECS` | 2592000 | Life of encrypted SQL text |
+| `AQS_RETENTION__WRITE_GRACE_SECS` | 60 | Wait before the objects of a failed query or upload are deleted. The store may still be finishing a write that was cut off |
 | `AQS_UPLOADS__MAX_FILE_BYTES` | 10 GB | Per file |
 | `AQS_UPLOADS__MAX_CONCURRENT`, `__MAX_CONCURRENT_PER_PROJECT` | 32, 8 | Open uploads. Each holds up to 24 MB in memory. Others wait 5 s, then get `429` |
 | `AQS_UPLOADS__IDLE_TIMEOUT_SECS` | 30 | Ends an upload that sends nothing |

@@ -96,7 +96,7 @@ pub async fn run(app: &App, job: IngestJob, slot: Slot) {
         Err(e) => fail(app, &job, &e).await,
     }
     // Nothing is left to abandon after a success.
-    if let Err(e) = app.db.abandon_objects(&converted).await {
+    if let Err(e) = app.db.abandon_objects(&converted, app.cfg.retention.write_grace()).await {
         tracing::warn!(error = %e, version = %job.version.id, "converted files stay until their planned deletion");
     }
     app.usage(Usage {

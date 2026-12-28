@@ -254,7 +254,7 @@ async fn run_query(app: &App, project: Uuid, id: Uuid, slot: Slot) {
         Err((error, partial)) => {
             end(app, &q, attempt, &error).await;
             if let Some(prefix) = partial
-                && let Err(e) = app.db.discard_attempt(id, attempt, &prefix).await
+                && let Err(e) = app.db.discard_attempt(id, attempt, &prefix, app.cfg.retention.write_grace()).await
             {
                 tracing::warn!(error = %e, prefix, "partial result left for the bucket lifecycle rule");
             }

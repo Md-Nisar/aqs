@@ -86,7 +86,16 @@ pub struct RetentionConfig {
     pub idempotency_secs: u64,
     /// Time between deleting a dataset and deleting its objects.
     pub dataset_grace_secs: u64,
+    /// How long the store may take to finish a write that was cut off. Unfinished objects
+    /// are deleted after that.
+    pub write_grace_secs: u64,
     pub sweep_every_secs: u64,
+}
+
+impl RetentionConfig {
+    pub fn write_grace(&self) -> time::Duration {
+        time::Duration::seconds(self.write_grace_secs as i64)
+    }
 }
 
 impl Default for ServerConfig {
@@ -159,6 +168,7 @@ impl Default for RetentionConfig {
             sql_text_secs: 30 * 24 * 3600,
             idempotency_secs: 24 * 3600,
             dataset_grace_secs: 2 * 3600,
+            write_grace_secs: 60,
             sweep_every_secs: 60,
         }
     }

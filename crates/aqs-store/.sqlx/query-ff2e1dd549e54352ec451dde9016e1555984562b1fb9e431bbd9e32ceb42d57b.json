@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO object_deletions (object_key, delete_after)\n             SELECT $1, $5 WHERE NOT EXISTS (SELECT 1 FROM queries\n               WHERE id = $2 AND created_at = $3 AND attempt = $4 AND state IN ('FINALIZING', 'SUCCEEDED'))\n             ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Timestamptz",
+        "Int4",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ff2e1dd549e54352ec451dde9016e1555984562b1fb9e431bbd9e32ceb42d57b"
+}

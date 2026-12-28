@@ -24,7 +24,7 @@ The server is trusted; SQL is not. Everything that touches customer SQL or custo
 
 Every change of state is one conditional update on the current state and attempt number. A late message changes nothing, and repeating a change is harmless, because the answer to a commit can get lost.
 
-**Clean-up knows every object before it is written.** The key of a dataset file is first saved as due for deletion, and the metadata that refers to it cancels that. Result objects share a prefix per query, which is deleted unless the query succeeds.
+**Clean-up knows every object before it is written.** The key of a dataset file is first saved as due for deletion, and the metadata that refers to it cancels that. Result objects share a prefix per query, which is deleted unless the query succeeds. Unfinished objects are deleted a minute late (`write_grace_secs`), because the store may still complete a write whose sender is gone.
 
 **Stopping** is one path for cancels, deadlines and size limits: interrupt every 50 ms, then after 2 seconds the guard kills the engine.
 
