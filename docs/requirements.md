@@ -66,7 +66,7 @@ Left out, as the review says: result cache, JSON as a source format, exports, ex
 - **One server.** Upgrades and host failures mean downtime.
 - **Not tested on AWS S3.** All tests use RustFS. Only settings should differ.
 - **Object stores outside the host need an outbound proxy** for the worker network. It is described in the operations guide, not shipped.
-- **No full 6-hour soak test yet.** `scripts/soak_test.py` is ready for it, but has only run for minutes. Random SQL, damaged files and damaged messages are tested in CI, nightly with a new seed.
+- **No soak test longer than 6 hours.** A very slow leak would not show in the [measured run](operations.md#soak-test). Random SQL, damaged files and damaged messages are tested in CI, nightly with a new seed.
 - **Each commit of a dataset checks all its files again,** so appending to a version with thousands of files gets slower.
 - **Replaced dataset versions are kept** until the dataset is deleted, so storage grows with every `replace`.
 - **`UHUGEINT` and `TIMETZ` results are refused** unless cast to `VARCHAR`, because Arrow cannot hold them exactly.

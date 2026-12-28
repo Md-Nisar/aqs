@@ -107,3 +107,20 @@ One host means planned downtime and no failover. Say so in the service agreement
 | 16 | 106.4 | 150 | 175 | 186 |
 
 Past one client per worker, more clients only wait longer. The data is small and warm, so this shows overhead and queueing, not scan speed. Measure with your own data before you promise numbers.
+
+## Soak test
+
+`scripts/soak_test.py` runs the Compose deployment under mixed load for hours, checks every answer, and compares memory, open files and storage between the second and the last quarter of the run. `--chaos-minutes` also kills, freezes and restarts services.
+
+Six hours without injected failures, on 28 December 2026: 4 clients, 3 workers of 768 MB, 4 cores. All 192,330 steps were right, the logs had no errors, no query was stuck and no deletion was late.
+
+| Median | Second quarter | Last quarter |
+| --- | --- | --- |
+| Server memory | 764 MB | 719 MB |
+| PostgreSQL memory | 206 MB | 214 MB |
+| Storage memory | 411 MB | 406 MB |
+| Memory of all workers | 318 MB | 211 MB |
+| Stored objects | 1,993 MB | 1,922 MB |
+| Database | 133 MB | 298 MB |
+
+The database grows with the history of queries, here by about 55 MB an hour at 31,000 queries an hour.

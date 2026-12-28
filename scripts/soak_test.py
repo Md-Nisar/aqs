@@ -223,8 +223,10 @@ def chaos():
                ("freeze storage", lambda: frozen("storage")), ("restart storage", lambda: dc("restart", "storage")),
                ("restart PostgreSQL", lambda: dc("restart", "postgres"))]
     global disturbed_until
+    todo = []
     while not stop.wait(args.chaos_minutes * 60):
-        name, action = r.choice(actions)
+        todo = todo or r.sample(actions, len(actions))  # each once before any comes again
+        name, action = todo.pop()
         print(f"{time.strftime('%H:%M:%S')} chaos: {name}", flush=True)
         disturbed_until = float("inf")
         action()
@@ -250,7 +252,8 @@ def sample():
         # Workers replace their engine all the time, so they are watched as a group.
         row[f"{c['Service']} MB"] = row.get(f"{c['Service']} MB", 0) + rss
         row[f"{c['Service']} files"] = row.get(f"{c['Service']} files", 0) + files
-    row["objects MB"] = int(dc("exec", "-T", "storage", "du", "-sk", "/data").split()[0]) / 1024
+    # du complains about files that are deleted while it counts, but still prints the total.
+    row["objects MB"] = int(dc("exec", "-T", "storage", "du", "-sk", "/data", check=False).split()[0]) / 1024
     size, queries, late, opened = sql("SELECT pg_database_size('aqs') / 1048576.0, (SELECT count(*) FROM queries),"
                              " (SELECT count(*) FROM query_results WHERE purged_at IS NULL AND expires_at < now() - interval '2 minutes')"
                              " + (SELECT count(*) FROM object_deletions WHERE delete_after < now() - interval '2 minutes'),"
