@@ -14,7 +14,7 @@ aqs-core = { path = "crates/aqs-core" }
 aqs-protocol = { path = "crates/aqs-protocol" }
 aqs-server = { path = "crates/aqs-server" }
 aqs-store = { path = "crates/aqs-store" }
-aqs-worker = { path = "crates/aqs-worker" }
+aqs-worker = { path = "crates/aqs-worker", default-features = false }
 
 anyhow = "1"
 arrow = { version = "60", default-features = false, features = ["ipc", "ipc_compression", "json", "chrono-tz"] }
@@ -26,6 +26,7 @@ serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
+utoipa = { version = "6", features = ["uuid", "time"] }
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 
 # DuckDB is always optimised, even in dev builds: a debug engine is unusable.

@@ -126,3 +126,54 @@ impl Db {
         Ok(stranded.len())
     }
 }
+
+/// Repairs. These find rows whose owner in this process is gone.
+impl Db {
+    /// `QUEUED` to `TIMED_OUT` for a query that waited too long.
+    pub async fn time_out_queued(&self, id: Uuid, error: &AqsError) -> StoreResult<bool> {
+        let mut tx = self.begin(Scope::System).await?;
+        let n = sqlx::query!(
+            "UPDATE queries SET state = 'TIMED_OUT', error_code = $3, error_message = $4, finished_at = now()
+             WHERE id = $1 AND created_at = $2 AND state = 'QUEUED'",
+            id,
+            aqs_core::id::created_at(id),
+            error.code.as_str(),
+            error.message
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(n == 1)
+    }
+
+    /// Fails unfinished queries that no task is working on. `known` lists the ones that
+    /// are; recent rows are left alone because their task may just be starting.
+    pub async fn fail_orphans(&self, known: &[Uuid]) -> StoreResult<u64> {
+        let mut tx = self.begin(Scope::System).await?;
+        let error = AqsError::new(ErrorCode::ServerRestarted, "the server lost track of the query");
+        let n = sqlx::query!(
+            "UPDATE queries SET state = 'FAILED', error_code = $2, error_message = $3, retryable = true, finished_at = now()
+             WHERE state IN ('QUEUED', 'RUNNING', 'FINALIZING') AND created_at < now() - interval '15 seconds'
+               AND id <> ALL($1)",
+            known,
+            error.code.as_str(),
+            error.message
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(n)
+    }
+
+    /// Queues objects for deletion. A key ending in `/` stands for everything below it.
+    pub async fn discard_objects(&self, key: &str) -> StoreResult<()> {
+        let mut tx = self.begin(Scope::System).await?;
+        sqlx::query!("INSERT INTO object_deletions (object_key, delete_after) VALUES ($1, now()) ON CONFLICT DO NOTHING", key)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}

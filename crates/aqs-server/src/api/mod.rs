@@ -1,0 +1,343 @@
+//! The HTTP contract.
+
+mod admin;
+mod datasets;
+mod queries;
+
+use crate::app::App;
+use aqs_core::{AqsError, ErrorCode, Role};
+use aqs_store::{Principal, StoreError, records::AuditEntry};
+use axum::{
+    Extension, Json, Router,
+    extract::{ConnectInfo, DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Request, State},
+    http::{HeaderValue, StatusCode, header, request::Parts},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+};
+use metrics::{counter, histogram};
+use serde::Serialize;
+use std::{net::SocketAddr, time::Instant};
+use tower_http::trace::TraceLayer;
+use utoipa::{
+    Modify, OpenApi, ToSchema,
+    openapi::security::{Http, HttpAuthScheme, SecurityScheme},
+};
+use utoipa_axum::{router::OpenApiRouter, routes};
+use uuid::Uuid;
+
+const MAX_JSON_BODY: usize = 2 << 20;
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ErrorBody {
+    error: ErrorDetail,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ErrorDetail {
+    /// Stable code, for example `QUEUE_FULL`.
+    #[schema(value_type = String)]
+    code: ErrorCode,
+    message: String,
+    /// Whether sending the same request again can succeed.
+    retryable: bool,
+}
+
+pub struct ApiError(AqsError);
+
+impl From<AqsError> for ApiError {
+    fn from(e: AqsError) -> Self {
+        Self(e)
+    }
+}
+
+impl From<StoreError> for ApiError {
+    fn from(e: StoreError) -> Self {
+        Self(e.into())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let e = self.0;
+        let status = StatusCode::from_u16(e.code.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let body = ErrorBody {
+            error: ErrorDetail { code: e.code, message: e.message, retryable: e.code.retryable() },
+        };
+        let mut r = (status, Json(body)).into_response();
+        if let Some(s) = e.retry_after_secs {
+            r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(s));
+        }
+        if status == StatusCode::UNAUTHORIZED {
+            r.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        r
+    }
+}
+
+pub type ApiResult<T> = Result<T, ApiError>;
+
+/// `axum::Json` and friends, with errors in the API's own format.
+#[derive(FromRequest)]
+#[from_request(via(axum::Json), rejection(ApiError))]
+pub struct Body<T>(pub T);
+
+#[derive(FromRequestParts)]
+#[from_request(via(axum::extract::Path), rejection(ApiError))]
+pub struct Path<T>(pub T);
+
+#[derive(FromRequestParts)]
+#[from_request(via(axum::extract::Query), rejection(ApiError))]
+pub struct Params<T>(pub T);
+
+impl From<axum::extract::rejection::JsonRejection> for ApiError {
+    fn from(e: axum::extract::rejection::JsonRejection) -> Self {
+        let code = if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ErrorCode::PayloadTooLarge
+        } else {
+            ErrorCode::InvalidRequest
+        };
+        Self(AqsError::new(code, e.body_text()))
+    }
+}
+
+impl From<axum::extract::rejection::PathRejection> for ApiError {
+    fn from(e: axum::extract::rejection::PathRejection) -> Self {
+        Self(AqsError::invalid(e.body_text()))
+    }
+}
+
+impl From<axum::extract::rejection::QueryRejection> for ApiError {
+    fn from(e: axum::extract::rejection::QueryRejection) -> Self {
+        Self(AqsError::invalid(e.body_text()))
+    }
+}
+
+/// Everything known about an authenticated request.
+#[derive(Clone)]
+pub struct Caller {
+    pub principal: Principal,
+    pub request_id: String,
+    pub source_addr: String,
+}
+
+impl Caller {
+    /// The project of the key. Organization keys have none.
+    pub fn project(&self) -> Result<Uuid, AqsError> {
+        self.principal
+            .project_id
+            .ok_or_else(|| AqsError::denied("this key manages the organization; use a project key"))
+    }
+
+    pub fn require(&self, roles: &[Role]) -> Result<(), AqsError> {
+        if roles.contains(&self.principal.role) {
+            Ok(())
+        } else {
+            Err(AqsError::denied("this key's role does not allow the operation"))
+        }
+    }
+
+    pub fn is_admin(&self) -> bool {
+        self.principal.role == Role::Admin
+    }
+}
+
+impl<S: Sync> FromRequestParts<S> for Caller {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
+        parts.extensions.get::<Caller>().cloned().ok_or_else(|| AqsError::internal().into())
+    }
+}
+
+/// Runs an operation and records it in the audit log, whatever its outcome.
+pub async fn audited<T>(
+    app: &App,
+    caller: &Caller,
+    action: &'static str,
+    target: impl Into<String>,
+    detail: serde_json::Value,
+    operation: impl Future<Output = Result<T, AqsError>>,
+) -> Result<T, AqsError> {
+    let result = operation.await;
+    let outcome = match &result {
+        Ok(_) => "success",
+        Err(e) if e.code == ErrorCode::PermissionDenied => "denied",
+        Err(_) => "error",
+    };
+    let entry = AuditEntry {
+        principal: Some(caller.principal.clone()),
+        action,
+        target: target.into(),
+        outcome,
+        source_addr: caller.source_addr.clone(),
+        request_id: caller.request_id.clone(),
+        detail,
+    };
+    if let Err(e) = app.db.write_audit(&entry).await {
+        // Also in the log stream, so that the record is not lost with the database.
+        tracing::error!(error = %e, ?entry, "audit entry could not be saved");
+    }
+    result
+}
+
+async fn authenticate(State(app): State<App>, mut req: Request, next: Next) -> ApiResult<Response> {
+    let token = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, t)| t.trim())
+        .unwrap_or_default();
+    let principal = app.authenticate(token).await.inspect_err(|e| {
+        if e.code == ErrorCode::Unauthenticated {
+            counter!("aqs_auth_failures_total").increment(1);
+        }
+    })?;
+    if let Some(project) = principal.project_id {
+        app.check_rate(project).await?;
+    }
+    let ids = req.extensions().get::<RequestInfo>().cloned().unwrap_or_default();
+    req.extensions_mut().insert(Caller { principal, request_id: ids.id, source_addr: ids.addr });
+    Ok(next.run(req).await)
+}
+
+#[derive(Clone, Default)]
+struct RequestInfo {
+    id: String,
+    addr: String,
+}
+
+async fn observe(State(app): State<App>, mut req: Request, next: Next) -> Response {
+    let started = Instant::now();
+    let method = req.method().to_string();
+    let route = req.extensions().get::<MatchedPath>().map_or("unmatched", MatchedPath::as_str).to_owned();
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_string()).unwrap_or_default();
+    // The last entry is the one our own proxy added.
+    let forwarded = req
+        .headers()
+        .get_all("x-forwarded-for")
+        .iter()
+        .next_back()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit(',').next())
+        .map(|v| v.trim().chars().take(64).collect::<String>());
+    let addr = forwarded.filter(|_| app.cfg.trust_forwarded_for).unwrap_or(peer);
+    let id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.len() <= 64 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
+        .map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
+    req.extensions_mut().insert(RequestInfo { id: id.clone(), addr });
+    let mut res = next.run(req).await;
+    if let Ok(v) = HeaderValue::from_str(&id) {
+        res.headers_mut().insert("x-request-id", v);
+    }
+    let headers = res.headers_mut();
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
+    let status = res.status().as_u16().to_string();
+    tracing::info!(request_id = %id, method, route, status, ms = started.elapsed().as_millis() as u64, "request");
+    counter!("aqs_http_requests_total", "method" => method.clone(), "route" => route.clone(), "status" => status)
+        .increment(1);
+    histogram!("aqs_http_request_seconds", "method" => method, "route" => route)
+        .record(started.elapsed().as_secs_f64());
+    res
+}
+
+struct BearerAuth;
+impl Modify for BearerAuth {
+    fn modify(&self, api: &mut utoipa::openapi::OpenApi) {
+        let scheme = SecurityScheme::Http(Http::new(HttpAuthScheme::Bearer));
+        api.components.get_or_insert_default().add_security_scheme("api_key", scheme);
+    }
+}
+
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "AQS: managed analytical queries",
+        description = "Run SQL over your own Parquet and CSV datasets. Every request needs `Authorization: Bearer <API key>`. \
+            The project always comes from the key.",
+        license(name = "Apache-2.0")
+    ),
+    modifiers(&BearerAuth),
+    security(("api_key" = [])),
+    tags(
+        (name = "queries", description = "Submit SQL, follow it, read stored results"),
+        (name = "datasets", description = "Uploads, immutable versions and grants"),
+        (name = "project", description = "Keys, limits, usage and audit of one project (role `admin`)"),
+        (name = "organization", description = "Projects of an organization (role `org_admin`)"),
+    )
+)]
+struct Doc;
+
+fn routes_v1() -> (Router<App>, utoipa::openapi::OpenApi) {
+    OpenApiRouter::with_openapi(Doc::openapi())
+        .routes(routes!(queries::submit, queries::list))
+        .routes(routes!(queries::get, queries::delete))
+        .routes(routes!(queries::cancel))
+        .routes(routes!(queries::results))
+        .routes(routes!(datasets::create, datasets::list))
+        .routes(routes!(datasets::get, datasets::delete))
+        .routes(routes!(datasets::pending_files))
+        .routes(routes!(datasets::delete_file))
+        .routes(routes!(datasets::commit, datasets::versions))
+        .routes(routes!(datasets::version))
+        .routes(routes!(datasets::grants, datasets::put_grant))
+        .routes(routes!(datasets::delete_grant))
+        .routes(routes!(admin::create_key, admin::list_keys))
+        .routes(routes!(admin::revoke_key))
+        .routes(routes!(admin::rotate_key))
+        .routes(routes!(admin::project_limits))
+        .routes(routes!(admin::usage))
+        .routes(routes!(admin::audit_logs))
+        .routes(routes!(admin::create_project, admin::list_projects))
+        .routes(routes!(admin::get_limits, admin::put_limits))
+        .layer(DefaultBodyLimit::max(MAX_JSON_BODY))
+        // Uploads are streamed to storage and have their own limit.
+        .merge(OpenApiRouter::new().routes(routes!(datasets::upload)).layer(DefaultBodyLimit::disable()))
+        .split_for_parts()
+}
+
+pub fn openapi() -> utoipa::openapi::OpenApi {
+    routes_v1().1
+}
+
+pub fn router(app: App) -> Router {
+    let (v1, api) = routes_v1();
+    let spec = serde_json::to_vec(&api).expect("the specification serializes");
+    let spec = move || {
+        let spec = spec.clone();
+        async move { ([(header::CONTENT_TYPE, "application/json")], spec) }
+    };
+    v1.route_layer(middleware::from_fn_with_state(app.clone(), authenticate))
+        .route("/v1/openapi.json", axum::routing::get(spec))
+        .route("/healthz", axum::routing::get(|| async { "ok" }))
+        .fallback(|| async { ApiError(AqsError::not_found("route")) })
+        .method_not_allowed_fallback(|| async {
+            (StatusCode::METHOD_NOT_ALLOWED, ApiError(AqsError::invalid("method not allowed")).into_response().into_body())
+        })
+        .layer(middleware::from_fn_with_state(app.clone(), observe))
+        .layer(TraceLayer::new_for_http())
+        .with_state(app)
+}
+
+/// Metrics and probes, on the internal listener only.
+pub fn internal_router(app: App, metrics: metrics_exporter_prometheus::PrometheusHandle) -> Router {
+    async fn ready(Extension(app): Extension<App>) -> (StatusCode, Json<serde_json::Value>) {
+        let (db, objects) = tokio::join!(app.db.ping(), app.objects.check());
+        let workers = app.pool.worker_count();
+        let ok = db.is_ok() && objects.is_ok() && workers > 0;
+        let body = serde_json::json!({
+            "ready": ok, "database": db.is_ok(), "storage": objects.is_ok(), "workers": workers,
+            "engine": app.pool.engine_version(),
+        });
+        (if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }, Json(body))
+    }
+    Router::new()
+        .route("/metrics", axum::routing::get(move || std::future::ready(metrics.render())))
+        .route("/healthz", axum::routing::get(|| async { "ok" }))
+        .route("/readyz", axum::routing::get(ready))
+        .layer(Extension(app))
+}

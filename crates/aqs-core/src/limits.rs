@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 /// Per-project limits, in the shape of a Trino resource group: a running limit, a
 /// queue limit and a weight, plus per-query ceilings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ProjectLimits {
     pub max_running: i32,
     pub max_queued: i32,

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::types::{Json, time::OffsetDateTime};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct UsedVersion {
     pub dataset: String,
     pub version: i32,

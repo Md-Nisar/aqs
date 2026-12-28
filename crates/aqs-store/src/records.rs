@@ -17,7 +17,7 @@ pub struct AuditEntry {
     pub detail: serde_json::Value,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct AuditRow {
     pub id: Uuid,
     #[serde(with = "time::serde::rfc3339")]
@@ -41,7 +41,7 @@ pub struct Usage {
     pub bytes_returned: i64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct UsageDay {
     pub day: time::Date,
     pub kind: String,

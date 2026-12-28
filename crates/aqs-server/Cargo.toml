@@ -6,3 +6,36 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+aes-gcm = "0.11"
+anyhow.workspace = true
+aqs-core.workspace = true
+aqs-protocol.workspace = true
+aqs-store.workspace = true
+arrow.workspace = true
+arrow-json = "60"
+axum = { version = "0.8", features = ["macros"] }
+base64 = "0.23"
+bytes = "1"
+config = { version = "0.15", default-features = false, features = ["toml"] }
+futures-util = "0.3"
+governor = "0.10"
+hmac = "0.13"
+metrics = "0.25"
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
+moka = { version = "0.12", features = ["future", "sync"] }
+object_store = { version = "0.14", default-features = false }
+parquet = { version = "60", default-features = false, features = ["arrow", "async", "zstd"] }
+postcard.workspace = true
+rand = "0.10"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+subtle = "2"
+time = { version = "0.3", features = ["serde"] }
+tokio.workspace = true
+tokio-util = { version = "0.7", features = ["rt"] }
+tower-http = { version = "0.7", features = ["limit", "timeout", "trace"] }
+tracing.workspace = true
+utoipa.workspace = true
+utoipa-axum = "0.3"
+uuid.workspace = true

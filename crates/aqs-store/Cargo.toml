@@ -17,6 +17,7 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 thiserror.workspace = true
 time = "0.3"
 tracing.workspace = true
+utoipa.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

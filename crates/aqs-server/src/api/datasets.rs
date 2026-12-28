@@ -1,0 +1,408 @@
+use super::{ApiResult, Body, Caller, ErrorBody, Path, audited};
+use crate::{
+    app::App,
+    ingest::{self, IngestJob},
+};
+use aqs_core::{AqsError, ColumnInfo, Permission, Role, id::new_id, validate_dataset_name};
+use aqs_store::datasets::{Dataset, Grant, Upload, Version};
+use axum::{
+    Json,
+    extract::{Request, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::time::{Duration, Instant};
+use time::OffsetDateTime;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateDataset {
+    /// A lower-case letter, then lower-case letters, digits or underscores.
+    #[schema(example = "sales")]
+    name: String,
+    #[serde(default)]
+    description: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct DatasetList {
+    datasets: Vec<Dataset>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct FileView {
+    filename: String,
+    format: String,
+    size_bytes: i64,
+    #[serde(with = "time::serde::rfc3339")]
+    uploaded_at: OffsetDateTime,
+}
+
+impl From<Upload> for FileView {
+    fn from(u: Upload) -> Self {
+        Self { filename: u.filename, format: u.format, size_bytes: u.size_bytes, uploaded_at: u.created_at }
+    }
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct FileList {
+    files: Vec<FileView>,
+}
+
+#[derive(Deserialize, Serialize, Default, Clone, Copy, PartialEq, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitMode {
+    /// The new version holds only the uploaded files.
+    #[default]
+    Replace,
+    /// The new version also keeps the files of the current one.
+    Append,
+}
+
+#[derive(Deserialize, Default, ToSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct CommitVersion {
+    mode: CommitMode,
+    /// Wait up to this long (at most 30,000) for the version to be ready.
+    wait_ms: u64,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct VersionView {
+    version: i32,
+    /// `PENDING`, `READY` or `FAILED`.
+    state: String,
+    mode: String,
+    columns: Option<Vec<ColumnInfo>>,
+    row_count: Option<i64>,
+    byte_count: Option<i64>,
+    /// Advice about the file layout.
+    warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_message: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    finished_at: Option<OffsetDateTime>,
+    /// Only when a single version is requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files: Option<Vec<VersionFileView>>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct VersionFileView {
+    filename: String,
+    size_bytes: i64,
+    row_count: i64,
+    row_groups: i64,
+}
+
+impl From<Version> for VersionView {
+    fn from(v: Version) -> Self {
+        Self {
+            version: v.version,
+            state: v.state,
+            mode: v.mode,
+            columns: v.schema.map(|s| s.0),
+            row_count: v.row_count,
+            byte_count: v.byte_count,
+            warnings: v.warnings.0,
+            error_code: v.error_code,
+            error_message: v.error_message,
+            created_at: v.created_at,
+            finished_at: v.finished_at,
+            files: None,
+        }
+    }
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct VersionList {
+    versions: Vec<VersionView>,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PutGrant {
+    /// Every key with this role. Give either `role` or `api_key_id`.
+    role: Option<Role>,
+    api_key_id: Option<Uuid>,
+    permission: Permission,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct GrantList {
+    grants: Vec<Grant>,
+}
+
+/// Create a dataset
+///
+/// It can be queried once its first version is ready. A `writer` key can use the datasets
+/// it creates; other keys need a grant.
+#[utoipa::path(post, path = "/v1/datasets", tag = "datasets", request_body = CreateDataset,
+    responses((status = 201, body = Dataset), (status = 409, body = ErrorBody)))]
+pub async fn create(
+    State(app): State<App>,
+    caller: Caller,
+    Body(req): Body<CreateDataset>,
+) -> ApiResult<(StatusCode, Json<Dataset>)> {
+    let d = audited(&app, &caller, "dataset.create", req.name.clone(), json!({}), async {
+        caller.require(&[Role::Admin, Role::Writer])?;
+        validate_dataset_name(&req.name)?;
+        if req.description.len() > 4000 {
+            return Err(AqsError::invalid("the description is limited to 4000 bytes"));
+        }
+        Ok(app.db.create_dataset(&caller.principal, &req.name, &req.description).await?)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(d)))
+}
+
+/// List the datasets this key can read
+#[utoipa::path(get, path = "/v1/datasets", tag = "datasets", responses((status = 200, body = DatasetList)))]
+pub async fn list(State(app): State<App>, caller: Caller) -> ApiResult<Json<DatasetList>> {
+    Ok(Json(DatasetList { datasets: app.db.list_datasets(&caller.principal).await? }))
+}
+
+/// Get a dataset
+#[utoipa::path(get, path = "/v1/datasets/{name}", tag = "datasets", params(("name" = String, Path)),
+    responses((status = 200, body = Dataset), (status = 404, body = ErrorBody)))]
+pub async fn get(State(app): State<App>, caller: Caller, Path(name): Path<String>) -> ApiResult<Json<Dataset>> {
+    Ok(Json(app.db.dataset(&caller.principal, &name, Permission::Read).await?))
+}
+
+/// Delete a dataset
+///
+/// New queries stop seeing it at once. Its files are removed after a grace period.
+#[utoipa::path(delete, path = "/v1/datasets/{name}", tag = "datasets", params(("name" = String, Path)),
+    responses((status = 204), (status = 404, body = ErrorBody)))]
+pub async fn delete(State(app): State<App>, caller: Caller, Path(name): Path<String>) -> ApiResult<StatusCode> {
+    audited(&app, &caller, "dataset.delete", name.clone(), json!({}), async {
+        Ok(app.db.delete_dataset(&caller.principal, &name).await?)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Upload a file
+///
+/// Send the raw bytes as the request body. The extension decides the format: `.parquet`
+/// or `.csv`. The file is used by the next version you commit; uploading the same name
+/// again before that replaces it.
+#[utoipa::path(put, path = "/v1/datasets/{name}/files/{filename}", tag = "datasets",
+    params(("name" = String, Path), ("filename" = String, Path)),
+    request_body(content = Vec<u8>, content_type = "application/octet-stream"),
+    responses((status = 201, body = FileView), (status = 413, body = ErrorBody)))]
+pub async fn upload(
+    State(app): State<App>,
+    caller: Caller,
+    Path((name, filename)): Path<(String, String)>,
+    request: Request,
+) -> ApiResult<(StatusCode, Json<FileView>)> {
+    let upload = audited(&app, &caller, "dataset.upload", format!("{name}/{filename}"), json!({}), async {
+        let project = caller.project()?;
+        let d = app.db.dataset(&caller.principal, &name, Permission::Write).await?;
+        let visible = filename.len() <= 200 && !filename.chars().any(|c| c.is_control() || matches!(c, '/' | '\\'));
+        let format = match filename.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()) {
+            Some(e) if visible && e == "parquet" => "parquet",
+            Some(e) if visible && e == "csv" => "csv",
+            _ => return Err(AqsError::invalid("file names are up to 200 characters and end in .parquet or .csv")),
+        };
+        let id = new_id();
+        // Every upload gets a new key, so files of a published version are never overwritten.
+        let key = format!("{}/{}.{format}", app.db.dataset_prefix(project, d.id).await?, Uuid::new_v4());
+        let body = request.into_body().into_data_stream();
+        let stored = app.objects.put_stream(&key, body, app.cfg.uploads.max_file_bytes).await?;
+        let upload = Upload {
+            id,
+            filename: filename.clone(),
+            format: format.into(),
+            object_key: key.clone(),
+            size_bytes: stored.size as i64,
+            etag: stored.etag,
+            created_at: OffsetDateTime::now_utc(),
+        };
+        if let Err(e) = app.db.record_upload(project, d.id, &upload).await {
+            let _ = app.objects.delete(&key).await;
+            return Err(e.into());
+        }
+        Ok(upload)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(upload.into())))
+}
+
+/// List uploaded files that no version uses yet
+#[utoipa::path(get, path = "/v1/datasets/{name}/files", tag = "datasets", params(("name" = String, Path)),
+    responses((status = 200, body = FileList)))]
+pub async fn pending_files(State(app): State<App>, caller: Caller, Path(name): Path<String>) -> ApiResult<Json<FileList>> {
+    let d = app.db.dataset(&caller.principal, &name, Permission::Write).await?;
+    let files = app.db.pending_uploads(caller.project()?, d.id).await?.into_iter().map(Into::into).collect();
+    Ok(Json(FileList { files }))
+}
+
+/// Discard an uploaded file that no version uses yet
+#[utoipa::path(delete, path = "/v1/datasets/{name}/files/{filename}", tag = "datasets",
+    params(("name" = String, Path), ("filename" = String, Path)),
+    responses((status = 204), (status = 404, body = ErrorBody)))]
+pub async fn delete_file(
+    State(app): State<App>,
+    caller: Caller,
+    Path((name, filename)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    let d = app.db.dataset(&caller.principal, &name, Permission::Write).await?;
+    app.db.delete_upload(caller.project()?, d.id, &filename).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Commit the uploaded files as a new version
+///
+/// The files are checked, and CSV is converted to Parquet, in a sandboxed worker. The
+/// version then becomes the current one. If it fails, the uploads are kept so that you
+/// can replace the bad file and commit again.
+#[utoipa::path(post, path = "/v1/datasets/{name}/versions", tag = "datasets", params(("name" = String, Path)),
+    request_body = CommitVersion,
+    responses((status = 202, body = VersionView), (status = 200, description = "Finished within wait_ms", body = VersionView),
+        (status = 409, description = "Nothing uploaded, or another commit is in progress", body = ErrorBody),
+        (status = 429, body = ErrorBody)))]
+pub async fn commit(
+    State(app): State<App>,
+    caller: Caller,
+    Path(name): Path<String>,
+    Body(req): Body<CommitVersion>,
+) -> ApiResult<Response> {
+    let project = caller.project()?;
+    let append = req.mode == CommitMode::Append;
+    let d = app.db.dataset(&caller.principal, &name, Permission::Write).await?;
+    let limits = app.limits(project).await?;
+    let task = {
+        let (app, caller, name) = (app.clone(), caller.clone(), name.clone());
+        let detail = json!({ "mode": if append { "append" } else { "replace" } });
+        async move {
+            audited(&app, &caller, "dataset.commit", name, detail, async {
+                app.admit(project, &limits)?;
+                let begin = async {
+                    let prefix = app.db.dataset_prefix(project, d.id).await?;
+                    Ok::<_, AqsError>((prefix, app.db.begin_version(&caller.principal, d.id, append).await?))
+                };
+                let (dataset_prefix, version) =
+                    begin.await.inspect_err(|_| app.queue.lock().unwrap().unreserve(project))?;
+                let deadline = Instant::now() + Duration::from_secs(app.cfg.execution.ingest_timeout_secs);
+                let number = version.version;
+                Ok((number, ingest::enqueue(&app, IngestJob { project, dataset_prefix, version, deadline })))
+            })
+            .await
+        }
+    };
+    // Completes even if the client disconnects.
+    let (number, live) = tokio::spawn(task).await.map_err(|_| AqsError::internal())??;
+    let wait = Duration::from_millis(req.wait_ms.min(30_000));
+    let done = tokio::time::timeout(wait, live.finished.cancelled()).await.is_ok();
+    let v = find_version(&app, project, d.id, number).await?;
+    Ok((if done { StatusCode::OK } else { StatusCode::ACCEPTED }, Json(VersionView::from(v))).into_response())
+}
+
+async fn find_version(app: &App, project: Uuid, dataset: Uuid, number: i32) -> Result<Version, AqsError> {
+    app.db
+        .versions(project, dataset)
+        .await?
+        .into_iter()
+        .find(|v| v.version == number)
+        .ok_or_else(|| AqsError::not_found("version"))
+}
+
+/// List versions, newest first
+#[utoipa::path(get, path = "/v1/datasets/{name}/versions", tag = "datasets", params(("name" = String, Path)),
+    responses((status = 200, body = VersionList)))]
+pub async fn versions(State(app): State<App>, caller: Caller, Path(name): Path<String>) -> ApiResult<Json<VersionList>> {
+    let d = app.db.dataset(&caller.principal, &name, Permission::Read).await?;
+    let versions = app.db.versions(caller.project()?, d.id).await?.into_iter().map(Into::into).collect();
+    Ok(Json(VersionList { versions }))
+}
+
+/// Get one version with its files
+#[utoipa::path(get, path = "/v1/datasets/{name}/versions/{version}", tag = "datasets",
+    params(("name" = String, Path), ("version" = i32, Path)),
+    responses((status = 200, body = VersionView), (status = 404, body = ErrorBody)))]
+pub async fn version(
+    State(app): State<App>,
+    caller: Caller,
+    Path((name, number)): Path<(String, i32)>,
+) -> ApiResult<Json<VersionView>> {
+    let project = caller.project()?;
+    let d = app.db.dataset(&caller.principal, &name, Permission::Read).await?;
+    let v = find_version(&app, project, d.id, number).await?;
+    let files = app.db.version_files(project, v.id).await?;
+    let mut view = VersionView::from(v);
+    view.files = Some(
+        files
+            .into_iter()
+            .map(|f| VersionFileView {
+                filename: f.filename,
+                size_bytes: f.size_bytes,
+                row_count: f.row_count,
+                row_groups: f.row_groups,
+            })
+            .collect(),
+    );
+    Ok(Json(view))
+}
+
+/// List grants on a dataset
+#[utoipa::path(get, path = "/v1/datasets/{name}/grants", tag = "datasets", params(("name" = String, Path)),
+    responses((status = 200, body = GrantList)))]
+pub async fn grants(State(app): State<App>, caller: Caller, Path(name): Path<String>) -> ApiResult<Json<GrantList>> {
+    caller.require(&[Role::Admin])?;
+    let d = app.db.dataset(&caller.principal, &name, Permission::Read).await?;
+    Ok(Json(GrantList { grants: app.db.list_grants(caller.project()?, d.id).await? }))
+}
+
+/// Grant access to a role or a key
+///
+/// Granting again changes the permission. `write` includes `read`. Queries that start
+/// afterwards see the change.
+#[utoipa::path(put, path = "/v1/datasets/{name}/grants", tag = "datasets", params(("name" = String, Path)),
+    request_body = PutGrant, responses((status = 200, body = Grant), (status = 404, body = ErrorBody)))]
+pub async fn put_grant(
+    State(app): State<App>,
+    caller: Caller,
+    Path(name): Path<String>,
+    Body(req): Body<PutGrant>,
+) -> ApiResult<Json<Grant>> {
+    let detail = json!({ "role": req.role, "api_key_id": req.api_key_id, "permission": req.permission });
+    let g = audited(&app, &caller, "dataset.grant", name.clone(), detail, async {
+        caller.require(&[Role::Admin])?;
+        let role_ok = req.role.is_none_or(|r| matches!(r, Role::Writer | Role::Reader));
+        if req.role.is_some() == req.api_key_id.is_some() || !role_ok {
+            return Err(AqsError::invalid("give either role (writer or reader) or api_key_id"));
+        }
+        let d = app.db.dataset(&caller.principal, &name, Permission::Write).await?;
+        Ok(app.db.put_grant(caller.project()?, d.id, req.role, req.api_key_id, req.permission).await?)
+    })
+    .await?;
+    Ok(Json(g))
+}
+
+/// Remove a grant
+#[utoipa::path(delete, path = "/v1/datasets/{name}/grants/{grant_id}", tag = "datasets",
+    params(("name" = String, Path), ("grant_id" = Uuid, Path)),
+    responses((status = 204), (status = 404, body = ErrorBody)))]
+pub async fn delete_grant(
+    State(app): State<App>,
+    caller: Caller,
+    Path((name, grant)): Path<(String, Uuid)>,
+) -> ApiResult<StatusCode> {
+    audited(&app, &caller, "dataset.revoke_grant", name.clone(), json!({ "grant_id": grant }), async {
+        caller.require(&[Role::Admin])?;
+        let d = app.db.dataset(&caller.principal, &name, Permission::Write).await?;
+        Ok(app.db.delete_grant(caller.project()?, d.id, grant).await?)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}

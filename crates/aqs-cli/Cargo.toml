@@ -5,4 +5,30 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "aqs"
+path = "src/main.rs"
+
+[features]
+default = ["bundled"]
+bundled = ["aqs-worker/bundled"]
+
 [dependencies]
+anyhow.workspace = true
+aqs-server.workspace = true
+aqs-store.workspace = true
+aqs-worker = { workspace = true }
+clap = { version = "4", features = ["derive", "env"] }
+config = { version = "0.15", default-features = false }
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+[dev-dependencies]
+arrow.workspace = true
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio"] }
+tempfile = "3"
+uuid.workspace = true

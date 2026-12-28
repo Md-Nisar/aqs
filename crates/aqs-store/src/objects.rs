@@ -134,6 +134,11 @@ impl Objects {
         Ok(Stored { size, etag: r.e_tag })
     }
 
+    /// A buffered, multipart writer for output of unknown size.
+    pub fn writer(&self, key: &str) -> object_store::buffered::BufWriter {
+        object_store::buffered::BufWriter::new(self.store.clone(), Path::from(key))
+    }
+
     pub async fn get(&self, key: &str) -> StoreResult<Bytes> {
         Ok(self.store.get(&Path::from(key)).await?.bytes().await?)
     }

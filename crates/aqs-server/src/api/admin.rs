@@ -1,0 +1,251 @@
+use super::{ApiResult, Body, Caller, ErrorBody, Params, Path, audited};
+use crate::{app::App, secrets::new_key};
+use aqs_core::{AqsError, ProjectLimits, Role};
+use aqs_store::{
+    identity::{ApiKey, NewSecret, Project},
+    records::{AuditRow, UsageDay},
+};
+use axum::{Json, extract::State, http::StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use time::OffsetDateTime;
+use utoipa::{IntoParams, ToSchema};
+use uuid::Uuid;
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateKey {
+    name: String,
+    /// `admin`, `writer` or `reader`.
+    role: Role,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct KeyCreated {
+    id: Uuid,
+    /// Shown only once.
+    key: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct KeyList {
+    keys: Vec<ApiKey>,
+}
+
+#[derive(Deserialize, Default, ToSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct RotateKey {
+    /// How long the old secret keeps working. 24 hours by default, 30 days at most.
+    overlap_secs: Option<i64>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct KeyRotated {
+    id: Uuid,
+    /// Shown only once.
+    key: String,
+    #[serde(with = "time::serde::rfc3339")]
+    old_key_expires_at: OffsetDateTime,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateProject {
+    name: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ProjectCreated {
+    id: Uuid,
+    /// An `admin` key for the new project. Shown only once.
+    admin_key: String,
+    admin_key_id: Uuid,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ProjectList {
+    projects: Vec<Project>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct UsageList {
+    days: Vec<UsageDay>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct AuditList {
+    entries: Vec<AuditRow>,
+    /// Pass it as `before` for older entries.
+    next: Option<Uuid>,
+}
+
+fn check_name(name: &str) -> Result<(), AqsError> {
+    if name.trim().is_empty() || name.len() > 100 || name.chars().any(char::is_control) {
+        return Err(AqsError::invalid("names are 1 to 100 characters"));
+    }
+    Ok(())
+}
+
+/// Create an API key
+#[utoipa::path(post, path = "/v1/keys", tag = "project", request_body = CreateKey,
+    responses((status = 201, body = KeyCreated), (status = 403, body = ErrorBody)))]
+pub async fn create_key(
+    State(app): State<App>,
+    caller: Caller,
+    Body(req): Body<CreateKey>,
+) -> ApiResult<(StatusCode, Json<KeyCreated>)> {
+    let key = new_key();
+    let id = audited(&app, &caller, "key.create", req.name.clone(), json!({ "role": req.role }), async {
+        caller.require(&[Role::Admin])?;
+        check_name(&req.name)?;
+        if req.role == Role::OrgAdmin {
+            return Err(AqsError::denied("a project key cannot create organization keys"));
+        }
+        let secret = NewSecret { prefix: &key.prefix, digest: &key.digest };
+        Ok(app.db.create_key(caller.principal.org_id, caller.project()?, &req.name, req.role, secret).await?)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(KeyCreated { id, key: key.token })))
+}
+
+/// List API keys
+#[utoipa::path(get, path = "/v1/keys", tag = "project", responses((status = 200, body = KeyList)))]
+pub async fn list_keys(State(app): State<App>, caller: Caller) -> ApiResult<Json<KeyList>> {
+    caller.require(&[Role::Admin])?;
+    Ok(Json(KeyList { keys: app.db.list_keys(caller.project()?).await? }))
+}
+
+/// Give a key a new secret
+///
+/// Both secrets work during the overlap, so clients can switch without downtime. Grants
+/// belong to the key and stay.
+#[utoipa::path(post, path = "/v1/keys/{id}/rotate", tag = "project", params(("id" = Uuid, Path)), request_body = RotateKey,
+    responses((status = 200, body = KeyRotated), (status = 409, description = "A rotation is in progress", body = ErrorBody)))]
+pub async fn rotate_key(
+    State(app): State<App>,
+    caller: Caller,
+    Path(id): Path<Uuid>,
+    Body(req): Body<RotateKey>,
+) -> ApiResult<Json<KeyRotated>> {
+    let key = new_key();
+    let overlap = req.overlap_secs.unwrap_or(24 * 3600);
+    let expires = audited(&app, &caller, "key.rotate", id.to_string(), json!({ "overlap_secs": overlap }), async {
+        caller.require(&[Role::Admin])?;
+        if !(0..=30 * 24 * 3600).contains(&overlap) {
+            return Err(AqsError::invalid("overlap_secs must be between 0 and 2592000"));
+        }
+        let secret = NewSecret { prefix: &key.prefix, digest: &key.digest };
+        Ok(app.db.rotate_key(caller.project()?, id, secret, time::Duration::seconds(overlap)).await?)
+    })
+    .await?;
+    app.forget_keys();
+    Ok(Json(KeyRotated { id, key: key.token, old_key_expires_at: expires }))
+}
+
+/// Revoke a key
+#[utoipa::path(delete, path = "/v1/keys/{id}", tag = "project", params(("id" = Uuid, Path)),
+    responses((status = 204), (status = 404, body = ErrorBody)))]
+pub async fn revoke_key(State(app): State<App>, caller: Caller, Path(id): Path<Uuid>) -> ApiResult<StatusCode> {
+    audited(&app, &caller, "key.revoke", id.to_string(), json!({}), async {
+        caller.require(&[Role::Admin])?;
+        if id == caller.principal.key_id {
+            return Err(AqsError::invalid("a key cannot revoke itself"));
+        }
+        Ok(app.db.revoke_key(caller.project()?, id).await?)
+    })
+    .await?;
+    app.forget_keys();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Get this project's limits
+#[utoipa::path(get, path = "/v1/limits", tag = "project", responses((status = 200, body = ProjectLimits)))]
+pub async fn project_limits(State(app): State<App>, caller: Caller) -> ApiResult<Json<ProjectLimits>> {
+    Ok(Json((*app.limits(caller.project()?).await?).clone()))
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct UsageParams {
+    /// 30 by default, 366 at most.
+    days: Option<i32>,
+}
+
+/// Usage per day
+#[utoipa::path(get, path = "/v1/usage", tag = "project", params(UsageParams), responses((status = 200, body = UsageList)))]
+pub async fn usage(State(app): State<App>, caller: Caller, Params(p): Params<UsageParams>) -> ApiResult<Json<UsageList>> {
+    caller.require(&[Role::Admin])?;
+    let days = p.days.unwrap_or(30).clamp(1, 366);
+    Ok(Json(UsageList { days: app.db.usage_by_day(caller.project()?, days).await? }))
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct AuditParams {
+    before: Option<Uuid>,
+    /// 100 by default, 500 at most.
+    limit: Option<i64>,
+}
+
+/// Read the audit log, newest first
+#[utoipa::path(get, path = "/v1/audit-logs", tag = "project", params(AuditParams), responses((status = 200, body = AuditList)))]
+pub async fn audit_logs(State(app): State<App>, caller: Caller, Params(p): Params<AuditParams>) -> ApiResult<Json<AuditList>> {
+    caller.require(&[Role::Admin])?;
+    let limit = p.limit.unwrap_or(100).clamp(1, 500);
+    let entries = app.db.list_audit(caller.project()?, p.before, limit).await?;
+    let next = (entries.len() as i64 == limit).then(|| entries.last().map(|e| e.id)).flatten();
+    Ok(Json(AuditList { entries, next }))
+}
+
+/// Create a project with its first admin key
+#[utoipa::path(post, path = "/v1/projects", tag = "organization", request_body = CreateProject,
+    responses((status = 201, body = ProjectCreated), (status = 409, body = ErrorBody)))]
+pub async fn create_project(
+    State(app): State<App>,
+    caller: Caller,
+    Body(req): Body<CreateProject>,
+) -> ApiResult<(StatusCode, Json<ProjectCreated>)> {
+    let key = new_key();
+    let (id, admin_key_id) = audited(&app, &caller, "project.create", req.name.clone(), json!({}), async {
+        caller.require(&[Role::OrgAdmin])?;
+        check_name(&req.name)?;
+        let secret = NewSecret { prefix: &key.prefix, digest: &key.digest };
+        Ok(app.db.create_project(caller.principal.org_id, &req.name, secret).await?)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(ProjectCreated { id, admin_key: key.token, admin_key_id })))
+}
+
+/// List projects
+#[utoipa::path(get, path = "/v1/projects", tag = "organization", responses((status = 200, body = ProjectList)))]
+pub async fn list_projects(State(app): State<App>, caller: Caller) -> ApiResult<Json<ProjectList>> {
+    caller.require(&[Role::OrgAdmin])?;
+    Ok(Json(ProjectList { projects: app.db.list_projects(caller.principal.org_id).await? }))
+}
+
+/// Get a project's limits
+#[utoipa::path(get, path = "/v1/projects/{id}/limits", tag = "organization", params(("id" = Uuid, Path)),
+    responses((status = 200, body = ProjectLimits), (status = 404, body = ErrorBody)))]
+pub async fn get_limits(State(app): State<App>, caller: Caller, Path(id): Path<Uuid>) -> ApiResult<Json<ProjectLimits>> {
+    caller.require(&[Role::OrgAdmin])?;
+    app.db.require_project_in_org(caller.principal.org_id, id).await?;
+    Ok(Json(app.db.limits(id).await?))
+}
+
+/// Set a project's limits
+#[utoipa::path(put, path = "/v1/projects/{id}/limits", tag = "organization", params(("id" = Uuid, Path)),
+    request_body = ProjectLimits, responses((status = 200, body = ProjectLimits), (status = 404, body = ErrorBody)))]
+pub async fn put_limits(
+    State(app): State<App>,
+    caller: Caller,
+    Path(id): Path<Uuid>,
+    Body(limits): Body<ProjectLimits>,
+) -> ApiResult<Json<ProjectLimits>> {
+    audited(&app, &caller, "project.set_limits", id.to_string(), json!(limits), async {
+        caller.require(&[Role::OrgAdmin])?;
+        app.db.require_project_in_org(caller.principal.org_id, id).await?;
+        app.set_limits(id, &limits).await
+    })
+    .await?;
+    Ok(Json(limits))
+}

@@ -6,7 +6,7 @@ use serde::Serialize;
 use sqlx::types::{Json, time::OffsetDateTime};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct Dataset {
     pub id: Uuid,
     pub name: String,
@@ -81,7 +81,7 @@ pub struct BoundDataset {
     pub files: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct Grant {
     pub id: Uuid,
     pub role: Option<String>,

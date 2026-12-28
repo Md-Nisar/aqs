@@ -1,0 +1,84 @@
+//! The trusted side: HTTP API, identity, catalog, scheduling and results. It never
+//! parses or runs customer SQL.
+
+pub mod api;
+mod app;
+pub mod config;
+mod fair;
+mod housekeeping;
+mod ingest;
+mod json;
+mod pool;
+mod results;
+mod scheduler;
+pub mod secrets;
+mod stream;
+
+pub use config::ServerConfig;
+
+use crate::{app::AppState, secrets::Secrets};
+use anyhow::Context;
+use aqs_store::{Db, Objects};
+use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
+use std::{net::SocketAddr, time::Duration};
+use tokio::{net::TcpListener, signal::unix};
+use tokio_util::sync::CancellationToken;
+
+const SECONDS: &[f64] = &[0.005, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0, 1800.0];
+const BYTES: &[f64] = &[1e6, 1e7, 1e8, 2.5e8, 5e8, 1e9, 2e9, 4e9, 8e9, 1.6e10, 6.4e10];
+
+pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
+    let metrics = PrometheusBuilder::new()
+        .set_buckets_for_metric(Matcher::Suffix("_seconds".into()), SECONDS)?
+        .set_buckets_for_metric(Matcher::Suffix("_bytes".into()), BYTES)?
+        .set_buckets_for_metric(Matcher::Full("aqs_files_per_query".into()), &[1.0, 5.0, 20.0, 100.0, 500.0, 2000.0])?
+        .install_recorder()?;
+    let secrets = Secrets::new(&cfg.secrets.master_key)?;
+    let objects = Objects::new(&cfg.storage)?;
+    let db = Db::connect(&cfg.database.url, cfg.database.max_connections).await.context("PostgreSQL")?;
+    db.check_role().await?;
+    db.check_schema().await?;
+    db.ensure_partitions(3).await?;
+
+    let app = AppState::new(cfg, db, objects, secrets);
+    let api = TcpListener::bind(app.cfg.listen).await.context("API listener")?;
+    let internal = TcpListener::bind(app.cfg.internal_listen).await.context("internal listener")?;
+
+    // Before anything can be submitted: settle what the previous run left behind.
+    housekeeping::recover(&app).await?;
+    app.pool.listen(&app.cfg.worker_socket).context("worker socket")?;
+    tokio::spawn(scheduler::dispatch_loop(app.clone()));
+    tokio::spawn(housekeeping::run(app.clone()));
+    tracing::info!(api = %api.local_addr()?, internal = %internal.local_addr()?, "server started");
+
+    let stop = CancellationToken::new();
+    let signal = stop.clone();
+    tokio::spawn(async move {
+        let mut term = unix::signal(unix::SignalKind::terminate()).expect("signal handler");
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        signal.cancel();
+    });
+    let internal_router = api::internal_router(app.clone(), metrics.clone());
+    tokio::spawn(async move { axum::serve(internal, internal_router).await });
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            metrics.run_upkeep();
+        }
+    });
+    let serve = axum::serve(api, api::router(app.clone()).into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(stop.clone().cancelled_owned());
+    let grace = Duration::from_secs(app.cfg.shutdown_grace_secs);
+    tokio::select! {
+        r = serve => r?,
+        () = async { stop.cancelled().await; tokio::time::sleep(grace).await } => {}
+    }
+    // Let running work finish; the next start marks the rest as retryable.
+    app.tasks.close();
+    let _ = tokio::time::timeout(grace, app.tasks.wait()).await;
+    tracing::info!("server stopped");
+    Ok(())
+}
