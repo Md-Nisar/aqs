@@ -9,6 +9,7 @@
 //! keeps the control connection and receives kill orders. The *engine*, the child
 //! that runs SQL, inherits the data connection as its standard input.
 
+pub use aqs_core::ColumnInfo;
 use aqs_core::ErrorCode;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
@@ -81,13 +82,6 @@ pub enum ToEngine {
     ReadCsv { job_id: Uuid, file: String },
     /// Stops the running job with this ID and attempt.
     Interrupt { id: Uuid, attempt: i32 },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ColumnInfo {
-    pub name: String,
-    #[serde(rename = "type")]
-    pub data_type: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

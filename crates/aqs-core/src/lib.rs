@@ -57,6 +57,14 @@ impl Permission {
     }
 }
 
+/// A column of a dataset or a result, with its DuckDB type name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnInfo {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub data_type: String,
+}
+
 /// Dataset names become view names, so keep them to plain lower-case identifiers.
 pub fn validate_dataset_name(name: &str) -> Result<()> {
     let mut chars = name.chars();
