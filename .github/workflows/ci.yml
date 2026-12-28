@@ -61,6 +61,25 @@ jobs:
           cache-to: type=gha,mode=max
       - run: python3 scripts/deployment_test.py
 
+  # Another random run every night. To repeat one: FUZZ_SEED=<seed from the log>.
+  fuzz:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.100 --profile minimal && rustup default 1.100
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/dev-deps.sh
+      - run: scripts/fuzz.sh ${{ github.run_id }} 600
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz
+          path: |
+            target/fuzz-*.sql
+            target/fuzz-*.log
+
   # The same engine suites on DuckDB as the image compiles it, since the function lists of
   # the two builds can differ.
   bundled-engine:

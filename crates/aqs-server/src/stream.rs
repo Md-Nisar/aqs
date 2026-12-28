@@ -273,3 +273,86 @@ pub async fn run<S: BatchSink>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::{
+        array::{ArrayRef, Int64Array, ListArray, StringArray},
+        datatypes::Int32Type,
+        ipc::writer::StreamWriter,
+    };
+    use std::sync::Arc;
+
+    /// Whatever a worker sends, reading it ends in batches or an error.
+    #[test]
+    fn damaged_streams_are_errors() {
+        let columns: [(&str, ArrayRef); 3] = [
+            ("i", Arc::new(Int64Array::from(vec![Some(1), None, Some(3)]))),
+            ("s", Arc::new(StringArray::from(vec![Some("a"), None, Some("some longer text")]))),
+            (
+                "l",
+                Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>([
+                    Some(vec![Some(1), None]),
+                    None,
+                    Some(vec![]),
+                ])),
+            ),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let mut w = StreamWriter::try_new(vec![], &batch.schema()).unwrap();
+        w.write(&batch).unwrap();
+        w.write(&batch).unwrap();
+        let good = w.into_inner().unwrap();
+
+        let read = |data: &[u8], chunk: usize| -> Result<usize, ()> {
+            let (mut framing, mut decoder, mut rows) = (Framing::Prefix(vec![]), StreamDecoder::new(), 0);
+            for part in data.chunks(chunk) {
+                framing.check(part).map_err(drop)?;
+                let mut buf = Buffer::from_vec(part.to_vec());
+                while !buf.is_empty() {
+                    if let Some(b) = decoder.decode(&mut buf).map_err(drop)? {
+                        // What the sinks do with it.
+                        crate::json::rows(std::slice::from_ref(&b), 1 << 20).map_err(drop)?;
+                        rows += b.num_rows();
+                    }
+                }
+            }
+            Ok(rows)
+        };
+        for chunk in [1, 7, 100, 1 << 20] {
+            assert_eq!(read(&good, chunk), Ok(6));
+        }
+
+        let mut seed: u64 = std::env::var("FUZZ_SEED").map_or(1, |s| s.parse().unwrap());
+        let seconds: u64 = std::env::var("FUZZ_SECONDS").map_or(0, |s| s.parse().unwrap());
+        println!("FUZZ_SEED={seed}");
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let (started, mut cases, mut errors) = (Instant::now(), 0, 0);
+        while cases < 20_000 || started.elapsed().as_secs() < seconds {
+            cases += 1;
+            let mut data = good.clone();
+            for _ in 0..=next(3) {
+                let at = next(data.len());
+                match next(4) {
+                    0 => data[at] ^= 1 << next(8),
+                    1 => data[at] = [0, 1, 0x7f, 0x80, 0xff][next(5)],
+                    2 => data.truncate(at.max(1)),
+                    _ => drop(data.drain(at..(at + next(16)).min(data.len()))),
+                }
+                if data.is_empty() {
+                    data.push(0);
+                }
+            }
+            let chunk = 1 + next(data.len());
+            let result = std::panic::catch_unwind(|| read(&data, chunk));
+            errors += usize::from(
+                result.unwrap_or_else(|_| panic!("case {cases} panicked, chunk {chunk}: {data:?}")).is_err(),
+            );
+        }
+        assert!(errors > cases / 10, "{errors} errors in {cases} cases");
+    }
+}

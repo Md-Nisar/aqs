@@ -92,6 +92,8 @@ scripts/coverage.sh     # the same tests, with a coverage report
 | Row-level security, state races | `crates/aqs-store/tests/postgres.rs`, `crates/aqs-core/src/state.rs` |
 | The server against a hostile worker | `crates/aqs-cli/tests/hostile_worker.rs` |
 | Memory limits, networks, privileges, backup in containers | `scripts/deployment_test.py` |
+| Random SQL, damaged files and messages; nightly with a new seed | `scripts/fuzz.sh` |
+| Hours of mixed load, with or without injected failures | `scripts/soak_test.py` |
 | Load | `scripts/load_test.py` |
 
 After changing SQL in `aqs-store`: `cargo sqlx prepare` in that crate, with `DATABASE_URL` set to a database that has all its migrations. After changing the API: `cargo run -p aqs-cli -- openapi > docs/openapi.json`.

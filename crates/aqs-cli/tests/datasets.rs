@@ -3,7 +3,7 @@ mod common;
 use common::*;
 use reqwest::Method;
 use serde_json::json;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn versions_csv_and_bad_files() {
@@ -136,19 +136,45 @@ async fn many_files_and_concurrent_commits() {
 
 /// Damaged files may fail or even crash an engine, but only their own job.
 #[tokio::test(flavor = "multi_thread")]
-async fn damaged_parquet_never_hurts_the_service() {
+async fn damaged_files_never_hurt_the_service() {
     let s = Stack::start(2).await;
     let a = s.project("a").await;
-    a.post("/v1/datasets", json!({ "name": "d" })).await.ok(201);
+    for name in ["d", "csv"] {
+        a.post("/v1/datasets", json!({ "name": name })).await.ok(201);
+    }
     let good = parquet("some text ", 0, 3000);
-    // A fixed sequence, so that a failure can be repeated.
-    let mut seed = 42u64;
+    let table: String = (0..3000).map(|i| format!("{i},\"text {i}\",{}.5,2026-01-02\n", i % 7)).collect();
+    let table = format!("id,label,amount,day\n{table}").into_bytes();
+    // A fixed sequence, so that a failure can be repeated. Nightly runs choose another one.
+    let mut seed: u64 = env("FUZZ_SEED", "42").parse().unwrap();
+    let limit = Duration::from_secs(env("FUZZ_SECONDS", "0").parse().unwrap());
+    println!("FUZZ_SEED={seed}");
+    let started = Instant::now();
     let mut next = |n: usize| {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (seed >> 33) as usize % n
     };
     let (mut ready, mut failed) = (0, 0);
-    for round in 0..24 {
+    for round in 0.. {
+        if round >= 24 && started.elapsed() >= limit {
+            break;
+        }
+        if round % 4 == 3 {
+            let mut f = table.clone();
+            for _ in 0..=next(6) {
+                let at = next(f.len());
+                match next(4) {
+                    0 => f[at] = next(256) as u8,
+                    1 => f.truncate(at.max(1)),
+                    2 => f.insert(at, b"\"\n\r,;\\\0\xff"[next(8)]),
+                    _ => f.extend_from_within(at..(at + next(5000)).min(f.len())),
+                }
+            }
+            a.upload("csv", "f.csv", f).await.ok(201);
+            let v = a.post("/v1/datasets/csv/versions", json!({ "wait_ms": 30000 })).await.ok(200);
+            assert!(v["state"] == "READY" || v["error_code"] != "INTERNAL", "round {round}: {v}");
+            continue;
+        }
         let mut f = good.clone();
         let footer = f.len() - 700;
         for _ in 0..=next(4) {
@@ -164,7 +190,7 @@ async fn damaged_parquet_never_hurts_the_service() {
             assert!(is_final(&q), "{q}");
         } else {
             failed += 1;
-            assert!(v["error_code"] != "INTERNAL", "{v}");
+            assert!(v["error_code"] != "INTERNAL", "round {round}: {v}");
         }
     }
     println!("ready {ready}, failed {failed}");
