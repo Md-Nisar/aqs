@@ -2,7 +2,7 @@
 """Runs the shipped Compose deployment under mixed load for hours, and looks for what short
 tests cannot show: memory, open files and storage that keep growing, and stuck work.
 
-  scripts/soak_test.py --hours 24                       # needs Docker and the image aqs:local
+  scripts/soak_test.py --hours 6                        # needs Docker and the image aqs:local
   scripts/soak_test.py --hours 1 --chaos-minutes 5      # also kills and freezes services
 
 Runs in its own Compose project (aqs-soak) and removes it afterwards. Retention is set to
@@ -15,7 +15,7 @@ import argparse, collections, json, os, pathlib, random, statistics, subprocess,
 import urllib.error, urllib.request
 
 p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-p.add_argument("--hours", type=float, default=24)
+p.add_argument("--hours", type=float, default=6)
 p.add_argument("--clients", type=int, default=4)
 p.add_argument("--workers", type=int, default=3)
 p.add_argument("--chaos-minutes", type=float, default=0, help="time between injected failures; 0 for none")

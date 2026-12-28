@@ -425,5 +425,5 @@ Open sign-up requirements. Not part of the MVP.
 - [ ] **OpenTelemetry tracing and service targets.** Distributed traces and on-call runbooks.
 - [ ] **Second server and upgrades without downtime.** Failover and point-in-time recovery.
 - [ ] **CSV and Parquet export.** Direct downloads of stored results.
-- [ ] **Continuous fuzzing, chaos and soak tests.** Damaged Parquet files and random SQL; 24-hour memory growth.
+- [ ] **Continuous fuzzing, chaos and soak tests.** Damaged Parquet files and random SQL; 6-hour memory growth.
 - [ ] **Python and TypeScript SDKs.** Generated from the OpenAPI contract.

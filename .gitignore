@@ -7,3 +7,4 @@
 !.env.example
 *.dump
 *.dump.part
+soak-samples.csv
