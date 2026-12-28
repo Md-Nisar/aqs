@@ -5,7 +5,12 @@
 use crate::pool::Lease;
 use aqs_core::{AqsError, ErrorCode, redact_urls};
 use aqs_protocol::{ColumnInfo, FileInfo, Frame, FromEngine, RunStats, ToEngine};
-use arrow::{array::RecordBatch, buffer::Buffer, datatypes::SchemaRef, ipc::reader::StreamDecoder};
+use arrow::{
+    array::RecordBatch,
+    buffer::Buffer,
+    datatypes::SchemaRef,
+    ipc::{reader::StreamDecoder, root_as_message},
+};
 use metrics::{counter, histogram};
 use std::time::{Duration, Instant};
 use tokio::time::sleep_until;
@@ -41,6 +46,90 @@ pub struct Output {
     pub inspected: Option<(Vec<ColumnInfo>, Vec<FileInfo>)>,
 }
 
+/// Largest Arrow message taken from a worker. It is buffered whole before it is decoded.
+const MAX_MESSAGE: usize = 256 << 20;
+const MAX_HEADER: usize = 16 << 20;
+
+/// Reads the framing of an Arrow stream ahead of the decoder. The decoder would inflate
+/// compressed buffers to any size; workers never send them, so they are refused.
+#[derive(Debug)]
+enum Framing {
+    Prefix(Vec<u8>),
+    Header { want: usize, bytes: Vec<u8> },
+    Body { left: usize },
+}
+
+impl Framing {
+    fn malformed(what: &str) -> AqsError {
+        tracing::error!(what, "malformed Arrow data from a worker");
+        AqsError::new(ErrorCode::WorkerLost, "the worker sent malformed data")
+    }
+
+    fn check(&mut self, mut data: &[u8]) -> Result<(), AqsError> {
+        let mut take = |n: usize| {
+            let (head, rest) = data.split_at(n.min(data.len()));
+            data = rest;
+            head
+        };
+        loop {
+            match self {
+                Framing::Prefix(p) => {
+                    let got = take(8 - p.len());
+                    p.extend_from_slice(got);
+                    if p.len() < 8 {
+                        return Ok(());
+                    }
+                    let want = u32::from_le_bytes([p[4], p[5], p[6], p[7]]) as usize;
+                    if p[..4] != [0xff; 4] || want > MAX_HEADER {
+                        return Err(Self::malformed("message prefix"));
+                    }
+                    *self = if want == 0 { Framing::Prefix(vec![]) } else { Framing::Header { want, bytes: vec![] } };
+                }
+                Framing::Header { want, bytes } => {
+                    let got = take(*want - bytes.len());
+                    bytes.extend_from_slice(got);
+                    if bytes.len() < *want {
+                        return Ok(());
+                    }
+                    let m = root_as_message(bytes).map_err(|_| Self::malformed("message header"))?;
+                    let batch = m.header_as_record_batch().or_else(|| m.header_as_dictionary_batch()?.data());
+                    if batch.is_some_and(|b| b.compression().is_some()) {
+                        return Err(Self::malformed("compressed batch"));
+                    }
+                    let left = usize::try_from(m.bodyLength()).map_err(|_| Self::malformed("body length"))?;
+                    if left > MAX_MESSAGE {
+                        return Err(AqsError::new(
+                            ErrorCode::ResultTooLarge,
+                            "the values are too large: 2,048 consecutive rows may have at most 256 MB",
+                        ));
+                    }
+                    *self = if left == 0 { Framing::Prefix(vec![]) } else { Framing::Body { left } };
+                }
+                Framing::Body { left } => {
+                    *left -= take(*left).len();
+                    if *left > 0 {
+                        return Ok(());
+                    }
+                    *self = Framing::Prefix(vec![]);
+                }
+            }
+        }
+    }
+}
+
+/// Statistics are stored and summed up, so a worker must not be able to send any number.
+fn plausible(s: RunStats, elapsed: Duration) -> RunStats {
+    const MAX: u64 = 1 << 50;
+    RunStats {
+        rows: s.rows.min(MAX),
+        engine_micros: s.engine_micros.min(elapsed.as_micros() as u64),
+        bytes_scanned: s.bytes_scanned.min(MAX),
+        spill_bytes: s.spill_bytes.min(MAX),
+        peak_rss_bytes: s.peak_rss_bytes.min(MAX),
+        engine_memory_bytes: s.engine_memory_bytes.min(MAX),
+    }
+}
+
 fn job_id(job: &ToEngine) -> (Uuid, i32) {
     match job {
         ToEngine::Query { query_id, attempt, .. } => (*query_id, *attempt),
@@ -60,16 +149,26 @@ pub async fn run<S: BatchSink>(
     sink: &mut S,
 ) -> (Option<Lease>, Result<Output, AqsError>) {
     let (id, attempt) = job_id(job);
-    if let Err(e) = lease.send(job).await {
-        return (None, Err(e));
-    }
+    let inspects = matches!(job, ToEngine::InspectParquet { .. } | ToEngine::SniffCsv { .. });
+    let started = Instant::now();
     let deadline = limits.deadline.into();
     let mut out = Output::default();
     let mut decoder = StreamDecoder::new();
+    let mut framing = Framing::Prefix(vec![]);
     // Set once the job has to end early, with the reason and the time of the interrupt.
     let mut stopping: Option<(AqsError, Instant)> = None;
     let timed_out = || AqsError::new(ErrorCode::QueryTimedOut, "the query reached its time limit");
     let cancelled = || AqsError::new(ErrorCode::QueryCancelled, "cancelled by request");
+    // A worker that does not read must not hold up a cancel or the deadline.
+    let sent = tokio::select! {
+        biased;
+        () = limits.cancel.cancelled() => Err(cancelled()),
+        () = sleep_until(deadline) => Err(timed_out()),
+        r = lease.send(job) => r,
+    };
+    if let Err(e) = sent {
+        return (None, Err(e));
+    }
 
     loop {
         let mut stop: Option<AqsError> = None;
@@ -100,6 +199,8 @@ pub async fn run<S: BatchSink>(
                             ErrorCode::ResultTooLarge,
                             format!("the result is larger than the limit of {} bytes", limits.max_bytes),
                         ));
+                    } else if let Err(e) = framing.check(&bytes) {
+                        return (None, Err(e));
                     } else {
                         let mut buf = Buffer::from_vec(bytes);
                         while stop.is_none() && !buf.is_empty() {
@@ -124,19 +225,22 @@ pub async fn run<S: BatchSink>(
                 }
                 Ok(Frame::Control(msg)) => match msg {
                     FromEngine::Accepted { datasets } => out.datasets = datasets,
-                    FromEngine::Finished { stats } => {
+                    FromEngine::Finished { stats } if !inspects => {
                         if let Some((reason, at)) = stopping {
                             histogram!("aqs_interrupt_to_stop_seconds", "how" => "interrupt").record(at.elapsed().as_secs_f64());
                             return (Some(lease), Err(reason));
                         }
-                        out.stats = stats;
+                        out.stats = plausible(stats, started.elapsed());
                         out.schema = decoder.schema();
                         if out.schema.is_none() || decoder.finish().is_err() {
                             return (None, Err(AqsError::new(ErrorCode::WorkerLost, "the worker sent an incomplete result")));
                         }
                         return (Some(lease), Ok(out));
                     }
-                    FromEngine::Inspected { columns, files } => {
+                    FromEngine::Inspected { columns, files } if inspects => {
+                        if let Some((reason, _)) = stopping {
+                            return (Some(lease), Err(reason));
+                        }
                         out.inspected = Some((columns, files));
                         return (Some(lease), Ok(out));
                     }
@@ -148,9 +252,11 @@ pub async fn run<S: BatchSink>(
                             }
                             None => AqsError::new(code, redact_urls(&message)),
                         };
-                        return (Some(lease), Err(e));
+                        // After an internal error DuckDB refuses everything else.
+                        let reusable = code != ErrorCode::Internal;
+                        return (reusable.then_some(lease), Err(e));
                     }
-                    FromEngine::Ready { .. } | FromEngine::Bound | FromEngine::BindFailed { .. } => {
+                    _ => {
                         return (None, Err(AqsError::new(ErrorCode::WorkerLost, "the worker broke the protocol")));
                     }
                 },
@@ -158,8 +264,11 @@ pub async fn run<S: BatchSink>(
         }
         if let Some(reason) = stop {
             stopping = Some((reason, Instant::now()));
-            if let Err(e) = lease.send(&ToEngine::Interrupt { id, attempt }).await {
-                return (None, Err(stopping.map_or(e, |(reason, _)| reason)));
+            let interrupt = tokio::time::timeout(limits.grace, lease.send(&ToEngine::Interrupt { id, attempt })).await;
+            if !matches!(interrupt, Ok(Ok(())))
+                && let Some((reason, _)) = stopping
+            {
+                return (None, Err(reason));
             }
         }
     }

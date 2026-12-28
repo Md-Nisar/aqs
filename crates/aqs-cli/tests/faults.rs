@@ -72,6 +72,7 @@ async fn repeated_server_crashes_leave_nothing_open() {
     }
     let pending = s.sql::<i64>("SELECT count(*) FROM dataset_versions WHERE state = 'PENDING'").await;
     assert_eq!(pending, [0]);
+    s.assert_no_stray_objects(&a).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -146,4 +147,101 @@ async fn storage_outage() {
     a.upload("t", "b.parquet", parquet("a", 0, 10)).await.fails(503, "STORAGE_UNAVAILABLE");
     s.s3_link.restore();
     assert_eq!(a.rows("SELECT count(*)::INTEGER FROM t").await, json!([[10]]));
+}
+
+/// The store fails while CSV types are read: not the customer's fault, and retryable.
+#[tokio::test(flavor = "multi_thread")]
+async fn storage_outage_during_a_commit() {
+    let s = Stack::start(1).await;
+    let a = s.project("a").await;
+    a.post("/v1/datasets", json!({ "name": "t" })).await.ok(201);
+    a.upload("t", "a.csv", b"a\n1\n".to_vec()).await.ok(201);
+    s.s3_link.cut();
+    let v = a.post("/v1/datasets/t/versions", json!({ "wait_ms": 30000 })).await.ok(200);
+    assert_eq!((&v["state"], &v["error_code"]), (&json!("FAILED"), &json!("STORAGE_UNAVAILABLE")), "{v}");
+    let metrics = async |line: &str| {
+        let until = Instant::now() + Duration::from_secs(15);
+        while !s.metrics().await.lines().any(|l| l == line) {
+            assert!(Instant::now() < until, "{line}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    metrics("aqs_storage_up 0").await;
+    metrics("aqs_database_up 1").await;
+    s.s3_link.restore();
+    metrics("aqs_storage_up 1").await;
+    a.commit("t", "replace").await;
+    s.assert_no_stray_objects(&a).await;
+}
+
+/// SIGTERM lets running work finish and leaves waiting work for the next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn graceful_restart_loses_nothing() {
+    let mut s = Stack::start(2).await;
+    let a = s.project("a").await;
+    s.set_limits(&a, json!({ "max_running": 1 })).await;
+    let mut ids = vec![];
+    for _ in 0..4 {
+        ids.push(a.submit("SELECT count(*)::INTEGER FROM range(400000000) WHERE range % 7 = 1").await);
+    }
+    a.wait_state(&ids[0], "RUNNING").await;
+    let server = s.server.take().unwrap();
+    tokio::task::spawn_blocking(|| server.stop()).await.unwrap();
+    let left = s.sql::<i64>("SELECT count(*) FROM queries WHERE state = 'QUEUED'").await;
+    assert_eq!(left, [3], "nothing new starts during a shutdown");
+    s.start_server();
+    s.wait_ready().await;
+    for id in ids {
+        assert_eq!(a.wait_final(&id).await["state"], "SUCCEEDED");
+    }
+}
+
+/// A version without a task would block its dataset for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn abandoned_versions_are_failed() {
+    let s = Stack::start(1).await;
+    let a = s.project("a").await;
+    a.dataset("t", "a.parquet", parquet("a", 0, 10)).await;
+    s.sql::<i32>(
+        "INSERT INTO dataset_versions (id, project_id, dataset_id, version, state, mode, created_by, created_at)
+         SELECT gen_random_uuid(), project_id, dataset_id, 2, 'PENDING', 'append', created_by, now() - interval '1 minute'
+         FROM dataset_versions RETURNING version",
+    )
+    .await;
+    let until = Instant::now() + Duration::from_secs(10);
+    while a.get("/v1/datasets/t/versions/2").await.ok(200)["state"] != "FAILED" {
+        assert!(Instant::now() < until);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    a.upload("t", "b.parquet", parquet("a", 0, 10)).await.ok(201);
+    assert_eq!(a.commit("t", "append").await["version"], 3);
+}
+
+/// One clean-up run handles any backlog. The only run here is the one at start-up.
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_keeps_pace() {
+    let mut s = Stack::with(1, &[("AQS_RETENTION__SWEEP_EVERY_SECS", "3600")]).await;
+    let a = s.project("a").await;
+    let id = a.query("SELECT 1").await["id"].as_str().unwrap().to_owned();
+    s.server.take().unwrap().crash();
+    s.sql::<i32>("INSERT INTO object_deletions SELECT 'none/' || i, now() FROM generate_series(1, 1200) i RETURNING 1")
+        .await;
+    s.sql::<i32>(&format!(
+        "WITH q AS (INSERT INTO queries (id, created_at, project_id, api_key_id, state, sql_fingerprint, timeout_ms,
+                      max_result_bytes, deadline)
+           SELECT gen_random_uuid(), created_at, project_id, api_key_id, state, '', 1, 1, now()
+           FROM queries, generate_series(1, 1200) WHERE id = '{id}' RETURNING *)
+         INSERT INTO query_results (query_id, query_created_at, project_id, schema, row_count, byte_count,
+           segment_count, inline_data, expires_at)
+         SELECT id, created_at, project_id, '[]', 0, 0, 0, '', now() - interval '1 hour' FROM q RETURNING 1"
+    ))
+    .await;
+    s.start_server();
+    let until = Instant::now() + Duration::from_secs(30);
+    let left = "SELECT (SELECT count(*) FROM object_deletions)
+                     + (SELECT count(*) FROM query_results WHERE purged_at IS NULL AND expires_at < now())";
+    while s.sql::<i64>(left).await != [0] {
+        assert!(Instant::now() < until, "{:?}", s.sql::<i64>(left).await);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO object_deletions (object_key, delete_after) SELECT k, $2 FROM unnest($1::text[]) k\n             ON CONFLICT (object_key) DO UPDATE SET delete_after = excluded.delete_after",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1973844a75c7845f097ccea828b8f4b7c8e0bb29edcde3654149caf336437b2c"
+}

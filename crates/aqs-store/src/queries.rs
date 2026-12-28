@@ -143,7 +143,45 @@ async fn transition(
     Ok(n == 1)
 }
 
+/// Whether an earlier call already made this change. Callers repeat a call when the
+/// connection breaks, and the first one may have been committed without an answer.
+async fn already(tx: &mut Tx, id: Uuid, attempt: i32, state: QueryState) -> StoreResult<bool> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM queries WHERE id = $1 AND created_at = $2 AND attempt = $3 AND state = $4) AS "e!""#,
+        id,
+        partition_time(id)?,
+        attempt,
+        state.as_str()
+    )
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// The query an idempotency key belongs to. Fails if it came with a different request.
+async fn replay(tx: &mut Tx, project: Uuid, i: Idempotency<'_>) -> StoreResult<Option<Uuid>> {
+    let old = sqlx::query!(
+        "SELECT request_hash, query_id FROM idempotency_keys WHERE project_id = $1 AND key = $2 AND expires_at > now()",
+        project,
+        i.key
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+    match old {
+        Some(o) if o.request_hash != i.request_hash => {
+            Err(AqsError::new(ErrorCode::IdempotencyMismatch, "this Idempotency-Key was used with a different request")
+                .into())
+        }
+        o => Ok(o.map(|o| o.query_id)),
+    }
+}
+
 impl Db {
+    /// Finds the query of a repeated request, before it is admitted to the queue.
+    pub async fn find_replay(&self, project: Uuid, idem: Idempotency<'_>) -> StoreResult<Option<Uuid>> {
+        let mut tx = self.begin(Scope::Project(project)).await?;
+        replay(&mut tx, project, idem).await
+    }
+
     /// Saves a query as `QUEUED`, or finds the one an idempotency key already created.
     pub async fn submit_query(&self, q: &NewQuery, idem: Option<Idempotency<'_>>) -> StoreResult<Submitted> {
         let mut tx = self.begin(Scope::Project(q.project_id)).await?;
@@ -167,21 +205,9 @@ impl Db {
             .await?
             .rows_affected();
             if inserted == 0 {
-                let old = sqlx::query!(
-                    "SELECT request_hash, query_id FROM idempotency_keys WHERE project_id = $1 AND key = $2",
-                    q.project_id,
-                    i.key
-                )
-                .fetch_one(&mut *tx)
-                .await?;
-                if old.request_hash != i.request_hash {
-                    return Err(AqsError::new(
-                        ErrorCode::IdempotencyMismatch,
-                        "this Idempotency-Key was used with a different request",
-                    )
-                    .into());
-                }
-                return Ok(Submitted::Replay(old.query_id));
+                let old = replay(&mut tx, q.project_id, i).await?;
+                let old = old.ok_or_else(|| AqsError::new(ErrorCode::Unavailable, "try again"))?;
+                return Ok(Submitted::Replay(old));
             }
         }
         sqlx::query!(
@@ -219,6 +245,20 @@ impl Db {
         )
         .fetch_optional(&mut *tx)
         .await?;
+        let attempt = match attempt {
+            // As in `already`: this worker was given this query by an earlier call.
+            None => {
+                sqlx::query_scalar!(
+                    "SELECT attempt FROM queries WHERE id = $1 AND created_at = $2 AND state = 'RUNNING' AND worker_id = $3",
+                    id,
+                    partition_time(id)?,
+                    worker
+                )
+                .fetch_optional(&mut *tx)
+                .await?
+            }
+            a => a,
+        };
         tx.commit().await?;
         Ok(attempt)
     }
@@ -234,7 +274,8 @@ impl Db {
         error: Option<&AqsError>,
     ) -> StoreResult<bool> {
         let mut tx = self.begin(Scope::Project(project)).await?;
-        let moved = transition(&mut tx, project, id, attempt, to, error).await?;
+        let moved = transition(&mut tx, project, id, attempt, to, error).await?
+            || (to == QueryState::Finalizing && already(&mut tx, id, attempt, to).await?);
         tx.commit().await?;
         Ok(moved)
     }
@@ -250,7 +291,7 @@ impl Db {
     ) -> StoreResult<bool> {
         let mut tx = self.begin(Scope::Project(project)).await?;
         if !transition(&mut tx, project, id, attempt, QueryState::Succeeded, None).await? {
-            return Ok(false);
+            return already(&mut tx, id, attempt, QueryState::Succeeded).await;
         }
         let at = partition_time(id)?;
         sqlx::query!(
@@ -420,19 +461,25 @@ impl Db {
     pub async fn recover_queries(&self) -> StoreResult<(u64, Vec<QueryRow>)> {
         let mut tx = self.begin(Scope::System).await?;
         let error = AqsError::new(ErrorCode::ServerRestarted, "the server restarted while the query was running");
-        let failed = sqlx::query!(
-            "UPDATE queries SET
-               state = CASE WHEN cancel_requested_at IS NULL THEN 'FAILED' ELSE 'CANCELLED' END,
-               error_code = CASE WHEN cancel_requested_at IS NULL THEN $1 ELSE 'QUERY_CANCELLED' END,
-               error_message = CASE WHEN cancel_requested_at IS NULL THEN $2 ELSE 'cancelled' END,
-               retryable = cancel_requested_at IS NULL, finished_at = now()
-             WHERE state IN ('RUNNING', 'FINALIZING')",
+        let failed = sqlx::query_scalar!(
+            r#"WITH lost AS (
+               UPDATE queries SET
+                 state = CASE WHEN cancel_requested_at IS NULL THEN 'FAILED' ELSE 'CANCELLED' END,
+                 error_code = CASE WHEN cancel_requested_at IS NULL THEN $1 ELSE 'QUERY_CANCELLED' END,
+                 error_message = CASE WHEN cancel_requested_at IS NULL THEN $2 ELSE 'cancelled' END,
+                 retryable = cancel_requested_at IS NULL, finished_at = now()
+               WHERE state IN ('RUNNING', 'FINALIZING') RETURNING id, project_id),
+             objects AS (
+               INSERT INTO object_deletions (object_key, delete_after)
+               SELECT c.prefix || '/q/' || lost.id || '/', now()
+               FROM lost JOIN storage_connections c ON c.project_id = lost.project_id AND c.provider = 'managed'
+               ON CONFLICT DO NOTHING)
+             SELECT count(*) AS "n!" FROM lost"#,
             error.code.as_str(),
             error.message
         )
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        .fetch_one(&mut *tx)
+        .await? as u64;
         let queued = sqlx::query_as!(
             QueryRow,
             r#"SELECT id, project_id, api_key_id, state, attempt, sql_encrypted, sql_fingerprint, timeout_ms,

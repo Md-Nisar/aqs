@@ -61,6 +61,9 @@ pub struct ResultConfig {
     pub page_bytes: usize,
     pub ttl_secs: u64,
     pub cache_bytes: u64,
+    /// Reads of results that are not stored inline. Each holds up to one segment.
+    pub max_concurrent_reads: usize,
+    pub max_concurrent_reads_per_project: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -69,6 +72,11 @@ pub struct UploadConfig {
     pub max_file_bytes: u64,
     /// Uploads that no version used are deleted after this time.
     pub pending_ttl_secs: u64,
+    /// Each upload holds up to 24 MB in memory.
+    pub max_concurrent: usize,
+    pub max_concurrent_per_project: usize,
+    /// An upload that sends nothing for this long is ended.
+    pub idle_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -127,13 +135,21 @@ impl Default for ResultConfig {
             page_bytes: 4 << 20,
             ttl_secs: 24 * 3600,
             cache_bytes: 256 << 20,
+            max_concurrent_reads: 32,
+            max_concurrent_reads_per_project: 8,
         }
     }
 }
 
 impl Default for UploadConfig {
     fn default() -> Self {
-        Self { max_file_bytes: 10 << 30, pending_ttl_secs: 24 * 3600 }
+        Self {
+            max_file_bytes: 10 << 30,
+            pending_ttl_secs: 24 * 3600,
+            max_concurrent: 32,
+            max_concurrent_per_project: 8,
+            idle_timeout_secs: 30,
+        }
     }
 }
 

@@ -173,3 +173,63 @@ async fn damaged_parquet_never_hurts_the_service() {
     a.commit("d", "replace").await;
     assert_eq!(a.rows("SELECT count(*)::INTEGER FROM d").await, json!([[3000]]));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_and_interrupted_uploads_leave_nothing_behind() {
+    let s = Stack::with(1, &[("AQS_UPLOADS__IDLE_TIMEOUT_SECS", "8")]).await;
+    let a = s.project("a").await;
+    a.post("/v1/datasets", json!({ "name": "t" })).await.ok(201);
+    // The first file is converted before the second one fails.
+    let good: String = "a,b\n".to_owned() + &"1,x\n".repeat(30_000);
+    let bad = good.clone() + "not a number,x\n";
+    a.upload("t", "1.csv", good.clone().into()).await.ok(201);
+    a.upload("t", "2.csv", bad.into()).await.ok(201);
+    let v = a.post("/v1/datasets/t/versions", json!({ "wait_ms": 30000 })).await.ok(200);
+    assert_eq!((&v["state"], &v["error_code"]), (&json!("FAILED"), &json!("INVALID_DATA")), "{v}");
+    s.assert_no_stray_objects(&a).await;
+
+    // Uploads that stall: at most 8 at once, and not for long.
+    let stalled = |i: usize| {
+        let (first, never) = (bytes::Bytes::from(vec![b'x'; 100_000]), std::future::pending());
+        let body = futures_util::stream::once(async { Ok::<_, std::io::Error>(first) });
+        let body = futures_util::StreamExt::chain(body, futures_util::stream::once(never));
+        let r = a.request(Method::PUT, &format!("/v1/datasets/t/files/s{i}.csv"));
+        tokio::spawn(Api::finish(r.body(reqwest::Body::wrap_stream(body))))
+    };
+    let mut open: Vec<_> = (0..8).map(stalled).collect();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    a.upload("t", "9.csv", good.clone().into()).await.fails(429, "RATE_LIMITED");
+    let other = s.project("b").await;
+    other.dataset("t", "1.csv", good.clone().into()).await;
+    // This client goes away instead of waiting for the server.
+    open.pop().unwrap().abort();
+    for o in open {
+        o.await.unwrap().fails(400, "INVALID_REQUEST");
+    }
+    a.upload("t", "2.csv", good.into()).await.ok(201);
+    assert_eq!(a.commit("t", "replace").await["row_count"], 60_000);
+    s.assert_no_stray_objects(&a).await;
+}
+
+/// Wide rows must not collect in the server's memory until 500,000 of them have arrived.
+#[tokio::test(flavor = "multi_thread")]
+async fn wide_rows_make_small_row_groups() {
+    let s = Stack::start(1).await;
+    let a = s.project("a").await;
+    let mut x = 1u64;
+    let mut csv = b"a\n".to_vec();
+    for _ in 0..50_000 {
+        for _ in 0..300 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            csv.extend(x.to_le_bytes().map(|b| b'0' + b % 64).map(|b| if b == b'"' || b == b',' { b'a' } else { b }));
+        }
+        csv.push(b'\n');
+    }
+    a.dataset("t", "a.csv", csv).await;
+    let v = a.get("/v1/datasets/t/versions/1").await.ok(200);
+    let groups = v["files"][0]["row_groups"].as_i64().unwrap();
+    assert!((2..6).contains(&groups), "{v}");
+    assert_eq!(a.rows("SELECT count(*)::INTEGER, min(length(a))::INTEGER FROM t").await, json!([[50000, 2400]]));
+}

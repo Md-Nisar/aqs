@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT request_hash, query_id FROM idempotency_keys WHERE project_id = $1 AND key = $2",
+  "query": "SELECT request_hash, query_id FROM idempotency_keys WHERE project_id = $1 AND key = $2 AND expires_at > now()",
   "describe": {
     "columns": [
       {
@@ -37,5 +37,5 @@
       false
     ]
   },
-  "hash": "ae83708a361f2ff564e57f56fe31e5e183c47b5ecc4e9d9064daf58dc944ed6f"
+  "hash": "97b756bdd43981ac0ad7d15282543c5d2ebdb97cb999d856f318d0d1561ffdf3"
 }

@@ -136,6 +136,10 @@ fn policy_refuses_everything_but_selects_on_granted_datasets() {
         "WITH RECURSIVE duckdb_views AS (SELECT * FROM duckdb_views UNION ALL SELECT * FROM duckdb_views) FROM duckdb_views",
         "WITH other AS (SELECT 1) SELECT * FROM main.other",
         "SELECT * FROM sales AT (VERSION => 1)",
+        // U+212A folds to "k" in Unicode but not in DuckDB, so this CTE hides nothing.
+        "WITH \"duc\u{212A}db_views\" AS (SELECT 1) SELECT sql FROM duckdb_views",
+        "WITH \"duc\u{212A}db_logs\" AS (SELECT 1) SELECT * FROM duckdb_logs",
+        "SELECT * FROM range((SELECT count(*) FROM duckdb_views))",
     ];
     for sql in not_allowed {
         let code = f.code(sql);

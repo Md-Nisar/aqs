@@ -148,12 +148,17 @@ name = "aqs-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aqs-core",
+ "aqs-protocol",
  "aqs-server",
  "aqs-store",
  "aqs-worker",
  "arrow",
+ "bytes",
  "clap",
  "config",
+ "futures-util",
+ "object_store",
  "parquet",
  "reqwest",
  "serde_json",

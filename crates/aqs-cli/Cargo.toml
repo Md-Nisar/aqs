@@ -26,6 +26,11 @@ tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 [dev-dependencies]
+aqs-core.workspace = true
+aqs-protocol.workspace = true
+bytes = "1"
+futures-util = "0.3"
+object_store = { version = "0.14", default-features = false }
 arrow.workspace = true
 parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }

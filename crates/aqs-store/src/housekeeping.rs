@@ -5,7 +5,8 @@ use aqs_core::{AqsError, ErrorCode};
 use sqlx::types::time::OffsetDateTime;
 use uuid::Uuid;
 
-const BATCH: i64 = 500;
+/// Most rows one step handles. A step that returns this many has more to do.
+pub const BATCH: i64 = 500;
 
 impl Db {
     pub async fn ensure_partitions(&self, months_ahead: i32) -> StoreResult<i32> {
@@ -99,6 +100,30 @@ impl Db {
         .await?)
     }
 
+    /// Puts a deletion that failed behind the others.
+    pub async fn deletion_failed(&self, key: &str) -> StoreResult<()> {
+        let mut tx = self.begin(Scope::System).await?;
+        sqlx::query!(
+            "UPDATE object_deletions SET delete_after = now() + interval '10 minutes' WHERE object_key = $1",
+            key
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Expired results and objects that should be gone by now.
+    pub async fn retention_backlog(&self) -> StoreResult<i64> {
+        let mut tx = self.begin(Scope::System).await?;
+        Ok(sqlx::query_scalar!(
+            r#"SELECT (SELECT count(*) FROM query_results WHERE expires_at <= now() AND purged_at IS NULL)
+                    + (SELECT count(*) FROM object_deletions WHERE delete_after <= now()) AS "n!""#
+        )
+        .fetch_one(&mut *tx)
+        .await?)
+    }
+
     pub async fn deletion_done(&self, key: &str) -> StoreResult<()> {
         let mut tx = self.begin(Scope::System).await?;
         sqlx::query!("DELETE FROM object_deletions WHERE object_key = $1", key).execute(&mut *tx).await?;
@@ -106,22 +131,22 @@ impl Db {
         Ok(())
     }
 
-    /// Versions left pending by a previous run of the server: `(project, version)`.
-    pub async fn stranded_versions(&self) -> StoreResult<Vec<(Uuid, Uuid)>> {
+    /// Fails versions that no task is working on, except those in `known` and those
+    /// younger than `min_age`, whose task may just be starting.
+    pub async fn recover_versions(&self, known: &[Uuid], min_age: time::Duration) -> StoreResult<usize> {
         let mut tx = self.begin(Scope::System).await?;
-        Ok(sqlx::query!("SELECT project_id, id FROM dataset_versions WHERE state = 'PENDING'")
-            .fetch_all(&mut *tx)
-            .await?
-            .into_iter()
-            .map(|r| (r.project_id, r.id))
-            .collect())
-    }
-
-    pub async fn recover_versions(&self) -> StoreResult<usize> {
-        let stranded = self.stranded_versions().await?;
-        let error = AqsError::new(ErrorCode::ServerRestarted, "the server restarted during registration, commit again");
-        for (project, version) in &stranded {
-            self.fail_version(*project, *version, &error).await?;
+        let stranded = sqlx::query!(
+            "SELECT project_id, id FROM dataset_versions WHERE state = 'PENDING' AND created_at <= $1 AND id <> ALL($2)",
+            OffsetDateTime::now_utc() - min_age,
+            known
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        drop(tx);
+        let error =
+            AqsError::new(ErrorCode::ServerRestarted, "the server lost track of the registration, commit again");
+        for v in &stranded {
+            self.fail_version(v.project_id, v.id, &error).await?;
         }
         Ok(stranded.len())
     }
@@ -152,30 +177,72 @@ impl Db {
     pub async fn fail_orphans(&self, known: &[Uuid]) -> StoreResult<u64> {
         let mut tx = self.begin(Scope::System).await?;
         let error = AqsError::new(ErrorCode::ServerRestarted, "the server lost track of the query");
-        let n = sqlx::query!(
-            "UPDATE queries SET state = 'FAILED', error_code = $2, error_message = $3, retryable = true, finished_at = now()
-             WHERE state IN ('QUEUED', 'RUNNING', 'FINALIZING') AND created_at < now() - interval '15 seconds'
-               AND id <> ALL($1)",
+        let n = sqlx::query_scalar!(
+            r#"WITH lost AS (
+               UPDATE queries SET state = 'FAILED', error_code = $2, error_message = $3, retryable = true, finished_at = now()
+               WHERE state IN ('QUEUED', 'RUNNING', 'FINALIZING') AND created_at < now() - interval '15 seconds'
+                 AND id <> ALL($1)
+               RETURNING id, project_id, attempt),
+             objects AS (
+               INSERT INTO object_deletions (object_key, delete_after)
+               SELECT c.prefix || '/q/' || lost.id || '/', now()
+               FROM lost JOIN storage_connections c ON c.project_id = lost.project_id AND c.provider = 'managed'
+               WHERE lost.attempt > 0
+               ON CONFLICT DO NOTHING)
+             SELECT count(*) AS "n!" FROM lost"#,
             known,
             error.code.as_str(),
             error.message
         )
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        .fetch_one(&mut *tx)
+        .await?;
         tx.commit().await?;
-        Ok(n)
+        Ok(n as u64)
     }
 
-    /// Queues objects for deletion. A key ending in `/` stands for everything below it.
-    pub async fn discard_objects(&self, key: &str) -> StoreResult<()> {
+    /// Queues the objects of an attempt for deletion, unless its result was saved after all
+    /// and only the answer of the database got lost.
+    pub async fn discard_attempt(&self, query: Uuid, attempt: i32, prefix: &str) -> StoreResult<()> {
         let mut tx = self.begin(Scope::System).await?;
         sqlx::query!(
-            "INSERT INTO object_deletions (object_key, delete_after) VALUES ($1, now()) ON CONFLICT DO NOTHING",
-            key
+            "INSERT INTO object_deletions (object_key, delete_after)
+             SELECT $1, now() WHERE NOT EXISTS (SELECT 1 FROM queries
+               WHERE id = $2 AND created_at = $3 AND attempt = $4 AND state IN ('FINALIZING', 'SUCCEEDED'))
+             ON CONFLICT DO NOTHING",
+            prefix,
+            query,
+            aqs_core::id::created_at(query),
+            attempt
         )
         .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Records objects before they are written. Whoever finishes writing claims them in the
+    /// transaction that refers to them; what nobody claims is deleted after `ttl`. So a
+    /// crash or a disconnect at any point leaves no unknown object behind.
+    pub async fn plan_objects(&self, keys: &[String], ttl: time::Duration) -> StoreResult<()> {
+        let mut tx = self.begin(Scope::System).await?;
+        sqlx::query!(
+            "INSERT INTO object_deletions (object_key, delete_after) SELECT k, $2 FROM unnest($1::text[]) k
+             ON CONFLICT (object_key) DO UPDATE SET delete_after = excluded.delete_after",
+            keys,
+            OffsetDateTime::now_utc() + ttl
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Deletes planned objects now. Claimed ones are no longer planned and stay.
+    pub async fn abandon_objects(&self, keys: &[String]) -> StoreResult<()> {
+        let mut tx = self.begin(Scope::System).await?;
+        sqlx::query!("UPDATE object_deletions SET delete_after = now() WHERE object_key = ANY($1)", keys)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(())
     }

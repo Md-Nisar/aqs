@@ -47,12 +47,12 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
     // Before anything can be submitted: settle what the previous run left behind.
     housekeeping::recover(&app).await?;
     app.pool.listen(&app.cfg.worker_socket).context("worker socket")?;
-    tokio::spawn(scheduler::dispatch_loop(app.clone()));
     tokio::spawn(housekeeping::run(app.clone()));
     tracing::info!(api = %api.local_addr()?, internal = %internal.local_addr()?, "server started");
 
     let stop = CancellationToken::new();
     let signal = stop.clone();
+    tokio::spawn(scheduler::dispatch_loop(app.clone(), stop.clone()));
     tokio::spawn(async move {
         let mut term = unix::signal(unix::SignalKind::terminate()).expect("signal handler");
         tokio::select! {

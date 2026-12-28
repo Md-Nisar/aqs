@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 use tokio::time::sleep_until;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 /// How long state changes are retried while PostgreSQL is away.
@@ -41,8 +42,9 @@ pub fn enqueue_query(app: &App, project: Uuid, id: Uuid, deadline: OffsetDateTim
     app.enqueue(project, id, instant_of(deadline), Job::Query(id))
 }
 
-pub async fn dispatch_loop(app: App) {
-    loop {
+/// Starts waiting jobs until `stop`. What is still queued then resumes at the next start.
+pub async fn dispatch_loop(app: App, stop: CancellationToken) {
+    while !stop.is_cancelled() {
         let expired = app.queue.lock().unwrap().expired(Instant::now());
         for job in expired {
             let app = app.clone();
@@ -52,21 +54,21 @@ pub async fn dispatch_loop(app: App) {
             let Some((project, job)) = app.queue.lock().unwrap().next() else { break };
             app.queue_gauge();
             let task = app.clone();
+            let id = job.id();
             app.tasks.spawn(async move {
                 // Runs the job in its own task so that a panic cannot leak the slot.
                 let inner = task.clone();
                 let run = tokio::spawn(async move {
                     match job {
-                        Job::Query(id) => {
-                            run_query(&inner, project, id, slot).await;
-                            inner.ended(id);
-                        }
+                        Job::Query(id) => run_query(&inner, project, id, slot).await,
                         Job::Ingest(job) => crate::ingest::run(&inner, job, slot).await,
                     }
                 });
                 if let Err(e) = run.await {
                     tracing::error!(error = %e, "a job task failed");
                 }
+                // After a panic too: the reconciler only repairs jobs that nobody works on.
+                task.ended(id);
                 task.queue.lock().unwrap().finish(project);
                 task.queue_changed.notify_one();
             });
@@ -74,6 +76,7 @@ pub async fn dispatch_loop(app: App) {
         let deadline = app.queue.lock().unwrap().next_deadline();
         let tick = Instant::now() + Duration::from_millis(250);
         tokio::select! {
+            () = stop.cancelled() => {}
             () = app.queue_changed.notified() => {}
             () = app.pool.wait_change() => {}
             () = sleep_until(deadline.map_or(tick, |d| d.min(tick)).into()) => {}
@@ -251,7 +254,7 @@ async fn run_query(app: &App, project: Uuid, id: Uuid, slot: Slot) {
         Err((error, partial)) => {
             end(app, &q, attempt, &error).await;
             if let Some(prefix) = partial
-                && let Err(e) = app.db.discard_objects(&prefix).await
+                && let Err(e) = app.db.discard_attempt(id, attempt, &prefix).await
             {
                 tracing::warn!(error = %e, prefix, "partial result left for the bucket lifecycle rule");
             }
@@ -287,7 +290,9 @@ async fn finish(
         // Only an accepted cancel can have come first.
         return Err((AqsError::new(ErrorCode::QueryCancelled, "cancelled by request"), wrote));
     }
-    let schema = out.schema.expect("checked by the stream");
+    let Some(schema) = out.schema else {
+        return Err((AqsError::new(ErrorCode::WorkerLost, "the worker sent no result"), wrote));
+    };
     let written = tokio::time::timeout(Duration::from_secs(120), sink.finish(id, &schema))
         .await
         .unwrap_or_else(|_| Err(AqsError::new(ErrorCode::StorageUnavailable, "the result could not be saved in time")))

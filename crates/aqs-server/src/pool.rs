@@ -384,8 +384,11 @@ impl Lease {
 
     async fn bind(&mut self, files: BindFiles) -> Result<(), AqsError> {
         let msg = ToEngine::Bind { datasets: files.datasets, extra_files: files.extra_files };
-        self.send(&msg).await?;
-        match timeout(BIND_TIMEOUT, self.recv()).await {
+        let bind = async {
+            self.send(&msg).await?;
+            self.recv().await
+        };
+        match timeout(BIND_TIMEOUT, bind).await {
             Ok(Ok(Frame::Control(FromEngine::Bound))) => Ok(()),
             Ok(Ok(Frame::Control(FromEngine::BindFailed { code, message }))) => {
                 Err(AqsError::new(code, aqs_core::redact_urls(&message)))

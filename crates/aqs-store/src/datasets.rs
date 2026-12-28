@@ -69,6 +69,8 @@ pub struct FinishedVersion {
     pub warnings: Vec<String>,
     /// Source objects no longer needed, such as CSV files after conversion.
     pub discard: Vec<String>,
+    /// Objects written during registration, as planned with [`Db::plan_objects`].
+    pub converted: Vec<String>,
 }
 
 /// A dataset version a worker may read.
@@ -131,11 +133,27 @@ async fn authorize(tx: &mut Tx, p: &Principal, name: &str, need: Permission) -> 
     }
 }
 
+/// Takes objects off the list of planned deletions, see [`Db::plan_objects`].
+async fn claim_objects(tx: &mut Tx, keys: &[String]) -> StoreResult<()> {
+    sqlx::query("SELECT set_config('aqs.scope', 'system', true)").execute(&mut **tx).await?;
+    let n = sqlx::query!("DELETE FROM object_deletions WHERE object_key = ANY($1)", keys)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+    sqlx::query("SELECT set_config('aqs.scope', '', true)").execute(&mut **tx).await?;
+    if n == keys.len() as u64 {
+        Ok(())
+    } else {
+        Err(AqsError::new(ErrorCode::Conflict, "saving the file took too long, send it again").into())
+    }
+}
+
 async fn discard_object(tx: &mut Tx, key: &str, after: time::Duration) -> StoreResult<()> {
     // object_deletions is outside every project, so switch scope for this statement.
     sqlx::query("SELECT set_config('aqs.scope', 'system', true)").execute(&mut **tx).await?;
     sqlx::query!(
-        "INSERT INTO object_deletions (object_key, delete_after) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        "INSERT INTO object_deletions (object_key, delete_after) VALUES ($1, $2)
+         ON CONFLICT (object_key) DO UPDATE SET delete_after = excluded.delete_after",
         key,
         OffsetDateTime::now_utc() + after
     )
@@ -229,7 +247,7 @@ impl Db {
         .await?)
     }
 
-    /// Records a finished upload. A second upload with the same name replaces the first.
+    /// Records a finished upload, whose object must have been planned. A second upload with the same name replaces the first.
     pub async fn record_upload(&self, project: Uuid, dataset: Uuid, u: &Upload) -> StoreResult<()> {
         let mut tx = self.begin(Scope::Project(project)).await?;
         let old = sqlx::query_scalar!(
@@ -256,6 +274,7 @@ impl Db {
         .execute(&mut *tx)
         .await
         .map_err(|e| StoreError::from(e).or_conflict("this file is being uploaded by another request"))?;
+        claim_objects(&mut tx, std::slice::from_ref(&u.object_key)).await?;
         if let Some(key) = old {
             discard_object(&mut tx, &key, time::Duration::ZERO).await?;
         }
@@ -361,6 +380,17 @@ impl Db {
     /// Publishes a version. Queries that start after this commit see it.
     pub async fn finish_version(&self, project: Uuid, version: Uuid, done: &FinishedVersion) -> StoreResult<()> {
         let mut tx = self.begin(Scope::Project(project)).await?;
+        // The caller repeats this when the answer to an earlier commit got lost.
+        let ready = sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM dataset_versions WHERE id = $1 AND project_id = $2 AND state = 'READY') AS "e!""#,
+            version,
+            project
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if ready {
+            return Ok(());
+        }
         for (i, f) in done.files.iter().enumerate() {
             sqlx::query!(
                 "INSERT INTO dataset_files VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
@@ -389,8 +419,11 @@ impl Db {
             serde_json::to_value(&done.warnings)?
         )
         .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| AqsError::new(ErrorCode::Conflict, "the version is no longer pending"))?;
+        .await?;
+        let Some(row) = row else {
+            return Err(AqsError::new(ErrorCode::Conflict, "the version is no longer pending").into());
+        };
+        claim_objects(&mut tx, &done.converted).await?;
         sqlx::query!("UPDATE datasets SET current_version = $2 WHERE id = $1", row.dataset_id, row.version)
             .execute(&mut *tx)
             .await?;
@@ -426,6 +459,13 @@ impl Db {
             )
             .execute(&mut *tx)
             .await?;
+            let replaced =
+                sqlx::query_scalar!("DELETE FROM dataset_uploads WHERE version_id = $1 RETURNING object_key", version)
+                    .fetch_all(&mut *tx)
+                    .await?;
+            for key in replaced {
+                discard_object(&mut tx, &key, time::Duration::ZERO).await?;
+            }
         }
         tx.commit().await?;
         Ok(())

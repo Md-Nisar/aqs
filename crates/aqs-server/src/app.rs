@@ -14,10 +14,13 @@ use metrics::{counter, gauge};
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU32,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
@@ -25,6 +28,50 @@ use uuid::Uuid;
 pub enum Job {
     Query(Uuid),
     Ingest(crate::ingest::IngestJob),
+}
+
+impl Job {
+    pub fn id(&self) -> Uuid {
+        match self {
+            Job::Query(id) => *id,
+            Job::Ingest(job) => job.version.id,
+        }
+    }
+}
+
+const GATE_WAIT: Duration = Duration::from_secs(5);
+
+/// Limits how many requests of one kind hold large buffers at the same time.
+pub struct Gate {
+    what: &'static str,
+    all: Arc<Semaphore>,
+    per_project: usize,
+    projects: Mutex<HashMap<Uuid, Arc<Semaphore>>>,
+}
+
+/// A place behind a [`Gate`], until it is dropped.
+pub struct Pass(#[allow(dead_code)] OwnedSemaphorePermit, #[allow(dead_code)] OwnedSemaphorePermit);
+
+impl Gate {
+    fn new(what: &'static str, all: usize, per_project: usize) -> Self {
+        Self { what, all: Arc::new(Semaphore::new(all)), per_project, projects: Default::default() }
+    }
+
+    /// Waits a moment for a place, so that clients can send a set of small files at once.
+    pub async fn enter(&self, project: Uuid) -> Result<Pass, AqsError> {
+        let own = {
+            let mut p = self.projects.lock().unwrap();
+            p.entry(project).or_insert_with(|| Arc::new(Semaphore::new(self.per_project))).clone()
+        };
+        let places = async {
+            let own = own.acquire_owned().await.ok()?;
+            Some(Pass(own, self.all.clone().acquire_owned().await.ok()?))
+        };
+        tokio::time::timeout(GATE_WAIT, places).await.ok().flatten().ok_or_else(|| {
+            counter!("aqs_busy_rejections_total", "what" => self.what).increment(1);
+            AqsError::new(ErrorCode::RateLimited, format!("too many {} at the same time", self.what)).retry_after(1)
+        })
+    }
 }
 
 /// Signals of a job that is queued or running in this process.
@@ -48,6 +95,10 @@ pub struct AppState {
     pub queue_changed: Notify,
     pub live: Mutex<HashMap<Uuid, Live>>,
     pub tasks: TaskTracker,
+    pub uploads: Gate,
+    pub reads: Gate,
+    /// Counts revocations, so that a lookup that began before one is not cached after it.
+    revocations: AtomicU64,
     keys: moka::future::Cache<String, Arc<SecretRow>>,
     limits: moka::future::Cache<Uuid, Arc<ProjectLimits>>,
     rates: Mutex<HashMap<Uuid, Rate>>,
@@ -65,6 +116,13 @@ impl AppState {
             queue_changed: Notify::new(),
             live: Default::default(),
             tasks: TaskTracker::new(),
+            uploads: Gate::new("uploads", cfg.uploads.max_concurrent, cfg.uploads.max_concurrent_per_project),
+            reads: Gate::new(
+                "result downloads",
+                cfg.results.max_concurrent_reads,
+                cfg.results.max_concurrent_reads_per_project,
+            ),
+            revocations: AtomicU64::new(0),
             keys: moka::future::Cache::builder().max_capacity(10_000).time_to_live(cached).build(),
             limits: moka::future::Cache::builder().max_capacity(10_000).time_to_live(cached).build(),
             rates: Default::default(),
@@ -81,8 +139,11 @@ impl AppState {
         let row = match self.keys.get(prefix).await {
             Some(r) => r,
             None => {
+                let before = self.revocations.load(Ordering::SeqCst);
                 let row = Arc::new(self.db.find_secret(prefix).await?.ok_or_else(bad)?);
-                self.keys.insert(prefix.to_owned(), row.clone()).await;
+                if self.revocations.load(Ordering::SeqCst) == before {
+                    self.keys.insert(prefix.to_owned(), row.clone()).await;
+                }
                 row
             }
         };
@@ -92,6 +153,7 @@ impl AppState {
 
     /// Makes a revocation or rotation effective at once in this process.
     pub fn forget_keys(&self) {
+        self.revocations.fetch_add(1, Ordering::SeqCst);
         self.keys.invalidate_all();
     }
 
@@ -108,6 +170,8 @@ impl AppState {
         l.validate()?;
         self.db.set_limits(project, l).await?;
         self.limits.invalidate(&project).await;
+        self.queue.lock().unwrap().set_limits(project, l);
+        self.queue_changed.notify_one();
         Ok(())
     }
 

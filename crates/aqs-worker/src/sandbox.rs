@@ -55,6 +55,20 @@ fn limit_files(cfg: &WorkerConfig) -> anyhow::Result<RulesetStatus> {
     Ok(status.ruleset)
 }
 
+/// Kernels with the x32 ABI accept every system call under a second number, which the
+/// filter below would not recognise. seccompiler has no rule for number ranges.
+#[cfg(target_arch = "x86_64")]
+fn refuse_x32() -> anyhow::Result<()> {
+    let op = |code: u32, jt, jf, k| seccompiler::sock_filter { code: code as u16, jt, jf, k };
+    seccompiler::apply_filter(&[
+        op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0), // the system call number
+        op(libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K, 0, 1, 0x4000_0000),
+        op(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+        op(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ALLOW),
+    ])?;
+    Ok(())
+}
+
 /// Refuses starting programs, inspecting other processes, opening new Unix sockets
 /// (which could reach the server as a fresh worker) and rarely needed kernel
 /// interfaces with a history of vulnerabilities.
@@ -125,6 +139,8 @@ fn limit_syscalls() -> anyhow::Result<()> {
         SeccompAction::Errno(libc::ENOSYS as u32),
         arch,
     )?;
+    #[cfg(target_arch = "x86_64")]
+    refuse_x32()?;
     for f in [filter, clone3] {
         let program: BpfProgram = f.try_into()?;
         seccompiler::apply_filter(&program)?;

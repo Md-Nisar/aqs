@@ -309,3 +309,66 @@ async fn results_expire() {
     let left: Vec<i64> = s.sql("SELECT count(*) FROM object_deletions").await;
     assert_eq!(left, [0], "objects are deleted");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn full_queues_replays_and_changed_limits() {
+    let s = Stack::start(3).await;
+    let a = s.project("a").await;
+    s.set_limits(&a, json!({ "max_running": 1, "max_queued": 1 })).await;
+    let keyed = async |key: &str| {
+        let r = a.request(Method::POST, "/v1/queries").header("Idempotency-Key", key).json(&json!({ "sql": SLOW }));
+        Api::finish(r).await
+    };
+    let first = keyed("k1").await.ok(202)["id"].clone();
+    let second = keyed("k2").await.ok(202)["id"].clone();
+    keyed("k3").await.fails(429, "QUEUE_FULL");
+    assert_eq!(keyed("k1").await.ok(202)["id"], first, "a replay needs no place in the queue");
+    a.wait_state(first.as_str().unwrap(), "RUNNING").await;
+    assert_eq!(a.get(&format!("/v1/queries/{}", second.as_str().unwrap())).await.ok(200)["state"], "QUEUED");
+    // Raising the limit starts work that already waits.
+    s.set_limits(&a, json!({ "max_running": 2 })).await;
+    a.wait_state(second.as_str().unwrap(), "RUNNING").await;
+
+    let huge = r#"{"sql": "SELECT ?", "params": [99999999999999999999]}"#;
+    let r = a.request(Method::POST, "/v1/queries").header("content-type", "application/json").body(huge);
+    Api::finish(r).await.fails(400, "INVALID_REQUEST");
+}
+
+/// Changes and their audit entries belong together, also when the client leaves at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnecting_does_not_avoid_the_audit_log() {
+    use tokio::io::AsyncWriteExt;
+    let s = Stack::start(1).await;
+    let a = s.project("a").await;
+    let host = a.base.trim_start_matches("http://");
+    for i in 0..40 {
+        let mut c = tokio::net::TcpStream::connect(host).await.unwrap();
+        let body = r#"{"name":"gone","role":"reader"}"#;
+        let request = format!(
+            "POST /v1/keys HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            a.key,
+            body.len()
+        );
+        c.write_all(request.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_micros(i * 250)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let keys = s.sql::<i64>("SELECT count(*) FROM api_keys WHERE name = 'gone'").await[0];
+    let audited =
+        s.sql::<i64>("SELECT count(*) FROM audit_logs WHERE target = 'gone' AND outcome = 'success'").await[0];
+    assert!(keys > 0);
+    assert_eq!(keys, audited);
+}
+
+/// Segments are filled by size, whatever the number of columns.
+#[tokio::test(flavor = "multi_thread")]
+async fn wide_results_use_few_segments() {
+    let s = Stack::start(1).await;
+    let a = s.project("a").await;
+    let columns: Vec<_> = (0..20).map(|i| format!("hash(range + {i}) AS c{i}")).collect();
+    let id = a.submit(&format!("SELECT {} FROM range(200000)", columns.join(", "))).await;
+    let v = a.wait_final(&id).await;
+    assert_eq!((&v["state"], &v["result"]["row_count"]), (&json!("SUCCEEDED"), &json!(200_000)), "{v}");
+    let segments = s.sql::<i32>("SELECT segment_count FROM query_results").await;
+    assert!((2..=4).contains(&segments[0]), "32 MB in {segments:?} segments");
+}

@@ -3,7 +3,10 @@
 use crate::{WorkerConfig, policy};
 use aqs_core::{AqsError, ErrorCode, redact_urls};
 use aqs_protocol::{ColumnInfo, DatasetView, FileInfo, NamedFile, Param, RunStats};
-use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
+use arrow::{
+    datatypes::{DataType, SchemaRef},
+    record_batch::RecordBatch,
+};
 use duckdb::{Connection, InterruptHandle, params_from_iter, profiling::ProfilingInfo, types::Value};
 use std::collections::HashMap;
 use std::{
@@ -183,11 +186,16 @@ impl Engine {
             Param::Float(f) => Value::Double(*f),
             Param::Text(t) => Value::Text(t.clone()),
         });
+        let values: Vec<Value> = values.collect();
         let mut rows = 0;
         let spill = SpillWatch::start(&self.spill_dir);
         {
-            let mut stream = stmt.stream_arrow(params_from_iter(values)).map_err(fail)?;
-            sink.schema(stream.get_schema()).map_err(RunError::Sink)?;
+            let mut stream = stmt.stream_arrow(params_from_iter(&values)).map_err(fail)?;
+            let schema = stream.get_schema();
+            if schema.fields().iter().any(|f| may_be_inexact(f.data_type())) {
+                self.refuse_inexact_types(sql, &values)?;
+            }
+            sink.schema(schema).map_err(RunError::Sink)?;
             for batch in &mut stream {
                 let batch = batch.map_err(fail)?;
                 rows += batch.num_rows() as u64;
@@ -210,6 +218,27 @@ impl Engine {
             })
             .unwrap_or(0) as u64;
         Ok(stats)
+    }
+
+    /// Looks up DuckDB's own types of a result, on a second connection because the first is
+    /// busy with the query.
+    fn refuse_inexact_types(&self, sql: &str, values: &[Value]) -> Result<(), AqsError> {
+        let types = || -> duckdb::Result<Vec<(String, String)>> {
+            let conn = self.conn.try_clone()?;
+            let mut q = conn.prepare(&format!("DESCRIBE {sql}"))?;
+            q.query_map(params_from_iter(values), |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+        };
+        for (name, t) in types().map_err(|e| map_error(&e))? {
+            if let Some(bad) = ["UHUGEINT", "TIME WITH TIME ZONE"].iter().find(|b| t.contains(*b)) {
+                return Err(AqsError::new(
+                    ErrorCode::SqlError,
+                    format!(
+                        "column \"{name}\" has the type {bad}, which results cannot hold exactly; cast it to VARCHAR"
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Reads the schema, row count and row group count of Parquet files.
@@ -285,7 +314,7 @@ impl Engine {
     /// Types that fit all of the CSV files, judged by samples.
     pub fn sniff_csv(&self, files: &[String]) -> Result<Vec<ColumnInfo>, AqsError> {
         self.describe(&format!("read_csv({}, union_by_name = true)", file_list(files)))
-            .map_err(|e| AqsError::new(ErrorCode::InvalidData, map_error(&e).message))
+            .map_err(|e| invalid_data(map_error(&e)))
     }
 
     pub fn read_csv(&self, file: &str, columns: &[ColumnInfo], sink: &mut dyn Sink) -> Result<RunStats, RunError> {
@@ -293,9 +322,7 @@ impl Engine {
             columns.iter().map(|c| format!("{}: {}", quote_str(&c.name), quote_str(&c.data_type))).collect();
         let sql = format!("SELECT * FROM read_csv({}, types = {{{}}})", quote_str(file), types.join(", "));
         self.run_unchecked(&sql, &[], sink).map_err(|e| match e {
-            RunError::Job(e) if e.code == ErrorCode::SqlError => {
-                RunError::Job(AqsError::new(ErrorCode::InvalidData, e.message))
-            }
+            RunError::Job(e) => RunError::Job(invalid_data(e)),
             e => e,
         })
     }
@@ -303,6 +330,30 @@ impl Engine {
     #[doc(hidden)]
     pub fn connection(&self) -> &Connection {
         &self.conn
+    }
+}
+
+/// For statements of our own: if their SQL fails, the file is at fault. Outages and
+/// memory limits keep their codes.
+fn invalid_data(e: AqsError) -> AqsError {
+    if e.code == ErrorCode::SqlError { AqsError::new(ErrorCode::InvalidData, e.message) } else { e }
+}
+
+/// Whether DuckDB may have converted a UHUGEINT or a TIMETZ to this Arrow type. It has no
+/// room for the top bit of the first and the offset of the second.
+fn may_be_inexact(t: &DataType) -> bool {
+    match t {
+        DataType::Decimal128(38, 0) | DataType::Time32(_) | DataType::Time64(_) => true,
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::Map(f, _) => may_be_inexact(f.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|f| may_be_inexact(f.data_type())),
+        DataType::Union(fields, _) => fields.iter().any(|(_, f)| may_be_inexact(f.data_type())),
+        DataType::Dictionary(_, v) => may_be_inexact(v),
+        _ => false,
     }
 }
 
@@ -326,7 +377,7 @@ pub fn map_error(e: &duckdb::Error) -> AqsError {
         other => other.to_string(),
     };
     let has = |p: &str| full.starts_with(p);
-    let code = if has("INTERRUPT") || full.contains("Interrupted!") {
+    let code = if has("INTERRUPT") {
         ErrorCode::QueryCancelled
     } else if has("Out of Memory Error") {
         ErrorCode::QueryOutOfMemory

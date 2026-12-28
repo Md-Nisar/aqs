@@ -149,32 +149,51 @@ async fn audit_and_usage_are_append_only_and_versions_are_frozen() {
         }],
         warnings: vec![],
         discard: vec![],
+        converted: vec![],
     };
-    db.record_upload(p, d.id, &up("f")).await.unwrap();
-    db.record_upload(p, d.id, &up("f")).await.unwrap();
+    let record = async |u: Upload| {
+        db.plan_objects(std::slice::from_ref(&u.object_key), Duration::hours(1)).await.unwrap();
+        db.record_upload(p, d.id, &u).await
+    };
+    assert_eq!(code(db.record_upload(p, d.id, &up("f")).await), ErrorCode::Conflict, "its object may be gone");
+    record(up("f")).await.unwrap();
+    record(up("f")).await.unwrap();
     assert_eq!(db.due_deletions().await.unwrap().len(), 1, "the replaced upload is discarded");
     let v = db.begin_version(&a, d.id, false).await.unwrap();
     assert_eq!((v.version, v.uploads.len()), (1, 1));
-    db.record_upload(p, d.id, &up("g")).await.unwrap();
+    record(up("g")).await.unwrap();
     assert_eq!(code(db.begin_version(&a, d.id, false).await), ErrorCode::Conflict);
-    // Failing gives the upload back; retrying uses a new number.
+    // Failing gives the uploads back, except one that was replaced meanwhile.
+    record(up("f")).await.unwrap();
     db.fail_version(p, v.id, &AqsError::invalid("bad")).await.unwrap();
     assert_eq!(db.pending_uploads(p, d.id).await.unwrap().len(), 2);
+    assert_eq!(db.due_deletions().await.unwrap().len(), 2, "the replaced upload is discarded");
     let v = db.begin_version(&a, d.id, false).await.unwrap();
     assert_eq!(v.version, 2);
     db.finish_version(p, v.id, &done("x")).await.unwrap();
-    assert_eq!(code(db.finish_version(p, v.id, &done("x")).await), ErrorCode::Internal, "duplicate files");
+    db.finish_version(p, v.id, &done("x")).await.expect("repeating it after a lost answer succeeds");
     let mut tx = db.begin(Scope::System).await.unwrap();
     let e = sqlx::query("UPDATE dataset_versions SET row_count = 9 WHERE version = 2").execute(&mut *tx).await;
     assert!(e.unwrap_err().to_string().contains("immutable"));
     drop(tx);
 
-    db.record_upload(p, d.id, &up("h")).await.unwrap();
+    record(up("h")).await.unwrap();
     let v3 = db.begin_version(&a, d.id, true).await.unwrap();
     assert_eq!(v3.kept.len(), 1, "append keeps the files of the current version");
     let bound = db.readable_datasets(p, a.key_id).await.unwrap().unwrap();
     assert_eq!((bound[0].version, bound[0].files.clone()), (2, vec!["x".to_string()]));
-    assert_eq!(db.recover_versions().await.unwrap(), 1);
+    assert_eq!(db.recover_versions(&[v3.id], Duration::ZERO).await.unwrap(), 0, "a task works on it");
+    assert_eq!(db.recover_versions(&[], Duration::minutes(1)).await.unwrap(), 0, "too young");
+    assert_eq!(db.recover_versions(&[], Duration::ZERO).await.unwrap(), 1);
+
+    // A version cannot refer to converted files that were already deleted.
+    let v4 = db.begin_version(&a, d.id, true).await.unwrap();
+    let missing = FinishedVersion { converted: vec!["y".into()], ..done("y") };
+    assert_eq!(code(db.finish_version(p, v4.id, &missing).await), ErrorCode::Conflict);
+    db.plan_objects(&["y".into()], Duration::hours(1)).await.unwrap();
+    db.finish_version(p, v4.id, &missing).await.unwrap();
+    db.abandon_objects(&["y".into()]).await.unwrap();
+    assert!(!db.due_deletions().await.unwrap().contains(&"y".into()), "claimed objects stay");
 }
 
 #[tokio::test]
@@ -240,6 +259,25 @@ async fn idempotency_and_recovery() {
     );
     assert_eq!(db.query(p, cancelling.id).await.unwrap().state, "CANCELLED");
 
+    // Every step can be repeated, because the answer to a commit can get lost.
+    let q = query(&a);
+    let worker = Uuid::new_v4();
+    db.submit_query(&q, None).await.unwrap();
+    assert_eq!(db.start_query(p, q.id, worker).await.unwrap(), Some(1));
+    assert_eq!(db.start_query(p, q.id, worker).await.unwrap(), Some(1));
+    assert_eq!(db.start_query(p, q.id, Uuid::new_v4()).await.unwrap(), None, "another worker");
+    for _ in 0..2 {
+        assert!(db.move_query(p, q.id, 1, QueryState::Finalizing, None).await.unwrap());
+    }
+    for _ in 0..2 {
+        assert!(db.complete_query(p, q.id, 1, &result(), &[]).await.unwrap());
+    }
+    db.discard_attempt(q.id, 1, "kept/").await.unwrap();
+    db.discard_attempt(running.id, 1, "lost/").await.unwrap();
+    let due = db.due_deletions().await.unwrap();
+    assert!(due.contains(&"lost/".into()) && !due.contains(&"kept/".into()), "{due:?}");
+    assert!(due.iter().any(|k| k.ends_with(&format!("/q/{}/", cancelling.id))), "recovery discards objects: {due:?}");
+
     // Expiry removes data but keeps the record.
     let done = query(&a);
     db.submit_query(&done, None).await.unwrap();
@@ -249,7 +287,7 @@ async fn idempotency_and_recovery() {
     assert!(db.complete_query(p, done.id, n, &expired, &[]).await.unwrap());
     assert_eq!(db.expire_results().await.unwrap(), 1);
     assert!(db.result(p, done.id).await.unwrap().unwrap().purged_at.is_some());
-    assert_eq!(db.purge_sql_text(Duration::seconds(-60)).await.unwrap(), 3);
+    assert_eq!(db.purge_sql_text(Duration::seconds(-60)).await.unwrap(), 4);
     assert!(db.query(p, done.id).await.unwrap().sql_encrypted.is_none());
     db.delete_query(p, done.id, "x/").await.unwrap();
     assert_eq!(code(db.query(p, done.id).await), ErrorCode::NotFound);
@@ -294,6 +332,7 @@ fn database_matches_the_state_model() {
                 let q = query(&a);
                 db.submit_query(&q, None).await.unwrap();
                 let mut model = Record::new();
+                let mut previous = model;
                 for op in ops {
                     let (did, expected) = match op {
                         Op::Start => {
@@ -313,7 +352,13 @@ fn database_matches_the_state_model() {
                             (!matches!(c, Cancel::TooLate(_)), model.request_cancel())
                         }
                     };
-                    prop_assert_eq!(did, expected);
+                    let before = std::mem::replace(&mut previous, model);
+                    let repeated = match op {
+                        Op::Move(to @ QueryState::Finalizing, n) => (to, n) == (before.state, before.attempt),
+                        Op::Complete(n) => (QueryState::Succeeded, n) == (before.state, before.attempt),
+                        _ => false,
+                    };
+                    prop_assert_eq!(did, expected || repeated);
                     let row = db.query(p, q.id).await.unwrap();
                     prop_assert_eq!(row.state().unwrap(), model.state);
                     prop_assert_eq!(row.attempt, model.attempt);

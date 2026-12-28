@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH lost AS (\n               UPDATE queries SET state = 'FAILED', error_code = $2, error_message = $3, retryable = true, finished_at = now()\n               WHERE state IN ('QUEUED', 'RUNNING', 'FINALIZING') AND created_at < now() - interval '15 seconds'\n                 AND id <> ALL($1)\n               RETURNING id, project_id, attempt),\n             objects AS (\n               INSERT INTO object_deletions (object_key, delete_after)\n               SELECT c.prefix || '/q/' || lost.id || '/', now()\n               FROM lost JOIN storage_connections c ON c.project_id = lost.project_id AND c.provider = 'managed'\n               WHERE lost.attempt > 0\n               ON CONFLICT DO NOTHING)\n             SELECT count(*) AS \"n!\" FROM lost",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "7e2ec9703463b3b1b52346a18d822cd6ad2ed006fccc8679c99bea34805c8f21"
+}

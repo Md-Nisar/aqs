@@ -24,6 +24,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const ROW_GROUP_ROWS: usize = 500_000;
+/// A row group stays in memory until it is complete, so wide rows end it earlier.
+const ROW_GROUP_BYTES: usize = 64 << 20;
 
 #[derive(Clone)]
 pub struct IngestJob {
@@ -57,13 +59,29 @@ impl BatchSink for ParquetSink {
                 .build();
             self.writer = Some(AsyncArrowWriter::try_new(out, batch.schema(), Some(props)).map_err(write_error)?);
         }
-        self.writer.as_mut().expect("just created").write(&batch).await.map_err(write_error)
+        let writer = self.writer.as_mut().expect("just created");
+        writer.write(&batch).await.map_err(write_error)?;
+        if writer.memory_size() > ROW_GROUP_BYTES {
+            writer.flush().await.map_err(write_error)?;
+        }
+        Ok(())
     }
 }
 
 pub async fn run(app: &App, job: IngestJob, slot: Slot) {
     let started = Instant::now();
-    match register(app, &job, slot).await {
+    // Final object key of every new file: Parquet stays where it is, CSV is converted.
+    let new: Vec<(String, bool)> = job
+        .version
+        .uploads
+        .iter()
+        .map(|u| match u.format.as_str() {
+            "csv" => (format!("{}/{}.parquet", job.dataset_prefix, Uuid::new_v4()), true),
+            _ => (u.object_key.clone(), false),
+        })
+        .collect();
+    let converted: Vec<String> = new.iter().filter(|(_, c)| *c).map(|(k, _)| k.clone()).collect();
+    match register(app, &job, slot, &new, &converted).await {
         Ok(done) => {
             let result =
                 retry(Duration::from_secs(60), || app.db.finish_version(job.project, job.version.id, &done)).await;
@@ -76,6 +94,10 @@ pub async fn run(app: &App, job: IngestJob, slot: Slot) {
             }
         }
         Err(e) => fail(app, &job, &e).await,
+    }
+    // Nothing is left to abandon after a success.
+    if let Err(e) = app.db.abandon_objects(&converted).await {
+        tracing::warn!(error = %e, version = %job.version.id, "converted files stay until their planned deletion");
     }
     app.usage(Usage {
         project: job.project,
@@ -100,17 +122,17 @@ fn lost() -> AqsError {
     AqsError::new(ErrorCode::WorkerLost, "the worker was lost")
 }
 
-async fn register(app: &App, job: &IngestJob, slot: Slot) -> Result<FinishedVersion, AqsError> {
-    // Final object key of every new file: Parquet stays where it is, CSV is converted.
-    let new: Vec<(String, bool)> = job
-        .version
-        .uploads
-        .iter()
-        .map(|u| match u.format.as_str() {
-            "csv" => (format!("{}/{}.parquet", job.dataset_prefix, Uuid::new_v4()), true),
-            _ => (u.object_key.clone(), false),
-        })
-        .collect();
+async fn register(
+    app: &App,
+    job: &IngestJob,
+    slot: Slot,
+    new: &[(String, bool)],
+    converted: &[String],
+) -> Result<FinishedVersion, AqsError> {
+    if !converted.is_empty() {
+        let longest = app.cfg.execution.ingest_timeout_secs + 3600;
+        app.db.plan_objects(converted, time::Duration::seconds(longest as i64)).await?;
+    }
     let ttl = Duration::from_secs(app.cfg.execution.url_ttl_secs);
     let sources: Vec<String> = job.version.uploads.iter().map(|u| u.object_key.clone()).collect();
     let finals: Vec<String> =
@@ -193,6 +215,7 @@ async fn register(app: &App, job: &IngestJob, slot: Slot) -> Result<FinishedVers
         warnings: layout_warnings(&files),
         schema,
         discard: new.iter().zip(&sources).filter(|((_, c), _)| *c).map(|(_, s)| s.clone()).collect(),
+        converted: converted.to_vec(),
         files,
     })
 }

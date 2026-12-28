@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO object_deletions (object_key, delete_after) VALUES ($1, $2)\n         ON CONFLICT (object_key) DO UPDATE SET delete_after = excluded.delete_after",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "56ec31b40969bcdb54b5d63b43f912831bdf6d04ce2633baa71fa647953caf23"
+}

@@ -78,7 +78,9 @@ impl Sink for SocketSink<'_> {
 struct Progress {
     /// Job accepted most recently, with its sequence number.
     current: Mutex<Option<(Uuid, i32, u64)>>,
-    completed: AtomicU64,
+    /// Highest finished sequence number. Locked while an interrupt is sent, so that a late
+    /// one cannot hit the next job.
+    completed: Mutex<u64>,
     /// Highest sequence number that has been cancelled.
     cancelled: AtomicU64,
 }
@@ -143,8 +145,14 @@ pub fn run(cfg: WorkerConfig) -> anyhow::Result<()> {
                     progress.cancelled.fetch_max(seq, Ordering::SeqCst);
                     let (progress, handle) = (progress.clone(), handle.clone());
                     thread::spawn(move || {
-                        while progress.completed.load(Ordering::SeqCst) < seq {
-                            handle.interrupt();
+                        loop {
+                            {
+                                let completed = progress.completed.lock().unwrap();
+                                if *completed >= seq {
+                                    return;
+                                }
+                                handle.interrupt();
+                            }
                             thread::sleep(INTERRUPT_EVERY);
                         }
                     });
@@ -161,7 +169,7 @@ pub fn run(cfg: WorkerConfig) -> anyhow::Result<()> {
 fn execute(engine: &Engine, socket: &mut UnixStream, p: &Progress, seq: u64, job: ToEngine) -> anyhow::Result<()> {
     let result = run_job(engine, socket, p, seq, job);
     // From here on no interrupt may be sent: the next job must not see it.
-    p.completed.store(seq, Ordering::SeqCst);
+    *p.completed.lock().unwrap() = seq;
     let reply = match result {
         Ok(reply) => reply,
         Err(RunError::Job(e)) => FromEngine::Failed { code: e.code, message: e.message },

@@ -368,6 +368,7 @@ scalar make_type
 scalar map_to_pg_oid
 scalar map_type_id_to_pg_oid
 scalar nextval
+scalar setval
 scalar obj_description
 scalar parse_duckdb_log_message
 scalar pg_collation_is_visible

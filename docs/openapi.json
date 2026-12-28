@@ -266,6 +266,16 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "Too many uploads at the same time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         }
       },
@@ -997,7 +1007,7 @@
             }
           },
           "503": {
-            "description": "A dependency is down; nothing was saved",
+            "description": "A dependency is down. The query may have been saved: repeat the request with the same Idempotency-Key",
             "content": {
               "application/json": {
                 "schema": {
@@ -1201,6 +1211,16 @@
           },
           "410": {
             "description": "The result has expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many downloads at the same time",
             "content": {
               "application/json": {
                 "schema": {

@@ -18,9 +18,12 @@ use uuid::Uuid;
 
 /// Bump on every incompatible change.
 pub const PROTOCOL_VERSION: u32 = 1;
-/// Largest frame accepted from either side.
+/// Largest control frame: a bind with the URLs of many files.
 pub const MAX_FRAME: usize = 64 << 20;
-/// Workers split Arrow output into chunks no larger than this.
+/// Largest control frame the server accepts from a worker. Short items take far more memory
+/// once decoded, so this bounds what a compromised worker can make the server allocate.
+pub const MAX_REPLY: usize = 4 << 20;
+/// Largest data frame. Workers split their Arrow output into chunks of this size.
 pub const DATA_CHUNK: usize = 1 << 20;
 
 const KIND_CONTROL: u8 = 1;
@@ -176,7 +179,7 @@ fn encode_control<T: Serialize>(msg: &T) -> Res<Vec<u8>> {
 }
 
 fn data_header(len: usize) -> Res<[u8; 5]> {
-    if len + 1 > MAX_FRAME {
+    if len > DATA_CHUNK {
         return Err(ProtocolError::TooLarge(len));
     }
     let l = ((len + 1) as u32).to_le_bytes();
@@ -184,12 +187,13 @@ fn data_header(len: usize) -> Res<[u8; 5]> {
 }
 
 /// Returns the payload length and kind from a frame header.
-fn parse_header(h: [u8; 5]) -> Res<(usize, u8)> {
+fn parse_header(h: [u8; 5], max_control: usize) -> Res<(usize, u8)> {
     let len = u32::from_le_bytes([h[0], h[1], h[2], h[3]]) as usize;
     if len == 0 {
         return Err(ProtocolError::Malformed);
     }
-    if len > MAX_FRAME {
+    let limit = if h[4] == KIND_DATA { DATA_CHUNK + 1 } else { max_control };
+    if len > limit {
         return Err(ProtocolError::TooLarge(len));
     }
     Ok((len - 1, h[4]))
@@ -217,10 +221,11 @@ pub fn write_data(w: &mut impl Write, chunk: &[u8]) -> Res<()> {
     Ok(())
 }
 
+/// For the engine, which trusts the server.
 pub fn read_frame<T: DeserializeOwned>(r: &mut impl Read) -> Res<Frame<T>> {
     let mut h = [0u8; 5];
     r.read_exact(&mut h)?;
-    let (len, kind) = parse_header(h)?;
+    let (len, kind) = parse_header(h, MAX_FRAME)?;
     let mut body = Vec::new();
     // Grow with the data actually received, not with the claimed length.
     if r.take(len as u64).read_to_end(&mut body)? != len {
@@ -234,11 +239,11 @@ pub async fn send_control<T: Serialize>(w: &mut (impl AsyncWrite + Unpin), msg: 
     Ok(())
 }
 
-/// Not cancel-safe: run it in a dedicated reader task.
+/// For the server and the guard. Not cancel-safe: run it in a dedicated reader task.
 pub async fn recv_frame<T: DeserializeOwned>(r: &mut (impl AsyncRead + Unpin)) -> Res<Frame<T>> {
     let mut h = [0u8; 5];
     r.read_exact(&mut h).await?;
-    let (len, kind) = parse_header(h)?;
+    let (len, kind) = parse_header(h, MAX_REPLY)?;
     let mut body = Vec::new();
     if r.take(len as u64).read_to_end(&mut body).await? != len {
         return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
@@ -320,6 +325,19 @@ mod tests {
         assert!(read_frame::<ToGuard>(&mut Cursor::new(short)).unwrap_err().is_eof());
         let trailing = [3, 0, 0, 0, KIND_CONTROL, 0, 0];
         assert!(matches!(read_frame::<ToGuard>(&mut Cursor::new(trailing)), Err(ProtocolError::Malformed)));
+    }
+
+    #[tokio::test]
+    async fn workers_cannot_send_large_frames() {
+        let too_large = async |frame: Vec<u8>| {
+            matches!(recv_frame::<FromEngine>(&mut &frame[..]).await, Err(ProtocolError::TooLarge(_)))
+        };
+        let datasets = vec![String::new(); MAX_REPLY];
+        assert!(too_large(encode_control(&FromEngine::Accepted { datasets }).unwrap()).await);
+        assert!(too_large([&(DATA_CHUNK as u32 + 2).to_le_bytes()[..], &[KIND_DATA]].concat()).await);
+        let mut largest = Vec::new();
+        write_data(&mut largest, &vec![0; DATA_CHUNK]).unwrap();
+        assert!(matches!(recv_frame::<FromEngine>(&mut &largest[..]).await, Ok(Frame::Data(_))));
     }
 
     #[tokio::test]

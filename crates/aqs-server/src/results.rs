@@ -75,6 +75,13 @@ pub struct ResultSink {
     pending_bytes: usize,
     segments: Vec<Segment>,
     rows: u64,
+    wrote: bool,
+}
+
+/// Bytes that belong to the batch itself. Its buffers are slices of whole messages, which
+/// `get_array_memory_size` would count once per column.
+fn batch_bytes(b: &RecordBatch) -> usize {
+    b.columns().iter().map(|c| c.to_data().get_slice_memory_size().unwrap_or_else(|_| c.get_array_memory_size())).sum()
 }
 
 pub struct Written {
@@ -95,11 +102,13 @@ impl ResultSink {
             pending_bytes: 0,
             segments: vec![],
             rows: 0,
+            wrote: false,
         }
     }
 
+    /// Whether anything may be in the store, also from a write that did not finish.
     pub fn wrote_objects(&self) -> bool {
-        !self.segments.is_empty()
+        self.wrote
     }
 
     async fn encode(&mut self, schema: &SchemaRef) -> Result<Vec<u8>, AqsError> {
@@ -113,6 +122,7 @@ impl ResultSink {
         let rows = self.pending.iter().map(|b| b.num_rows() as u64).sum();
         let data = self.encode(schema).await?;
         let key = format!("{}{:05}.arrow", self.prefix, self.segments.len());
+        self.wrote = true;
         let stored = self.objects.put(&key, data).await?;
         self.segments.push(Segment { key, rows, bytes: stored.size });
         Ok(())
@@ -150,7 +160,7 @@ impl BatchSink for ResultSink {
     async fn batch(&mut self, batch: RecordBatch) -> Result<(), AqsError> {
         let schema = batch.schema();
         self.rows += batch.num_rows() as u64;
-        self.pending_bytes += batch.get_array_memory_size();
+        self.pending_bytes += batch_bytes(&batch);
         self.pending.push(batch);
         if self.pending_bytes >= self.segment_bytes {
             self.flush(&schema).await?;

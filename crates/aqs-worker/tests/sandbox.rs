@@ -1,0 +1,44 @@
+//! What a compromised engine can still ask of the kernel. One test, because the limits
+//! stay on the process that runs it.
+
+use aqs_worker::{WorkerConfig, sandbox::confine};
+use std::io::ErrorKind::PermissionDenied;
+
+#[test]
+fn a_confined_process_is_confined() {
+    let dir = tempfile::tempdir().unwrap();
+    let spill = dir.path().join("spill");
+    std::fs::create_dir(&spill).unwrap();
+    std::fs::write(dir.path().join("secret"), "x").unwrap();
+    let cfg = WorkerConfig { spill_dir: spill.clone(), httpfs_extension: None, ..Default::default() };
+    confine(&cfg).unwrap();
+
+    let refused = |name: &str, r: i64| {
+        let e = std::io::Error::last_os_error();
+        assert!(r == -1 && e.raw_os_error() == Some(libc::EPERM), "{name}: {r} {e}");
+    };
+    unsafe {
+        refused("unix socket", libc::syscall(libc::SYS_socket, libc::AF_UNIX, libc::SOCK_STREAM, 0));
+        refused("netlink socket", libc::syscall(libc::SYS_socket, libc::AF_NETLINK, libc::SOCK_RAW, 0));
+        refused("kill", libc::syscall(libc::SYS_kill, libc::getppid(), 0));
+        refused("ptrace", libc::syscall(libc::SYS_ptrace, 0, 0, 0, 0));
+        refused("bind", libc::syscall(libc::SYS_bind, 0, 0, 0));
+        refused("execve", libc::syscall(libc::SYS_execve, 0, 0, 0));
+        refused("clone", libc::syscall(libc::SYS_clone, libc::SIGCHLD, 0, 0, 0, 0));
+        refused("io_uring", libc::syscall(libc::SYS_io_uring_setup, 1, 0));
+        // The same calls through the x32 numbers. ENOSYS would mean that only the kernel
+        // configuration stands in the way.
+        #[cfg(target_arch = "x86_64")]
+        refused("x32", libc::syscall(0x4000_0000 | libc::SYS_getpid));
+        assert_eq!(libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0), 1);
+        assert_eq!(libc::prctl(libc::PR_GET_DUMPABLE), 0);
+    }
+    std::thread::spawn(|| ()).join().unwrap();
+    std::fs::write(spill.join("a"), "x").unwrap();
+    if std::fs::read_to_string("/sys/kernel/security/lsm").is_ok_and(|l| l.contains("landlock")) {
+        assert_eq!(std::fs::read(dir.path().join("secret")).unwrap_err().kind(), PermissionDenied);
+        assert_eq!(std::fs::write(dir.path().join("new"), "x").unwrap_err().kind(), PermissionDenied);
+    } else {
+        eprintln!("this kernel has no Landlock; file limits were not tested");
+    }
+}

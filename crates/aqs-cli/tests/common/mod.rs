@@ -78,6 +78,11 @@ impl Process {
     pub fn pid(&self) -> u32 {
         self.0.id()
     }
+    /// SIGTERM, then waits for the end.
+    pub fn stop(mut self) {
+        Command::new("kill").arg(self.pid().to_string()).status().unwrap();
+        assert!(self.0.wait().unwrap().success());
+    }
     /// SIGKILL: no clean-up, like a crash.
     pub fn crash(mut self) {
         self.0.kill().unwrap();
@@ -178,8 +183,69 @@ impl Stack {
         for _ in 0..workers {
             s.add_worker();
         }
-        s.wait_ready().await;
+        if workers > 0 {
+            s.wait_ready().await;
+        } else {
+            while s.org.http.get(format!("{}/healthz", s.internal)).send().await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
         s
+    }
+
+    /// Where workers connect.
+    pub fn socket(&self) -> std::path::PathBuf {
+        self.dir.path().join("w.sock")
+    }
+
+    /// Keys of everything a project has in the object store.
+    pub async fn objects(&self, project: &Api) -> Vec<String> {
+        use futures_util::TryStreamExt;
+        use object_store::ObjectStore;
+        let prefix = self
+            .sql::<String>(&format!("SELECT prefix FROM storage_connections WHERE project_id = '{}'", project.project))
+            .await;
+        let store = object_store::aws::AmazonS3Builder::new()
+            .with_endpoint(env("AQS_TEST_S3", "http://127.0.0.1:19000"))
+            .with_bucket_name(env("AQS_TEST_S3_BUCKET", "aqs"))
+            .with_access_key_id(env("AQS_TEST_S3_KEY", "aqsadmin"))
+            .with_secret_access_key(env("AQS_TEST_S3_SECRET", "aqsadminsecret"))
+            .with_region("us-east-1")
+            .with_allow_http(true)
+            .build()
+            .unwrap();
+        let list = store.list(Some(&prefix[0].as_str().into()));
+        let mut keys: Vec<String> = list.map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
+        keys.sort();
+        keys
+    }
+
+    /// Waits until the store holds only what the metadata refers to.
+    pub async fn assert_no_stray_objects(&self, project: &Api) {
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            let mut known = self
+                .sql::<String>(&format!(
+                    "SELECT object_key FROM dataset_files WHERE project_id = '{0}'
+                     UNION SELECT object_key FROM dataset_uploads WHERE project_id = '{0}' AND version_id IS NULL",
+                    project.project
+                ))
+                .await;
+            known.sort();
+            let results = self
+                .sql::<String>(&format!(
+                    "SELECT query_id::text FROM query_results WHERE project_id = '{}' AND manifest_key IS NOT NULL",
+                    project.project
+                ))
+                .await;
+            let mut have = self.objects(project).await;
+            have.retain(|k| !results.iter().any(|q| k.contains(&format!("/q/{q}/"))));
+            if have == known {
+                return;
+            }
+            assert!(Instant::now() < until, "in the store: {have:#?}\nknown: {known:#?}");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
     }
 
     pub fn start_server(&mut self) {

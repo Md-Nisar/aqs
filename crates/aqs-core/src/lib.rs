@@ -78,9 +78,16 @@ pub fn validate_dataset_name(name: &str) -> Result<()> {
     }
 }
 
+const MAX_ENGINE_MESSAGE: usize = 4000;
+
 /// Removes URLs from an engine message. Worker file locations are presigned, so a
-/// URL in an error message would hand out a temporary credential.
+/// URL in an error message would hand out a temporary credential. Queries can produce
+/// messages of any size, so they are also cut.
 pub fn redact_urls(message: &str) -> String {
+    let (message, cut) = match message.char_indices().map(|(i, _)| i).find(|i| *i >= MAX_ENGINE_MESSAGE) {
+        Some(end) => (&message[..end], true),
+        None => (message, false),
+    };
     let mut out = String::with_capacity(message.len());
     let mut rest = message;
     while let Some(pos) = ["http://", "https://", "s3://"].iter().filter_map(|p| rest.find(p)).min() {
@@ -92,6 +99,9 @@ pub fn redact_urls(message: &str) -> String {
         rest = &tail[end..];
     }
     out.push_str(rest);
+    if cut {
+        out.push_str("...");
+    }
     out
 }
 
@@ -114,5 +124,6 @@ mod tests {
         let m = r#"IO Error on "http://s3/a?X-Amz-Signature=abc", then https://x/y?z=1 failed"#;
         assert_eq!(redact_urls(m), r#"IO Error on "<dataset file>", then <dataset file> failed"#);
         assert_eq!(redact_urls("no url"), "no url");
+        assert!(redact_urls(&"é s3://a ".repeat(1_000_000)).len() < 20_000);
     }
 }

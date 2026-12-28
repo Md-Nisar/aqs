@@ -1,6 +1,6 @@
 use super::{ApiResult, Body, Caller, ErrorBody, Params, Path, audited};
 use crate::{
-    app::App,
+    app::{App, Pass},
     json,
     results::arrow_stream,
     scheduler::{SavedRequest, enqueue_query},
@@ -17,6 +17,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
@@ -40,7 +41,7 @@ pub struct SubmitQuery {
     /// strings for other types, for example `?::DATE`.
     #[serde(default)]
     #[schema(value_type = Vec<serde_json::Value>, example = json!([2026]))]
-    params: Vec<serde_json::Value>,
+    params: Vec<Box<RawValue>>,
     /// Time limit, counted from submission and including time in the queue.
     timeout_ms: Option<i64>,
     /// Wait up to this long (at most 30,000) for the query to finish.
@@ -120,15 +121,17 @@ pub struct CancelView {
     outcome: &'static str,
 }
 
-fn param(v: &serde_json::Value) -> Result<Param, AqsError> {
+/// Takes the raw text, because the parser turns large integers into rounded floats.
+fn param(raw: &RawValue) -> Result<Param, AqsError> {
     use serde_json::Value::*;
+    let v = serde_json::from_str(raw.get()).map_err(|e| AqsError::invalid(format!("params: {e}")))?;
     Ok(match v {
         Null => Param::Null,
-        Bool(b) => Param::Bool(*b),
-        String(s) => Param::Text(s.clone()),
+        Bool(b) => Param::Bool(b),
+        String(s) => Param::Text(s),
         Number(n) => match (n.as_i64(), n.as_f64()) {
             (Some(i), _) => Param::Int(i),
-            (None, Some(f)) if !n.is_u64() => Param::Float(f),
+            (None, Some(f)) if raw.get().contains(['.', 'e', 'E']) => Param::Float(f),
             _ => {
                 return Err(AqsError::invalid(format!(
                     "parameter {n} does not fit in 64 bits; send it as a string and cast it"
@@ -186,7 +189,15 @@ async fn load(app: &App, caller: &Caller, id: Uuid) -> Result<QueryRow, AqsError
     if caller.is_admin() || q.api_key_id == caller.principal.key_id { Ok(q) } else { Err(AqsError::not_found("query")) }
 }
 
-async fn json_page(app: &App, q: Uuid, r: &ResultRow, cursor: Option<&str>, limit: u64) -> Result<PageView, AqsError> {
+async fn json_page(
+    app: &App,
+    project: Uuid,
+    q: Uuid,
+    r: &ResultRow,
+    cursor: Option<&str>,
+    limit: u64,
+) -> Result<PageView, AqsError> {
+    let _pass = if r.inline_data.is_none() { Some(app.reads.enter(project).await?) } else { None };
     let page = app.results.page(q, r, cursor, limit).await?;
     let (rows, count) = json::rows(&page.batches, app.cfg.results.page_bytes)?;
     let next_cursor = if count < page.rows { Some(app.results.cursor_after(q, cursor, count)?) } else { page.next };
@@ -206,7 +217,7 @@ async fn json_page(app: &App, q: Uuid, r: &ResultRow, cursor: Option<&str>, limi
     responses((status = 202, body = QueryView), (status = 200, body = QueryView),
         (status = 422, description = "The idempotency key was used with a different request", body = ErrorBody),
         (status = 429, description = "Queue full or too many requests; see Retry-After", body = ErrorBody),
-        (status = 503, description = "A dependency is down; nothing was saved", body = ErrorBody)))]
+        (status = 503, description = "A dependency is down. The query may have been saved: repeat the request with the same Idempotency-Key", body = ErrorBody)))]
 pub async fn submit(
     State(app): State<App>,
     caller: Caller,
@@ -222,7 +233,7 @@ pub async fn submit(
     if req.sql.trim().is_empty() || req.params.len() > 1000 {
         return Err(AqsError::invalid("sql must not be empty and params may have at most 1000 values").into());
     }
-    let params = req.params.iter().map(param).collect::<Result<Vec<_>, _>>()?;
+    let params = req.params.iter().map(|p| param(p)).collect::<Result<Vec<_>, _>>()?;
     let idem_key = match headers.get("idempotency-key") {
         None => None,
         Some(v) => Some(
@@ -257,15 +268,20 @@ pub async fn submit(
         ttl: time::Duration::seconds(app.cfg.retention.idempotency_secs as i64),
     });
 
-    // Completes even if the client disconnects: a saved query must reach the queue.
     let submit = {
         let (app, caller) = (app.clone(), caller.clone());
         let idem = idem.map(|i| (i.key.to_owned(), i.request_hash.to_vec(), i.ttl));
         async move {
+            let idem = || idem.as_ref().map(|(k, h, ttl)| Idempotency { key: k, request_hash: h, ttl: *ttl });
+            // A repeated request needs no place in the queue.
+            if let Some(i) = idem()
+                && let Some(old) = app.db.find_replay(project, i).await?
+            {
+                return Ok(old);
+            }
             app.admit(project, &limits)?;
-            let idem = idem.as_ref().map(|(k, h, ttl)| Idempotency { key: k, request_hash: h, ttl: *ttl });
             let detail = serde_json::json!({ "timeout_ms": timeout_ms });
-            let save = async { Ok::<_, AqsError>(app.db.submit_query(&q, idem).await?) };
+            let save = async { Ok::<_, AqsError>(app.db.submit_query(&q, idem()).await?) };
             match save.await {
                 Ok(Submitted::New) => {
                     enqueue_query(&app, project, id, deadline);
@@ -283,15 +299,27 @@ pub async fn submit(
             }
         }
     };
-    let id = tokio::spawn(submit).await.map_err(|_| AqsError::internal())??;
+    let id = submit.await?;
 
-    if req.wait_ms > 0
-        && let Some(live) = app.live(id)
-    {
+    if req.wait_ms > 0 {
         let wait = Duration::from_millis(req.wait_ms.min(MAX_WAIT_MS));
-        let _ = tokio::time::timeout(wait, live.finished.cancelled()).await;
+        let _ = tokio::time::timeout(wait, finished(&app, project, id)).await;
     }
     respond(&app, &caller, id, req.wait_ms > 0).await
+}
+
+async fn finished(app: &App, project: Uuid, id: Uuid) {
+    loop {
+        if let Some(live) = app.live(id) {
+            return live.finished.cancelled().await;
+        }
+        // Either it has ended, or this is a repeated request and the first one has saved
+        // the query but not queued it yet.
+        match app.db.query(project, id).await.map(|q| q.state()) {
+            Ok(Ok(s)) if !s.is_final() => tokio::time::sleep(Duration::from_millis(50)).await,
+            _ => return,
+        }
+    }
 }
 
 async fn respond(app: &App, caller: &Caller, id: Uuid, with_page: bool) -> ApiResult<Response> {
@@ -299,18 +327,29 @@ async fn respond(app: &App, caller: &Caller, id: Uuid, with_page: bool) -> ApiRe
     let result = app.db.result(q.project_id, id).await?;
     let mut v = view(app, caller, &q, result.as_ref(), !with_page)?;
     if with_page && let Some(r) = &result {
-        match json_page(app, id, r, None, DEFAULT_PAGE).await {
+        match json_page(app, q.project_id, id, r, None, DEFAULT_PAGE).await {
             Ok(p) => {
                 record_read(app, &q, p.rows.get().len()).await;
                 v.page = Some(p);
             }
-            // Not an error of this request: the result can be read as Arrow, or is gone.
-            Err(e) if matches!(e.code, ErrorCode::InvalidRequest | ErrorCode::ResultExpired) => {}
-            Err(e) => return Err(e.into()),
+            // The query itself is fine, and the client needs its ID: it can read the result
+            // with another request, or as Arrow.
+            Err(e) => tracing::debug!(query = %id, error = %e, "no first page"),
         }
     }
     let status = if v.state.is_final() { StatusCode::OK } else { StatusCode::ACCEPTED };
     Ok((status, Json(v)).into_response())
+}
+
+struct Held {
+    body: Vec<u8>,
+    _pass: Option<Pass>,
+}
+
+impl AsRef<[u8]> for Held {
+    fn as_ref(&self) -> &[u8] {
+        &self.body
+    }
 }
 
 async fn record_read(app: &App, q: &QueryRow, bytes: usize) {
@@ -420,7 +459,8 @@ pub struct ResultParams {
 #[utoipa::path(get, path = "/v1/queries/{id}/results", tag = "queries", params(("id" = Uuid, Path), ResultParams),
     responses((status = 200, content((PageView = "application/json"), (Vec<u8> = "application/vnd.apache.arrow.stream"))),
         (status = 409, description = "The query has not succeeded", body = ErrorBody),
-        (status = 410, description = "The result has expired", body = ErrorBody)))]
+        (status = 410, description = "The result has expired", body = ErrorBody),
+        (status = 429, description = "Too many downloads at the same time", body = ErrorBody)))]
 pub async fn results(
     State(app): State<App>,
     caller: Caller,
@@ -445,16 +485,19 @@ pub async fn results(
     let arrow = headers.get_all(header::ACCEPT).iter().any(|v| v.to_str().is_ok_and(|v| v.contains(ARROW)));
     let limit = p.limit.unwrap_or(if arrow { MAX_PAGE } else { DEFAULT_PAGE }).clamp(1, MAX_PAGE);
     if arrow {
+        let pass = if r.inline_data.is_none() { Some(app.reads.enter(q.project_id).await?) } else { None };
         let page = app.results.page(id, &r, p.cursor.as_deref(), limit).await?;
         let body = arrow_stream(&page)?;
         record_read(&app, &q, body.len()).await;
+        // The place is taken until the client has received the page.
+        let body = Bytes::from_owner(Held { body, _pass: pass });
         let mut res = ([(header::CONTENT_TYPE, ARROW)], body).into_response();
         if let Some(c) = page.next.and_then(|c| c.parse().ok()) {
             res.headers_mut().insert("aqs-next-cursor", c);
         }
         return Ok(res);
     }
-    let page = json_page(&app, id, &r, p.cursor.as_deref(), limit).await?;
+    let page = json_page(&app, q.project_id, id, &r, p.cursor.as_deref(), limit).await?;
     record_read(&app, &q, page.rows.get().len()).await;
     Ok(Json(page).into_response())
 }

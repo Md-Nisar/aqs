@@ -99,12 +99,14 @@ impl Objects {
         key: &str,
         mut body: impl Stream<Item = Result<Bytes, E>> + Unpin,
         max_bytes: u64,
+        idle: Duration,
     ) -> StoreResult<Stored> {
         let upload = self.store.put_multipart(&Path::from(key)).await?;
         let mut writer = WriteMultipart::new_with_chunk_size(upload, 8 << 20);
         let mut size = 0u64;
         let copy = async {
-            while let Some(chunk) = body.next().await {
+            let stalled = |_| AqsError::invalid("upload interrupted: no data arrived for too long");
+            while let Some(chunk) = tokio::time::timeout(idle, body.next()).await.map_err(stalled)? {
                 let chunk = chunk.map_err(|e| AqsError::invalid(format!("upload interrupted: {e}")))?;
                 size += chunk.len() as u64;
                 if size > max_bytes {
@@ -114,7 +116,7 @@ impl Objects {
                     )
                     .into());
                 }
-                writer.wait_for_capacity(4).await?;
+                writer.wait_for_capacity(2).await?;
                 writer.put(chunk);
             }
             Ok::<_, StoreError>(())

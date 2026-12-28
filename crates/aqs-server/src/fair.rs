@@ -47,6 +47,13 @@ impl<T> FairQueue<T> {
         true
     }
 
+    /// Applies changed limits to jobs that already wait.
+    pub fn set_limits(&mut self, project: Uuid, l: &ProjectLimits) {
+        if self.groups.contains_key(&project) {
+            self.group(project, l);
+        }
+    }
+
     pub fn unreserve(&mut self, project: Uuid) {
         if let Some(g) = self.groups.get_mut(&project) {
             g.reserved -= 1;

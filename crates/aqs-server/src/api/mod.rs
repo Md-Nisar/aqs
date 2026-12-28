@@ -196,7 +196,16 @@ async fn authenticate(State(app): State<App>, mut req: Request, next: Next) -> A
     }
     let ids = req.extensions().get::<RequestInfo>().cloned().unwrap_or_default();
     req.extensions_mut().insert(Caller { principal, request_id: ids.id, source_addr: ids.addr });
-    Ok(next.run(req).await)
+    if req.method().is_safe() {
+        return Ok(next.run(req).await);
+    }
+    // A client that disconnects drops its handler. Changes must not end half way, with
+    // the change saved but its audit entry or its effect in this process missing.
+    let handler = tokio::spawn(next.run(req));
+    Ok(handler.await.map_err(|e| {
+        tracing::error!(error = %e, "a request handler failed");
+        AqsError::internal()
+    })?)
 }
 
 #[derive(Clone, Default)]

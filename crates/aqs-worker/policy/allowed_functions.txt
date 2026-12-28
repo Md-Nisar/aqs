@@ -483,7 +483,6 @@ scalar rtrim
 scalar second
 scalar sem
 scalar set_bit
-scalar setval
 scalar sha1
 scalar sha256
 scalar sign

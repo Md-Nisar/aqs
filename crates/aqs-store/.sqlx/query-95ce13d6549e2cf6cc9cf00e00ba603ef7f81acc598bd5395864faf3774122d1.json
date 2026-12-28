@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT project_id, id FROM dataset_versions WHERE state = 'PENDING'",
+  "query": "SELECT project_id, id FROM dataset_versions WHERE state = 'PENDING' AND created_at <= $1 AND id <> ALL($2)",
   "describe": {
     "columns": [
       {
@@ -27,12 +27,15 @@
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "Timestamptz",
+        "UuidArray"
+      ]
     },
     "nullable": [
       false,
       false
     ]
   },
-  "hash": "9c557a644700b36db1e74cffc734cc72ef1953348290245a66e49f2c4855c055"
+  "hash": "95ce13d6549e2cf6cc9cf00e00ba603ef7f81acc598bd5395864faf3774122d1"
 }

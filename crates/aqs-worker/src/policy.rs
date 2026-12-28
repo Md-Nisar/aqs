@@ -83,14 +83,16 @@ pub fn check(conn: &Connection, sql: &str, granted: &BTreeSet<String>) -> Result
 /// Names of the common table expressions visible at one point of the tree.
 ///
 /// Scoping must be exact. If an inner CTE called `duckdb_views` made the same name
-/// acceptable elsewhere, an outer reference would reach the real catalog view.
+/// acceptable elsewhere, an outer reference would reach the real catalog view. For the
+/// same reason names are folded like DuckDB does it, in ASCII only: in Unicode, the Kelvin
+/// sign folds to "k".
 #[derive(Clone, Default)]
 struct Scope(BTreeSet<String>);
 
 impl Scope {
     fn with(&self, name: &str) -> Scope {
         let mut s = self.clone();
-        s.0.insert(name.to_lowercase());
+        s.0.insert(name.to_ascii_lowercase());
         s
     }
 }
@@ -166,12 +168,12 @@ impl Walk<'_> {
     }
 
     fn function(&self, f: &Value, kind: &str) -> Result<(), AqsError> {
-        let name = f["function_name"].as_str().unwrap_or_default().to_lowercase();
+        let name = f["function_name"].as_str().unwrap_or_default().to_ascii_lowercase();
         let qualified = f["qualified_name"]["path"]
             .as_array()
             .and_then(|p| p.last())
             .and_then(Value::as_str)
-            .map(str::to_lowercase);
+            .map(str::to_ascii_lowercase);
         let allowed = |n: &str| ALLOWED.contains(&(kind, n));
         if allowed(&name) && qualified.as_deref().is_none_or(allowed) {
             Ok(())
@@ -186,9 +188,9 @@ impl Walk<'_> {
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .map(str::to_lowercase)
+            .map(str::to_ascii_lowercase)
             .collect();
-        let legacy = t["table_name"].as_str().unwrap_or_default().to_lowercase();
+        let legacy = t["table_name"].as_str().unwrap_or_default().to_ascii_lowercase();
         let (name, qualified) = match path.as_slice() {
             [n] => (n, false),
             [s, n] if s == "main" => (n, true),

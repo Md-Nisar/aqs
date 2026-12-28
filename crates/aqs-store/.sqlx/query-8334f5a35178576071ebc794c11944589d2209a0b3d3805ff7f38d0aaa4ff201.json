@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE object_deletions SET delete_after = now() + interval '10 minutes' WHERE object_key = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8334f5a35178576071ebc794c11944589d2209a0b3d3805ff7f38d0aaa4ff201"
+}

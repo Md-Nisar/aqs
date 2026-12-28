@@ -67,6 +67,45 @@ fn damaged_and_mismatched_files_are_reported() {
     assert_eq!(f.engine.inspect_parquet(&[named(&ok)]).unwrap_err().code, InvalidData);
 }
 
+/// Arrow cannot carry these types, so the engine must refuse rather than change values.
+#[test]
+fn types_that_would_change_values_are_refused() {
+    let f = fixture();
+    for sql in [
+        "SELECT 340282366920938463463374607431768211455::UHUGEINT",
+        "SELECT md5_number('a') AS n -- comment",
+        "SELECT [md5_number('a')];",
+        "SELECT '12:00:00+05:00'::TIMETZ",
+        "SELECT {'t': '12:00:00+05:00'::TIMETZ}",
+    ] {
+        let e = f.query(sql).expect_err(sql);
+        assert_eq!(e.code, SqlError, "{sql}: {e}");
+        assert!(e.message.contains("VARCHAR"), "{sql}: {e}");
+    }
+    let p = [Param::Text("a".into())];
+    assert!(f.query_with("SELECT md5_number(?)", &p).unwrap_err().message.contains("VARCHAR"));
+    // Neighbours of those types stay exact, also with parameters.
+    let max = "170141183460469231731687303715884105727";
+    assert_eq!(f.query(&format!("SELECT {max}::HUGEINT")).unwrap(), [[max]]);
+    assert_eq!(f.query_with("SELECT sum(id) FROM sales WHERE id < ?", &[Param::Int(3)]).unwrap(), [["3"]]);
+    assert_eq!(f.query("SELECT TIME '12:00:00'").unwrap(), [["12:00:00"]]);
+    assert_eq!(
+        f.query("PIVOT (SELECT k, id::HUGEINT AS id FROM sales WHERE id < 3) ON k IN (1) USING sum(id)").unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn customer_errors_are_short_and_do_not_pose_as_cancels() {
+    let f = fixture();
+    let e = f.query("SELECT error(repeat('s3://a ', 5000000))").unwrap_err();
+    assert_eq!(e.code, SqlError);
+    assert!(e.message.len() < 20_000, "{}", e.message.len());
+    assert_eq!(f.code("SELECT error('Interrupted!')"), SqlError);
+    // The same engine goes on working after errors.
+    assert_eq!(f.query("SELECT 1").unwrap(), [["1"]]);
+}
+
 fn named(url: &str) -> aqs_protocol::NamedFile {
     aqs_protocol::NamedFile { url: url.into(), name: "f".into() }
 }

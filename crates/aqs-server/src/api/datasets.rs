@@ -198,7 +198,8 @@ pub async fn delete(State(app): State<App>, caller: Caller, Path(name): Path<Str
 #[utoipa::path(put, path = "/v1/datasets/{name}/files/{filename}", tag = "datasets",
     params(("name" = String, Path), ("filename" = String, Path)),
     request_body(content = Vec<u8>, content_type = "application/octet-stream"),
-    responses((status = 201, body = FileView), (status = 413, body = ErrorBody)))]
+    responses((status = 201, body = FileView), (status = 413, body = ErrorBody),
+        (status = 429, description = "Too many uploads at the same time", body = ErrorBody)))]
 pub async fn upload(
     State(app): State<App>,
     caller: Caller,
@@ -214,11 +215,21 @@ pub async fn upload(
             Some(e) if visible && e == "csv" => "csv",
             _ => return Err(AqsError::invalid("file names are up to 200 characters and end in .parquet or .csv")),
         };
+        let _pass = app.uploads.enter(project).await?;
         let id = new_id();
         // Every upload gets a new key, so files of a published version are never overwritten.
         let key = format!("{}/{}.{format}", app.db.dataset_prefix(project, d.id).await?, Uuid::new_v4());
         let body = request.into_body().into_data_stream();
-        let stored = app.objects.put_stream(&key, body, app.cfg.uploads.max_file_bytes).await?;
+        let cfg = &app.cfg.uploads;
+        app.db.plan_objects(std::slice::from_ref(&key), time::Duration::seconds(cfg.pending_ttl_secs as i64)).await?;
+        let idle = Duration::from_secs(cfg.idle_timeout_secs);
+        let stored = match app.objects.put_stream(&key, body, cfg.max_file_bytes, idle).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = app.db.abandon_objects(std::slice::from_ref(&key)).await;
+                return Err(e.into());
+            }
+        };
         let upload = Upload {
             id,
             filename: filename.clone(),
@@ -228,10 +239,7 @@ pub async fn upload(
             etag: stored.etag,
             created_at: OffsetDateTime::now_utc(),
         };
-        if let Err(e) = app.db.record_upload(project, d.id, &upload).await {
-            let _ = app.objects.delete(&key).await;
-            return Err(e.into());
-        }
+        app.db.record_upload(project, d.id, &upload).await?;
         Ok(upload)
     })
     .await?;
@@ -304,8 +312,7 @@ pub async fn commit(
             .await
         }
     };
-    // Completes even if the client disconnects.
-    let (number, live) = tokio::spawn(task).await.map_err(|_| AqsError::internal())??;
+    let (number, live) = task.await?;
     let wait = Duration::from_millis(req.wait_ms.min(30_000));
     let done = tokio::time::timeout(wait, live.finished.cancelled()).await.is_ok();
     let v = find_version(&app, project, d.id, number).await?;
