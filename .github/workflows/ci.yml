@@ -1,0 +1,43 @@
+name: ci
+on:
+  push:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * *"
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The isolation, lifecycle and fault suites run on every commit.
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.100 --profile minimal --component clippy,rustfmt && rustup default 1.100
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/dev-deps.sh
+      - run: cargo fmt --check
+      - run: scripts/check-boundary.sh
+      - run: . .dev/env && cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+      - run: scripts/test.sh
+
+  # The shipped image: DuckDB compiled from source, real cgroup limits, real networks.
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: aqs:local
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - run: deploy/make-env.sh > .env
+      - run: python3 scripts/deployment_test.py

@@ -1,0 +1,120 @@
+# A complete single-host installation. Copy .env.example to .env and set the secrets.
+name: aqs
+
+x-hardened: &hardened
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+x-storage: &storage
+  AQS_STORAGE__BUCKET: ${AQS_BUCKET:-aqs}
+  AQS_STORAGE__ENDPOINT: http://storage:9000
+  AQS_STORAGE__ALLOW_HTTP: "true"
+  AQS_STORAGE__ACCESS_KEY_ID: ${S3_ACCESS_KEY:?set it in .env}
+  AQS_STORAGE__SECRET_ACCESS_KEY: ${S3_SECRET_KEY:?set it in .env}
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
+      AQS_OWNER_PASSWORD: ${AQS_OWNER_PASSWORD:?set it in .env}
+      AQS_APP_PASSWORD: ${AQS_APP_PASSWORD:?set it in .env}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+      - ./deploy/postgres-roles.sh:/docker-entrypoint-initdb.d/roles.sh:ro
+    networks: [metadata]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "aqs_owner", "-d", "aqs"]
+      interval: 3s
+      retries: 20
+
+  storage:
+    image: rustfs/rustfs:1.1.0
+    restart: unless-stopped
+    environment:
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY}
+      RUSTFS_CONSOLE_ENABLE: "false"
+    volumes: [objects:/data]
+    # Joins the workers' network, so that workers cannot open connections to the server.
+    networks: [data, workers]
+
+  setup-bucket:
+    image: aqs:${AQS_VERSION:-local}
+    build: .
+    <<: *hardened
+    restart: on-failure:10
+    command: [create-bucket]
+    environment: *storage
+    depends_on: [storage]
+    networks: [data]
+
+  migrate:
+    image: aqs:${AQS_VERSION:-local}
+    <<: *hardened
+    restart: "no"
+    command: [migrate, --service-role, aqs_app]
+    environment:
+      AQS_OWNER_DATABASE_URL: postgres://aqs_owner:${AQS_OWNER_PASSWORD}@postgres/aqs
+    depends_on:
+      postgres: { condition: service_healthy }
+    networks: [metadata]
+
+  server:
+    image: aqs:${AQS_VERSION:-local}
+    <<: *hardened
+    command: [server]
+    environment:
+      <<: *storage
+      AQS_DATABASE__URL: postgres://aqs_app:${AQS_APP_PASSWORD}@postgres/aqs
+      AQS_SECRETS__MASTER_KEY: ${AQS_MASTER_KEY:?set it in .env}
+    ports: ["${AQS_BIND:-127.0.0.1:8080}:8080"]
+    volumes: [socket:/run/aqs]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      setup-bucket: { condition: service_completed_successfully }
+    networks: [public, metadata, data]
+    mem_limit: 2g
+    stop_grace_period: 40s
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/aqs", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      start_period: 20s
+
+  # Runs customer SQL. It has no secrets, no route to the internet or to PostgreSQL, and
+  # reaches the server only through the socket.
+  worker:
+    image: aqs:${AQS_VERSION:-local}
+    <<: *hardened
+    command: [worker]
+    user: "10002:10001"
+    environment:
+      AQS_WORKER__MEMORY_MB: ${WORKER_MEMORY_MB:-2048}
+      AQS_WORKER__THREADS: ${WORKER_CPUS:-2}
+      AQS_WORKER__SPILL_MB: ${WORKER_SPILL_MB:-10240}
+    volumes:
+      - socket:/run/aqs
+      - /spill
+    networks: [workers]
+    mem_limit: ${WORKER_MEMORY_MB:-2048}m
+    memswap_limit: ${WORKER_MEMORY_MB:-2048}m
+    cpus: ${WORKER_CPUS:-2}
+    pids_limit: 128
+    deploy:
+      replicas: ${WORKERS:-4}
+    depends_on: [server]
+
+networks:
+  public: {}
+  metadata: { internal: true }
+  data: { internal: true }
+  workers: { internal: true }
+
+volumes:
+  postgres: {}
+  objects: {}
+  socket: {}

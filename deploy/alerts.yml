@@ -1,0 +1,54 @@
+# Prometheus alert rules. Scrape the internal listener (AQS_INTERNAL_LISTEN), never the API.
+groups:
+  - name: aqs
+    rules:
+      - alert: AqsDown
+        expr: up{job="aqs"} == 0
+        for: 1m
+        labels: { severity: page }
+        annotations: { summary: "The AQS server is not answering" }
+      - alert: AqsDatabaseDown
+        expr: aqs_database_up == 0
+        for: 2m
+        labels: { severity: page }
+        annotations: { summary: "The server cannot reach PostgreSQL; submissions fail with 503" }
+      - alert: AqsNoWorkers
+        expr: sum(aqs_workers) == 0
+        for: 1m
+        labels: { severity: page }
+        annotations: { summary: "No worker is connected; every query waits in the queue" }
+      - alert: AqsServerErrors
+        expr: sum(rate(aqs_http_requests_total{status=~"5.."}[5m])) / sum(rate(aqs_http_requests_total[5m])) > 0.05
+        for: 5m
+        labels: { severity: page }
+        annotations: { summary: "More than 5% of API requests fail" }
+      - alert: AqsQueueSlow
+        expr: histogram_quantile(0.95, sum by (le) (rate(aqs_queue_seconds_bucket[10m]))) > 30
+        for: 10m
+        labels: { severity: ticket }
+        annotations: { summary: "5% of queries wait longer than 30 s; add workers or lower running limits" }
+      - alert: AqsWorkersRunOutOfMemory
+        expr: sum(increase(aqs_worker_exits_total{reason="out_of_memory"}[15m])) > 5
+        labels: { severity: ticket }
+        annotations: { summary: "Workers are often killed by their memory limit" }
+      - alert: AqsWorkersEndOnTheirOwn
+        expr: sum(increase(aqs_worker_exits_total{reason=~"exited|guard_lost"}[15m])) > 3
+        labels: { severity: ticket }
+        annotations: { summary: "Workers crash; look for engine errors in the worker logs" }
+      - alert: AqsInterruptsIgnored
+        expr: sum(increase(aqs_worker_kills_total[1h])) > 20
+        labels: { severity: ticket }
+        annotations: { summary: "Many queries only stop when their worker is killed" }
+      - alert: AqsPolicyProbing
+        expr: sum(increase(aqs_policy_refusals_total[15m])) > 100
+        labels: { severity: ticket }
+        annotations: { summary: "Many refused queries; the audit log shows which project" }
+      - alert: AqsMemoryGap
+        expr: histogram_quantile(0.95, sum by (le) (rate(aqs_worker_peak_rss_bytes_bucket[30m]))) > 2 * histogram_quantile(0.95, sum by (le) (rate(aqs_worker_engine_memory_bytes_bucket[30m]))) and histogram_quantile(0.95, sum by (le) (rate(aqs_worker_peak_rss_bytes_bucket[30m]))) > 2e9
+        for: 30m
+        labels: { severity: ticket }
+        annotations: { summary: "Workers use far more memory than DuckDB accounts for" }
+      - alert: AqsHousekeepingFails
+        expr: increase(aqs_housekeeping_failures_total[30m]) > 10
+        labels: { severity: ticket }
+        annotations: { summary: "Clean-up of results, partitions or deleted data keeps failing" }

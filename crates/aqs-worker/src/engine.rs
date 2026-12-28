@@ -113,8 +113,10 @@ impl Engine {
                 cfg.spill_mb,
             ))?;
             if let Some(ext) = &cfg.httpfs_extension {
+                // Dataset files never change, so a warm worker need not ask for them again.
                 conn.execute_batch(&format!(
-                    "LOAD {}; SET http_timeout = 30; SET http_retries = 3;",
+                    "LOAD {}; SET http_timeout = 30; SET http_retries = 3;
+                     SET enable_http_metadata_cache = true; SET validate_external_file_cache = 'NO_VALIDATION';",
                     quote_str(&ext.to_string_lossy())
                 ))?;
                 if let Some(proxy) = &cfg.http_proxy {

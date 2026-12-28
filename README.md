@@ -1,0 +1,100 @@
+# AQS: managed analytical query service
+
+Customers upload Parquet or CSV files, then run SQL over them through an HTTP API. DuckDB does the analytics. AQS adds what DuckDB leaves out: tenants, API keys, isolation, scheduling, stored results, limits and audit.
+
+It implements the MVP of the *Managed Analytical Query Service: architecture review* (December 2026). [docs/requirements.md](docs/requirements.md) maps each requirement to its code and test.
+
+```text
+ clients ── HTTPS ──▶ aqs server (trusted)                aqs worker × N (sandboxed)
+                      API, keys, grants, limits   socket   guard ─ kills and replaces ─▶ engine
+                      fair queue, deadlines     ◀───────▶  one DuckDB, one project, one query
+                      result segments, cursors             locked settings, exact file list
+                         │              │                        │ read-only signed URLs
+                     PostgreSQL     object storage ◀─────────────┘
+```
+
+**The server never parses or runs customer SQL.** Workers have no secrets, no write access to storage, and no route to PostgreSQL or the internet.
+
+## Quick start
+
+You need Docker with Compose. The first build compiles DuckDB from source and takes a while.
+
+```sh
+deploy/make-env.sh > .env          # fresh random secrets
+docker compose up -d --build --wait
+docker compose exec server /usr/local/bin/aqs bootstrap --organization acme   # prints the organization key once
+```
+
+```sh
+export AQS=http://127.0.0.1:8080 ORG_KEY=aqs_...
+
+# A project with its first admin key
+curl -s $AQS/v1/projects -H "Authorization: Bearer $ORG_KEY" -H 'Content-Type: application/json' -d '{"name": "demo"}'
+export KEY=aqs_...                 # admin_key from the reply
+auth="Authorization: Bearer $KEY"; json="Content-Type: application/json"
+
+# A dataset: create, upload, commit
+curl -s $AQS/v1/datasets -H "$auth" -H "$json" -d '{"name": "sales"}'
+printf 'region,amount\nnorth,10.5\nsouth,7\nnorth,1\n' |
+  curl -s -X PUT $AQS/v1/datasets/sales/files/q1.csv -H "$auth" --data-binary @-
+curl -s $AQS/v1/datasets/sales/versions -H "$auth" -H "$json" -d '{"wait_ms": 30000}'
+
+# A query, with the result in the same reply
+curl -s $AQS/v1/queries -H "$auth" -H "$json" \
+  -d '{"sql": "SELECT region, sum(amount) AS total FROM sales WHERE amount > ? GROUP BY region ORDER BY region", "params": [0], "wait_ms": 10000}'
+```
+
+## API in brief
+
+The full contract is at `/v1/openapi.json` and in [docs/openapi.json](docs/openapi.json).
+
+| Task | Request |
+| --- | --- |
+| Run SQL | `POST /v1/queries` with `sql`, `params`, `timeout_ms`, `wait_ms`; optional `Idempotency-Key` header |
+| Follow, list | `GET /v1/queries/{id}`, `GET /v1/queries` |
+| Read results | `GET /v1/queries/{id}/results?cursor=&limit=`; add `Accept: application/vnd.apache.arrow.stream` for Arrow |
+| Cancel, delete | `POST /v1/queries/{id}/cancel`, `DELETE /v1/queries/{id}` |
+| Load data | `POST /v1/datasets`, `PUT /v1/datasets/{name}/files/{file}`, `POST /v1/datasets/{name}/versions` |
+| Share data | `PUT /v1/datasets/{name}/grants` with `role` or `api_key_id`, and `permission` |
+| Run a project | `/v1/keys`, `/v1/limits`, `/v1/usage`, `/v1/audit-logs` (role `admin`) |
+| Run an organization | `/v1/projects`, `/v1/projects/{id}/limits` (role `org_admin`) |
+
+- **A failed query is not an HTTP error.** The reply is `200` with `state` and `error.code`. HTTP errors are about the request itself.
+- **`BIGINT`, `UBIGINT`, `HUGEINT` and `DECIMAL` are strings in JSON,** because many clients lose digits. `columns` has the types.
+- **Errors say whether to retry:** `retryable`, plus a `Retry-After` header where waiting helps.
+- **SQL is one `SELECT`** over datasets by name. Files, settings, extensions and system tables are refused.
+
+| Role | Can |
+| --- | --- |
+| `org_admin` | Create projects, set their limits. No access to data |
+| `admin` | Everything in one project |
+| `writer` | Create datasets; use its own and granted ones |
+| `reader` | Query granted datasets |
+
+## Development
+
+Linux x86-64, Rust 1.100, Docker.
+
+```sh
+scripts/dev-deps.sh     # official libduckdb and httpfs into .dev/, checked by hash
+scripts/test.sh         # starts PostgreSQL and object storage, runs every test
+. .dev/env              # for cargo in your shell; add --no-default-features to skip compiling DuckDB
+```
+
+| Suite | Where |
+| --- | --- |
+| Isolation with grants and SQL policy off | `crates/aqs-worker/tests/isolation.rs` |
+| Every engine function is reviewed | `crates/aqs-worker/tests/functions.rs` |
+| Isolation, lifecycle, datasets, faults through the real binary | `crates/aqs-cli/tests/` |
+| Row-level security, state races | `crates/aqs-store/tests/postgres.rs`, `crates/aqs-core/src/state.rs` |
+| Memory limits, networks, privileges, backup in containers | `scripts/deployment_test.py` |
+| Load | `scripts/load_test.py` |
+
+After changing SQL in `aqs-store`: `cargo sqlx prepare` in that crate. After changing the API: `cargo run -p aqs-cli -- openapi > docs/openapi.json`.
+
+## More
+
+- [Architecture and decisions](docs/architecture.md): how it works, what was reused and why, assumptions
+- [Operations](docs/operations.md): settings, sizing, monitoring, backup, upgrades, incidents
+- [Requirements](docs/requirements.md): validation against the review, and known limitations
+- [Backlog](docs/BACKLOG.md), also as [GitHub issues](https://github.com/md-nisar/aqs/issues)

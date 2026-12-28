@@ -131,6 +131,7 @@ impl Pool {
                 }
             }
         });
+        self.changed(); // so that the gauges exist, at zero
         let pool = self.clone();
         tokio::spawn(async move {
             loop {

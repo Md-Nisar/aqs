@@ -133,3 +133,43 @@ async fn many_files_and_concurrent_commits() {
     let r = Api::finish(a.request(Method::GET, "/v1/openapi.json")).await.ok(200);
     assert!(r["paths"]["/v1/queries"].is_object());
 }
+
+/// Damaged files may fail or even crash an engine, but only their own job.
+#[tokio::test(flavor = "multi_thread")]
+async fn damaged_parquet_never_hurts_the_service() {
+    let s = Stack::start(2).await;
+    let a = s.project("a").await;
+    a.post("/v1/datasets", json!({ "name": "d" })).await.ok(201);
+    let good = parquet("some text ", 0, 3000);
+    // A fixed sequence, so that a failure can be repeated.
+    let mut seed = 42u64;
+    let mut next = |n: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % n
+    };
+    let (mut ready, mut failed) = (0, 0);
+    for round in 0..24 {
+        let mut f = good.clone();
+        let footer = f.len() - 700;
+        for _ in 0..=next(4) {
+            // Mostly in the metadata, which has the most to go wrong.
+            let at = if round % 3 == 0 { next(f.len()) } else { footer + next(692) };
+            f[at] = next(256) as u8;
+        }
+        a.upload("d", "f.parquet", f).await.ok(201);
+        let v = a.post("/v1/datasets/d/versions", json!({ "wait_ms": 30000 })).await.ok(200);
+        if v["state"] == "READY" {
+            ready += 1;
+            let q = a.query("SELECT count(*), min(id), max(label), sum(length(label)) FROM d").await;
+            assert!(is_final(&q), "{q}");
+        } else {
+            failed += 1;
+            assert!(v["error_code"] != "INTERNAL", "{v}");
+        }
+    }
+    println!("ready {ready}, failed {failed}");
+    assert!(ready > 0 && failed > 0);
+    a.upload("d", "f.parquet", good).await.ok(201);
+    a.commit("d", "replace").await;
+    assert_eq!(a.rows("SELECT count(*)::INTEGER FROM d").await, json!([[3000]]));
+}

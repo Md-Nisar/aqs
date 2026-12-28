@@ -1,0 +1,105 @@
+# Architecture and decisions
+
+## The boundary
+
+The server is trusted; SQL is not. Everything that touches customer SQL or customer files happens in a worker process that can be lost at any time. Only `aqs-worker` links DuckDB, and `scripts/check-boundary.sh` fails the build if that changes.
+
+| Crate | Holds |
+| --- | --- |
+| `aqs-core` | Errors, limits, state machine |
+| `aqs-protocol` | Messages between server and worker |
+| `aqs-store` | PostgreSQL and object storage |
+| `aqs-server` | API, scheduler, worker pool, results |
+| `aqs-worker` | Guard, sandbox, DuckDB, SQL policy |
+| `aqs-cli` | The `aqs` binary |
+
+## Life of a query
+
+1. The API authenticates the key, reserves a place in the project's queue and saves the query as `QUEUED` with its deadline.
+2. The scheduler picks the next project by smooth weighted round robin, first in, first out inside it.
+3. The server resolves which dataset versions the key may read *now*. The pool returns a warm worker with exactly that set, or binds a clean one.
+4. The worker checks the SQL with DuckDB's own parser, then streams Arrow batches over the socket. Nothing reads ahead further than a few batches, so a slow writer slows the worker, not memory.
+5. The server counts bytes, keeps up to 1 MB inline, and otherwise writes 16 MB segments and then a manifest.
+6. The query becomes `SUCCEEDED` in the same transaction that saves the result record.
+
+Every change of state is one conditional update on the current state and attempt number. A late message changes nothing.
+
+**Stopping** is one path for cancels, deadlines and size limits: interrupt every 50 ms, then after 2 seconds the guard kills the engine.
+
+## Isolation layers
+
+| Layer | How |
+| --- | --- |
+| 1. Grants | Only granted datasets exist as views in the worker |
+| 2. SQL policy | Allowlists of statement, expression and function kinds over `json_serialize_sql` output |
+| 3. DuckDB lockdown | `allowed_paths` with exact URLs, external access off, configuration locked |
+| 4. Credentials | Presigned GET URLs, one object each, short-lived. A worker has no key at all |
+| 5. Process and container | Guard and engine as separate processes; engine has seccomp, `no_new_privs`, Landlock where available; container is non-root, read-only, without capabilities, with memory, CPU and process limits |
+| 6. Network | An internal network with object storage only |
+| 7. gVisor or microVMs | Not in the MVP. **Required before open sign-up** |
+
+The isolation suite runs its attacks a second time with layers 1 and 2 switched off.
+
+A worker is bound once, to a project *and* the exact dataset versions its key may read. It is never bound again: a different project, grant or version means a new engine process with an empty spill directory.
+
+## Reuse record
+
+The rule was to build only what no maintained component does.
+
+### Reused as it is
+
+| Need | Component | Why |
+| --- | --- | --- |
+| SQL engine and SQL parser | DuckDB 2.0.1 LTS | Named by the review. Its own parser also feeds the policy, because two parsers that disagree are a bypass |
+| Reading datasets | DuckDB `httpfs`, signed official build | Range reads and caching are done |
+| Object storage client | `object_store` | Uploads, multipart and URL signing for any S3 store |
+| Results format | Arrow IPC with zstd | Same format in the worker, in storage and for clients |
+| HTTP, contract, limits, cache | `axum`, `utoipa`, `governor`, `moka` | Named by the review |
+| Metadata, migrations | PostgreSQL, `sqlx` | Row-level security and partitions are built in; queries are checked at compile time |
+| Process sandbox | `seccompiler` (Firecracker), `landlock` | Maintained; hand-written filters go wrong |
+| Development object store | RustFS | Apache-2.0. MinIO no longer publishes community binaries |
+| Base image | Google distroless | No shell or packages to exploit or patch |
+
+### Adapted ideas
+
+| Idea | From | What changed |
+| --- | --- | --- |
+| Running limit, queue limit, weight | Trino resource groups | Flat, one per project |
+| Result segments in object storage | Trino spooling protocol | A durable query ID instead of polling `nextUri` |
+| One engine per tenant | MotherDuck, ClickHouse Cloud | Bound per project and grant set, thrown away afterwards |
+| Smooth weighted round robin | nginx | About 100 lines in `fair.rs`, with property checks |
+| `Idempotency-Key` | Stripe | Unique per project, compared by request hash |
+
+### Built here, and why
+
+| Part | Why no existing part fits |
+| --- | --- |
+| Worker pool and guard | Kubernetes or a job runner would need rights on the host, and start in seconds, not milliseconds |
+| Protocol, about 200 lines | gRPC adds a stack for one socket on one host. It is versioned, so workers can move later |
+| Scheduler | Durable job queues do not combine fairness, warm affinity and a deadline that includes waiting |
+| SQL policy | DuckDB has no allowlist of functions |
+
+**Considered and not used:** Redis (nothing needs it on one host), a message broker (PostgreSQL holds the state), Keycloak or OIDC (production increment), Kubernetes (one host).
+
+## Decisions that differ from the review
+
+| Review | Here | Reason |
+| --- | --- | --- |
+| Short-lived credentials for a prefix | Presigned URLs for single objects | The fallback the review itself names. Works with every S3 store and is narrower than a prefix |
+| Docker restarts a worker after each use | The guard replaces the engine process in place | Measured: Docker delays repeated restarts from 0.3 s to 13 s after eight kills. In place it takes well under a second. Same container, new process, empty spill directory |
+| `httpfs` linked into the binary | The signed extension file in the image | Not available as a static build through the crate |
+| OpenTelemetry in the technology list | Prometheus and structured logs only | The review puts full tracing in the production increment |
+| A refresh creates version 2 | Upload, then commit; `append` or `replace` | Same immutable file lists, but the customer decides when a version is complete |
+| `QUEUED` leads to three states | Also `FAILED` | A queued query can fail before a worker accepts it, for example when storage is down |
+
+## Assumptions
+
+The review leaves these open. They are choices, not facts; check them with the first customers.
+
+- Outside customers write SQL and may be hostile. They are known to you; sign-up is not open.
+- Any S3-compatible store works. Compose uses RustFS; AWS S3 needs only other settings.
+- Data may live in one region that you choose. AQS does nothing about residency.
+- SQL text is kept for 30 days and results for 24 hours. Both are settings.
+- Planned downtime for upgrades is acceptable.
+- One host with a few to a few dozen workers.
+- The CSV reader's own type detection is good enough. New files take the types of the version they join.
