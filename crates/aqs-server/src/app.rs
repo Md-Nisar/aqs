@@ -21,6 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::time::timeout;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
@@ -217,6 +218,14 @@ impl AppState {
 
     pub fn live(&self, id: Uuid) -> Option<Live> {
         self.live.lock().unwrap().get(&id).cloned()
+    }
+
+    /// Whether PostgreSQL and object storage answer. Without a limit of its own, the storage
+    /// client would keep trying for minutes and an outage would be reported that late.
+    pub async fn dependencies_up(&self) -> (bool, bool) {
+        let limit = Duration::from_secs(5);
+        let (db, objects) = tokio::join!(timeout(limit, self.db.ping()), timeout(limit, self.objects.check()));
+        (matches!(db, Ok(Ok(()))), matches!(objects, Ok(Ok(()))))
     }
 
     pub fn live_ids(&self) -> HashSet<Uuid> {

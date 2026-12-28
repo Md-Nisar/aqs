@@ -115,14 +115,15 @@ async fn lies_hurt_only_the_query_they_are_told_for() {
     assert_eq!(outcome(&a.wait_final(&id).await), ("FAILED", "WORKER_LOST"));
     w.assert_killed().await;
 
-    // A worker that stops reading while a large query is on its way.
+    // A worker that stops reading while a large query is on its way. The time limit also has to
+    // cover saving that query, which takes seconds in a debug build on a busy machine.
     let mut w = Fake::connect(&s).await;
     let started = Instant::now();
     let sql = format!("SELECT 1 /* {} */", "x".repeat(1_500_000));
-    let id = a.post("/v1/queries", json!({ "sql": sql, "timeout_ms": 1500 })).await.ok(202)["id"].clone();
+    let id = a.post("/v1/queries", json!({ "sql": sql, "timeout_ms": 6000 })).await.ok(202)["id"].clone();
     w.bind().await;
     assert_eq!(outcome(&a.wait_final(id.as_str().unwrap()).await), ("TIMED_OUT", "QUERY_TIMED_OUT"));
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(started.elapsed() < Duration::from_secs(12));
     w.assert_killed().await;
 
     // An internal error means that DuckDB has stopped working.

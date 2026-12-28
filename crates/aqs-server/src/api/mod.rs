@@ -336,11 +336,11 @@ pub fn router(app: App) -> Router {
 /// Metrics and probes, on the internal listener only.
 pub fn internal_router(app: App, metrics: metrics_exporter_prometheus::PrometheusHandle) -> Router {
     async fn ready(Extension(app): Extension<App>) -> (StatusCode, Json<serde_json::Value>) {
-        let (db, objects) = tokio::join!(app.db.ping(), app.objects.check());
+        let (database, storage) = app.dependencies_up().await;
         let workers = app.pool.worker_count();
-        let ok = db.is_ok() && objects.is_ok() && workers > 0;
+        let ok = database && storage && workers > 0;
         let body = serde_json::json!({
-            "ready": ok, "database": db.is_ok(), "storage": objects.is_ok(), "workers": workers,
+            "ready": ok, "database": database, "storage": storage, "workers": workers,
             "engine": app.pool.engine_version(),
         });
         (if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }, Json(body))

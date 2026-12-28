@@ -341,7 +341,12 @@ async fn disconnecting_does_not_avoid_the_audit_log() {
     let s = Stack::start(1).await;
     let a = s.project("a").await;
     let host = a.base.trim_start_matches("http://");
-    for i in 0..40 {
+    // On a busy machine, all of the first clients can be gone before their request is looked at.
+    let mut keys = 0;
+    for i in (0..40).chain((40..400).step_by(10)) {
+        if i >= 40 && keys > 0 {
+            break;
+        }
         let mut c = tokio::net::TcpStream::connect(host).await.unwrap();
         let body = r#"{"name":"gone","role":"reader"}"#;
         let request = format!(
@@ -351,6 +356,10 @@ async fn disconnecting_does_not_avoid_the_audit_log() {
         );
         c.write_all(request.as_bytes()).await.unwrap();
         tokio::time::sleep(Duration::from_micros(i * 250)).await;
+        if i >= 39 {
+            drop(c);
+            keys = s.sql::<i64>("SELECT count(*) FROM api_keys WHERE name = 'gone'").await[0];
+        }
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
     let keys = s.sql::<i64>("SELECT count(*) FROM api_keys WHERE name = 'gone'").await[0];

@@ -47,6 +47,7 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
     // Before anything can be submitted: settle what the previous run left behind.
     housekeeping::recover(&app).await?;
     app.pool.listen(&app.cfg.worker_socket).context("worker socket")?;
+    tokio::spawn(housekeeping::watch_dependencies(app.clone()));
     tokio::spawn(housekeeping::run(app.clone()));
     tracing::info!(api = %api.local_addr()?, internal = %internal.local_addr()?, "server started");
 

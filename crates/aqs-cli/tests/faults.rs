@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 const OPEN: &str = "SELECT count(*) FROM queries WHERE state IN ('QUEUED', 'RUNNING', 'FINALIZING')";
@@ -166,12 +166,35 @@ async fn storage_outage_during_a_commit() {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     };
+    // Also while the clean-up is busy with deletions that the store does not answer.
+    let t = Instant::now();
     metrics("aqs_storage_up 0").await;
     metrics("aqs_database_up 1").await;
+    let ready = a.http.get(format!("{}/readyz", s.internal)).send().await.unwrap();
+    assert_eq!(ready.status(), 503);
+    let ready: Value = ready.json().await.unwrap();
+    assert_eq!((&ready["storage"], &ready["database"]), (&json!(false), &json!(true)), "{ready}");
+    assert!(t.elapsed() < Duration::from_secs(14), "{:?}", t.elapsed());
     s.s3_link.restore();
     metrics("aqs_storage_up 1").await;
     a.commit("t", "replace").await;
     s.assert_no_stray_objects(&a).await;
+}
+
+/// A store that takes connections and never answers is reported as down, and soon.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_store_is_reported_quickly() {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", silent.local_addr().unwrap());
+    let s = Stack::with(0, &[("AQS_STORAGE__ENDPOINT", &endpoint)]).await;
+    let t = Instant::now();
+    let ready = s.org.http.get(format!("{}/readyz", s.internal)).send().await.unwrap();
+    assert_eq!(ready.status(), 503);
+    let ready: Value = ready.json().await.unwrap();
+    assert_eq!((&ready["storage"], &ready["database"]), (&json!(false), &json!(true)), "{ready}");
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    let metrics = s.metrics().await;
+    assert!(metrics.lines().any(|l| l == "aqs_storage_up 0"), "{metrics}");
 }
 
 /// SIGTERM lets running work finish and leaves waiting work for the next start.
