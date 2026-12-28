@@ -1,0 +1,320 @@
+//! One DuckDB instance, bound once and then locked.
+
+use crate::{WorkerConfig, policy};
+use aqs_core::{AqsError, ErrorCode, redact_urls};
+use aqs_protocol::{ColumnInfo, DatasetView, FileInfo, Param, RunStats};
+use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
+use duckdb::{Connection, InterruptHandle, params_from_iter, profiling::ProfilingInfo, types::Value};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::{Arc, mpsc},
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+pub struct Engine {
+    conn: Connection,
+    datasets: BTreeSet<String>,
+    spill_dir: PathBuf,
+}
+
+/// Compressed column data read, summed over the scan operators of the plan. DuckDB
+/// 2.0.1 leaves the query-wide totals out of the C API, so they are added up here.
+fn scanned(p: &ProfilingInfo) -> u64 {
+    let own = p.metrics.get("bytes_scanned").and_then(|v| v.parse().ok()).unwrap_or(0);
+    own + p.children.iter().map(scanned).sum::<u64>()
+}
+
+/// Samples the size of the spill directory while a query runs.
+struct SpillWatch {
+    stop: mpsc::Sender<()>,
+    thread: JoinHandle<u64>,
+}
+
+impl SpillWatch {
+    fn start(dir: &Path) -> Self {
+        let (stop, stopped) = mpsc::channel();
+        let dir = dir.to_owned();
+        let thread = std::thread::spawn(move || {
+            let mut peak = 0;
+            while stopped.recv_timeout(Duration::from_millis(50)) == Err(mpsc::RecvTimeoutError::Timeout) {
+                let size = std::fs::read_dir(&dir).map_or(0, |files| {
+                    files.flatten().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum()
+                });
+                peak = peak.max(size);
+            }
+            peak
+        });
+        Self { stop, thread }
+    }
+    fn peak(self) -> u64 {
+        drop(self.stop);
+        self.thread.join().unwrap_or(0)
+    }
+}
+
+pub fn quote_str(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn quote_ident(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+fn file_list(files: &[String]) -> String {
+    let list: Vec<_> = files.iter().map(|f| quote_str(f)).collect();
+    format!("[{}]", list.join(", "))
+}
+
+/// What a result consumer does with the stream.
+pub trait Sink {
+    fn schema(&mut self, schema: SchemaRef) -> anyhow::Result<()>;
+    fn batch(&mut self, batch: &RecordBatch) -> anyhow::Result<()>;
+}
+
+/// A failure of the job, or of the connection to the server.
+#[derive(Debug)]
+pub enum RunError {
+    Job(AqsError),
+    Sink(anyhow::Error),
+}
+
+impl From<AqsError> for RunError {
+    fn from(e: AqsError) -> Self {
+        RunError::Job(e)
+    }
+}
+
+impl Engine {
+    /// Opens an instance, creates the dataset views and locks the configuration.
+    ///
+    /// The order matters. Persistent secrets can only be disabled before the secret
+    /// manager is first used, views read their files' metadata so they must come before
+    /// external access goes away, and nothing can change after the lock.
+    pub fn bind(cfg: &WorkerConfig, datasets: &[DatasetView], extra_files: &[String]) -> Result<Self, AqsError> {
+        let open = || -> duckdb::Result<Connection> {
+            let conn = Connection::open_in_memory()?;
+            conn.execute_batch(&format!(
+                "SET allow_persistent_secrets = false;
+                 SET autoinstall_known_extensions = false;
+                 SET autoload_known_extensions = false;
+                 SET allow_community_extensions = false;
+                 SET memory_limit = '{}MiB';
+                 SET threads = {};
+                 SET async_threads = {};
+                 SET temp_directory = {};
+                 SET max_temp_directory_size = '{}MiB';
+                 SET TimeZone = 'UTC';",
+                cfg.duckdb_memory_mb(),
+                cfg.threads,
+                cfg.async_threads,
+                quote_str(&cfg.spill_dir.to_string_lossy()),
+                cfg.spill_mb,
+            ))?;
+            if let Some(ext) = &cfg.httpfs_extension {
+                conn.execute_batch(&format!(
+                    "LOAD {}; SET http_timeout = 30; SET http_retries = 3;",
+                    quote_str(&ext.to_string_lossy())
+                ))?;
+                if let Some(proxy) = &cfg.http_proxy {
+                    conn.execute_batch(&format!("SET http_proxy = {};", quote_str(proxy)))?;
+                }
+            }
+            Ok(conn)
+        };
+        let conn = open().map_err(|e| AqsError::new(ErrorCode::Internal, redact_urls(&e.to_string())))?;
+
+        for d in datasets {
+            conn.execute_batch(&format!(
+                "CREATE VIEW main.{} AS SELECT * FROM read_parquet({})",
+                quote_ident(&d.name),
+                file_list(&d.files)
+            ))
+            .map_err(|e| map_error(&e))?;
+        }
+
+        let allowed: Vec<String> = datasets
+            .iter()
+            .flat_map(|d| d.files.iter().cloned())
+            .chain(extra_files.iter().cloned())
+            .collect();
+        conn.execute_batch(&format!(
+            "PRAGMA enable_profiling = 'no_output';
+             SET allowed_paths = {};
+             SET enable_external_access = false;
+             SET lock_configuration = true;",
+            file_list(&allowed)
+        ))
+        .map_err(|e| AqsError::new(ErrorCode::Internal, redact_urls(&e.to_string())))?;
+
+        Ok(Self {
+            conn,
+            datasets: datasets.iter().map(|d| d.name.clone()).collect(),
+            spill_dir: cfg.spill_dir.clone(),
+        })
+    }
+
+    pub fn interrupt_handle(&self) -> Arc<InterruptHandle> {
+        self.conn.interrupt_handle()
+    }
+
+    pub fn version(&self) -> String {
+        self.conn.version().unwrap_or_default()
+    }
+
+    /// Applies the SQL policy and returns the datasets the query reads.
+    pub fn check(&self, sql: &str) -> Result<BTreeSet<String>, AqsError> {
+        policy::check(&self.conn, sql, &self.datasets)
+    }
+
+    /// Runs SQL without the policy. Customer SQL must pass [`Engine::check`] first;
+    /// the isolation suite calls this directly to prove the lower layers hold alone.
+    pub fn run_unchecked(&self, sql: &str, params: &[Param], sink: &mut dyn Sink) -> Result<RunStats, RunError> {
+        let started = Instant::now();
+        let fail = |e: duckdb::Error| RunError::Job(map_error(&e));
+        let mut stmt = self.conn.prepare(sql).map_err(fail)?;
+        if stmt.parameter_count() != params.len() {
+            return Err(AqsError::new(
+                ErrorCode::SqlError,
+                format!("the query has {} parameters but {} values were given", stmt.parameter_count(), params.len()),
+            )
+            .into());
+        }
+        let values = params.iter().map(|p| match p {
+            Param::Null => Value::Null,
+            Param::Bool(b) => Value::Boolean(*b),
+            Param::Int(i) => Value::BigInt(*i),
+            Param::Float(f) => Value::Double(*f),
+            Param::Text(t) => Value::Text(t.clone()),
+        });
+        let mut rows = 0;
+        let spill = SpillWatch::start(&self.spill_dir);
+        {
+            let mut stream = stmt.stream_arrow(params_from_iter(values)).map_err(fail)?;
+            sink.schema(stream.get_schema()).map_err(RunError::Sink)?;
+            for batch in &mut stream {
+                let batch = batch.map_err(fail)?;
+                rows += batch.num_rows() as u64;
+                sink.batch(&batch).map_err(RunError::Sink)?;
+            }
+        }
+        drop(stmt);
+        let mut stats = RunStats {
+            rows,
+            engine_micros: started.elapsed().as_micros() as u64,
+            bytes_scanned: self.conn.get_profiling_info().map_or(0, |p| scanned(&p)),
+            spill_bytes: spill.peak(),
+            peak_rss_bytes: peak_rss(),
+            engine_memory_bytes: 0,
+        };
+        stats.engine_memory_bytes = self
+            .conn
+            .query_row("SELECT coalesce(sum(memory_usage_bytes), 0)::BIGINT FROM duckdb_memory()", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap_or(0) as u64;
+        Ok(stats)
+    }
+
+    /// Reads the schema, row count and row group count of Parquet files.
+    pub fn inspect_parquet(&self, files: &[String]) -> Result<(Vec<ColumnInfo>, Vec<FileInfo>), AqsError> {
+        let bad = |e: duckdb::Error| match map_error(&e) {
+            e if matches!(e.code, ErrorCode::StorageUnavailable | ErrorCode::QueryOutOfMemory) => e,
+            e => AqsError::new(ErrorCode::InvalidData, e.message),
+        };
+        let list = file_list(files);
+        let schemas: i64 = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT count(DISTINCT s) FROM (
+                       SELECT file_name, list((name, type, converted_type, logical_type, num_children)) AS s
+                       FROM parquet_schema({list}) GROUP BY file_name)"
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .map_err(bad)?;
+        if schemas != 1 {
+            return Err(AqsError::new(
+                ErrorCode::InvalidData,
+                "all files of a version must have the same columns and types",
+            ));
+        }
+        let mut stmt = self
+            .conn
+            .prepare(&format!("DESCRIBE SELECT * FROM read_parquet({list})"))
+            .map_err(bad)?;
+        let columns = stmt
+            .query_map([], |r| Ok(ColumnInfo { name: r.get(0)?, data_type: r.get(1)? }))
+            .and_then(Iterator::collect::<duckdb::Result<Vec<_>>>)
+            .map_err(bad)?;
+        let infos = files
+            .iter()
+            .map(|f| {
+                self.conn.query_row(
+                    &format!(
+                        "SELECT num_rows::BIGINT, num_row_groups::BIGINT FROM parquet_file_metadata({})",
+                        quote_str(f)
+                    ),
+                    [],
+                    |r| Ok(FileInfo { rows: r.get::<_, i64>(0)? as u64, row_groups: r.get::<_, i64>(1)? as u64 }),
+                )
+            })
+            .collect::<duckdb::Result<Vec<_>>>()
+            .map_err(bad)?;
+        Ok((columns, infos))
+    }
+
+    pub fn read_csv(&self, file: &str, sink: &mut dyn Sink) -> Result<RunStats, RunError> {
+        self.run_unchecked(&format!("SELECT * FROM read_csv({})", quote_str(file)), &[], sink)
+            .map_err(|e| match e {
+                RunError::Job(e) if e.code == ErrorCode::SqlError => {
+                    RunError::Job(AqsError::new(ErrorCode::InvalidData, e.message))
+                }
+                e => e,
+            })
+    }
+
+    #[doc(hidden)]
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+/// `VmHWM` from the kernel: the number to compare with DuckDB's own accounting.
+fn peak_rss() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            let line = s.lines().find(|l| l.starts_with("VmHWM:"))?;
+            line.split_whitespace().nth(1)?.parse::<u64>().ok()
+        })
+        .unwrap_or(0)
+        * 1024
+}
+
+/// Turns an engine error into a stable code. DuckDB prefixes messages with the
+/// error class, which is the only classification that crosses its C API.
+pub fn map_error(e: &duckdb::Error) -> AqsError {
+    let full = match e {
+        duckdb::Error::DuckDBFailure(_, Some(m)) => m.clone(),
+        other => other.to_string(),
+    };
+    let has = |p: &str| full.starts_with(p);
+    let code = if has("INTERRUPT") || full.contains("Interrupted!") {
+        ErrorCode::QueryCancelled
+    } else if has("Out of Memory Error") {
+        ErrorCode::QueryOutOfMemory
+    } else if has("HTTP Error") || has("IO Error") || has("Connection Error") {
+        ErrorCode::StorageUnavailable
+    } else if has("Permission Error") {
+        ErrorCode::SqlNotAllowed
+    } else if has("INTERNAL Error") || has("FATAL Error") {
+        ErrorCode::Internal
+    } else {
+        ErrorCode::SqlError
+    };
+    AqsError::new(code, redact_urls(&full))
+}

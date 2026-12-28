@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+
 license = "Apache-2.0"
 publish = false
 
@@ -17,9 +17,9 @@ aqs-store = { path = "crates/aqs-store" }
 aqs-worker = { path = "crates/aqs-worker" }
 
 anyhow = "1"
-arrow = { version = "60", default-features = false, features = ["ipc", "ipc_compression", "json"] }
+arrow = { version = "60", default-features = false, features = ["ipc", "ipc_compression", "json", "chrono-tz"] }
 # Pinned: DuckDB 2.0.1 (LTS). Rerun the isolation suite on every bump.
-duckdb = { version = "=1.20001.0", default-features = false, features = ["bundled", "bundled-icu", "json", "parquet"] }
+duckdb = { version = "=1.20001.0", default-features = false }
 postcard = { version = "1", features = ["use-std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -5,7 +5,27 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["bundled"]
+# Compiles DuckDB from the sources in the crate. Without it, set DUCKDB_LIB_DIR to an
+# official libduckdb of the same version; that is what the quick development loop does.
+bundled = ["duckdb/bundled", "duckdb/bundled-icu", "duckdb/json", "duckdb/parquet"]
+
 [dependencies]
-duckdb.workspace = true
+anyhow.workspace = true
+aqs-core.workspace = true
+aqs-protocol.workspace = true
 arrow.workspace = true
+duckdb.workspace = true
+landlock = "0.4"
+libc = "0.2"
+nix = { version = "0.30", features = ["process", "resource", "signal", "fs"] }
+seccompiler = "0.5"
+serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

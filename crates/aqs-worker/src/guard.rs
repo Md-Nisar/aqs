@@ -1,0 +1,121 @@
+//! The guard: a small, trusted parent process, PID 1 of a worker container.
+//!
+//! Each *generation* is one engine process with fresh connections and an empty spill
+//! directory. When the engine ends or the server orders a kill, the guard destroys
+//! everything the generation left behind and starts the next one.
+//!
+//! The review proposed letting the container exit and restart instead. Measured with
+//! Docker 29, repeated kills hit the restart back-off: 0.3 s for the first restart, 13 s
+//! for the eighth. The spill directory is the only writable path in the container, so
+//! wiping it and killing every process leaves the same clean state in milliseconds.
+
+use crate::WorkerConfig;
+use anyhow::Context;
+use aqs_protocol::{Channel, EngineExited, Hello, PROTOCOL_VERSION, ToGuard, recv_control, send_control};
+use std::{
+    fs, os::fd::OwnedFd, os::unix::process::ExitStatusExt, path::Path, process::Stdio, time::Duration, time::Instant,
+};
+use tokio::{
+    net::UnixStream,
+    process::Command,
+    time::{sleep, timeout},
+};
+use uuid::Uuid;
+
+pub async fn run(cfg: WorkerConfig) -> anyhow::Result<()> {
+    nix::sys::prctl::set_dumpable(false)?;
+    fs::create_dir_all(&cfg.spill_dir).context("spill directory")?;
+    let mut waiting = false;
+    loop {
+        clean_spill(&cfg.spill_dir)?;
+        let started = Instant::now();
+        match generation(&cfg).await {
+            Ok(()) => waiting = false,
+            Err(e) if !waiting => {
+                tracing::warn!(error = %format!("{e:#}"), "cannot start an engine, retrying");
+                waiting = true;
+            }
+            Err(_) => {}
+        }
+        if started.elapsed() < Duration::from_millis(200) {
+            sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+async fn connect(cfg: &WorkerConfig, worker_id: Uuid, channel: Channel) -> anyhow::Result<UnixStream> {
+    let mut s = UnixStream::connect(&cfg.socket).await.context("connect to the server")?;
+    send_control(&mut s, &Hello { version: PROTOCOL_VERSION, worker_id, channel }).await?;
+    Ok(s)
+}
+
+async fn generation(cfg: &WorkerConfig) -> anyhow::Result<()> {
+    let worker_id = Uuid::new_v4();
+    let mut control = connect(cfg, worker_id, Channel::Guard).await?;
+    let data = connect(cfg, worker_id, Channel::Engine).await?.into_std()?;
+    data.set_nonblocking(false)?;
+
+    let mut engine_cfg = cfg.clone();
+    engine_cfg.spill_dir = cfg.spill_dir.join(worker_id.to_string());
+    fs::create_dir(&engine_cfg.spill_dir)?;
+
+    let oom_before = oom_kills();
+    // No inherited environment: the engine has no secrets to find.
+    let mut child = Command::new("/proc/self/exe")
+        .arg("worker-engine")
+        .arg(serde_json::to_string(&engine_cfg)?)
+        .env_clear()
+        .stdin(Stdio::from(OwnedFd::from(data)))
+        .stdout(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("start the engine process")?;
+    if let Some(pid) = child.id() {
+        // If memory runs out, the kernel should pick the engine and not the guard.
+        let _ = fs::write(format!("/proc/{pid}/oom_score_adj"), "1000");
+    }
+
+    let status = tokio::select! {
+        status = child.wait() => status?,
+        // A kill order, or the server is gone. Either way this generation ends.
+        _ = recv_control::<ToGuard>(&mut control) => {
+            child.start_kill().ok();
+            child.wait().await?
+        }
+    };
+    if std::process::id() == 1 {
+        // Everything else in the container's PID namespace.
+        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(-1), nix::sys::signal::Signal::SIGKILL);
+    }
+    let exited = EngineExited {
+        out_of_memory: status.signal() == Some(libc::SIGKILL) && oom_kills() > oom_before,
+        signal: status.signal(),
+        exit_code: status.code(),
+    };
+    let _ = timeout(Duration::from_secs(1), send_control(&mut control, &exited)).await;
+    Ok(())
+}
+
+/// Removes what earlier generations left. Only touches directories named by the guard.
+fn clean_spill(dir: &Path) -> anyhow::Result<()> {
+    for entry in fs::read_dir(dir).context("spill directory")? {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(|n| Uuid::parse_str(n).is_ok()) {
+            fs::remove_dir_all(entry.path()).context("cannot wipe the spill directory")?;
+        }
+    }
+    Ok(())
+}
+
+/// Kernel OOM kills in this container, from cgroup v2 or v1.
+fn oom_kills() -> u64 {
+    ["/sys/fs/cgroup/memory.events", "/sys/fs/cgroup/memory/memory.oom_control"]
+        .iter()
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .find_map(|text| {
+            text.lines()
+                .find_map(|l| l.strip_prefix("oom_kill "))
+                .and_then(|n| n.trim().parse().ok())
+        })
+        .unwrap_or(0)
+}
