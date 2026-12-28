@@ -11,7 +11,7 @@ import json, os, subprocess, sys, time
 R = os.environ.get('AQS_REPO', 'repos/md-nisar/aqs')
 DRY = '--create' not in sys.argv
 DONE = set('ws proto engine policy sandbox iso schema auth objstore sup results api sched states cancel recover datasets '
-           'ingest grants admin audit retain obs openapi fault load deploy docs'.split())
+           'ingest grants admin audit retain obs openapi fault load deploy docs'.split()) | {'Continuous fuzzing, chaos and soak tests'}
 
 def call(path, body=None, method=None):
     cmd = ['gh', 'api', f'{R}/{path}'] + (['-X', method] if method else []) + (['--input', '-'] if body is not None else [])
@@ -91,7 +91,7 @@ for i, (t, d) in enumerate(MS):
     if i == 5:
         for t2, w in P:
             gh('issues', dict(title=t2, body=w + '\n\nDeferred by the architecture review; not part of the MVP.', milestone=ms[5], labels=['priority:P2', 'enhancement']))
-            md.append(f'- [ ] **{t2}.** {w}')
+            md.append(f"- [{'x' if t2 in DONE else ' '}] **{t2}.** {w}")
         continue
     for k, m, p, a, title, w, acc, dep in I:
         if m != i:
