@@ -2,12 +2,12 @@
 name: aqs-dev
 services:
   postgres:
-    image: postgres:17-alpine
+    image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
     environment: { POSTGRES_HOST_AUTH_METHOD: trust }
     command: [postgres, -c, max_connections=300, -c, fsync=off]
     ports: ["127.0.0.1:55432:5432"]
     healthcheck: { test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"], interval: 2s, retries: 30 }
   storage:
-    image: rustfs/rustfs:1.1.0
+    image: rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
     environment: { RUSTFS_ACCESS_KEY: aqsadmin, RUSTFS_SECRET_KEY: aqsadminsecret, RUSTFS_CONSOLE_ENABLE: "false" }
     ports: ["127.0.0.1:19000:9000"]

@@ -12,6 +12,11 @@ groups:
         for: 2m
         labels: { severity: page }
         annotations: { summary: "The server cannot reach PostgreSQL; submissions fail with 503" }
+      - alert: AqsStorageDown
+        expr: aqs_storage_up == 0
+        for: 2m
+        labels: { severity: page }
+        annotations: { summary: "The server cannot reach object storage; queries and uploads fail" }
       - alert: AqsNoWorkers
         expr: sum(aqs_workers) == 0
         for: 1m
@@ -51,4 +56,9 @@ groups:
       - alert: AqsHousekeepingFails
         expr: increase(aqs_housekeeping_failures_total[30m]) > 10
         labels: { severity: ticket }
-        annotations: { summary: "Clean-up of results, partitions or deleted data keeps failing" }
+        annotations: { summary: "Clean-up step {{ $labels.step }} keeps failing" }
+      - alert: AqsRetentionLate
+        expr: aqs_retention_backlog > 0
+        for: 2h
+        labels: { severity: ticket }
+        annotations: { summary: "Expired results, SQL text or files are not deleted in time" }

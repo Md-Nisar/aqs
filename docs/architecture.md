@@ -22,7 +22,9 @@ The server is trusted; SQL is not. Everything that touches customer SQL or custo
 5. The server counts bytes, keeps up to 1 MB inline, and otherwise writes 16 MB segments and then a manifest.
 6. The query becomes `SUCCEEDED` in the same transaction that saves the result record.
 
-Every change of state is one conditional update on the current state and attempt number. A late message changes nothing.
+Every change of state is one conditional update on the current state and attempt number. A late message changes nothing, and repeating a change is harmless, because the answer to a commit can get lost.
+
+**Clean-up knows every object before it is written.** The key of a dataset file is first saved as due for deletion, and the metadata that refers to it cancels that. Result objects share a prefix per query, which is deleted unless the query succeeds.
 
 **Stopping** is one path for cancels, deadlines and size limits: interrupt every 50 ms, then after 2 seconds the guard kills the engine.
 

@@ -1,15 +1,21 @@
 #!/bin/sh
-# Replaces the metadata with a backup read from standard input. Stops the server first.
-#   deploy/restore.sh < aqs-2026-01-01.dump
+# Replaces the metadata with a backup. The current metadata is only given up once the
+# backup has been restored completely next to it; until then the server keeps running.
+#   deploy/restore.sh backups/aqs-2026-01-01.dump
 set -eu
-cd "$(dirname "$0")/.."
-dc() { docker compose ${AQS_COMPOSE_ARGS:-} "$@"; }
-dump=$(mktemp); trap 'rm -f "$dump"' EXIT
-cat > "$dump"
+[ $# = 1 ] && [ -r "$1" ] || { echo "usage: $0 <backup file>" >&2; exit 2; }
+dc() { docker compose --project-directory "$(dirname "$0")/.." ${AQS_COMPOSE_ARGS:-} "$@"; }
+sql() { dc exec -T postgres psql -q -v ON_ERROR_STOP=1 -U postgres "$@" < /dev/null; }
 dc up -d --wait postgres
-dc exec -T postgres pg_restore --list < "$dump" > /dev/null   # refuse a damaged file early
+sql -c 'DROP DATABASE IF EXISTS aqs_restore' -c 'CREATE DATABASE aqs_restore OWNER aqs_owner'
+if ! dc exec -T postgres pg_restore -U postgres -d aqs_restore --exit-on-error < "$1"; then
+  sql -c 'DROP DATABASE aqs_restore'
+  echo "the backup cannot be restored; nothing was changed" >&2
+  exit 1
+fi
 dc stop server
-dc exec -T postgres psql -q -v ON_ERROR_STOP=1 -U postgres \
-  -c 'DROP DATABASE IF EXISTS aqs WITH (FORCE)' -c 'CREATE DATABASE aqs OWNER aqs_owner'
-dc exec -T postgres pg_restore -U postgres -d aqs --exit-on-error < "$dump"
+sql -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'aqs'" \
+    -c 'DROP DATABASE IF EXISTS aqs_replaced' \
+    -c 'BEGIN; ALTER DATABASE aqs RENAME TO aqs_replaced; ALTER DATABASE aqs_restore RENAME TO aqs; COMMIT' > /dev/null
 dc up -d --wait
+sql -c 'DROP DATABASE aqs_replaced'   # kept if the server does not start with the backup

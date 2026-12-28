@@ -17,6 +17,9 @@ The server reads a TOML file (`--config` or `AQS_CONFIG`), then environment vari
 | `AQS_RESULTS__TTL_SECS` | 86400 | Life of results |
 | `AQS_RETENTION__SQL_TEXT_SECS` | 2592000 | Life of encrypted SQL text |
 | `AQS_UPLOADS__MAX_FILE_BYTES` | 10 GB | Per file |
+| `AQS_UPLOADS__MAX_CONCURRENT`, `__MAX_CONCURRENT_PER_PROJECT` | 32, 8 | Open uploads. Each holds up to 24 MB in memory. Others wait 5 s, then get `429` |
+| `AQS_UPLOADS__IDLE_TIMEOUT_SECS` | 30 | Ends an upload that sends nothing |
+| `AQS_RESULTS__MAX_CONCURRENT_READS`, `__MAX_CONCURRENT_READS_PER_PROJECT` | 32, 8 | Open reads of stored results. Each holds up to one 16 MB segment |
 | `AQS_EXECUTION__WARM_SECS` | 180 | How long an idle worker stays with its project |
 | `AQS_LOG` | `info` | Log filter; logs are JSON |
 
@@ -34,18 +37,21 @@ Spill space is on the Docker data disk, up to `SPILL_MB` per worker.
 - Put a TLS proxy (Caddy, nginx, a load balancer) in front of `AQS_BIND`.
 - **Object stores outside the host:** workers sit on an internal network. Run an outbound proxy on that network that allows only the store's host name, and set `AQS_WORKER__HTTP_PROXY=proxy:3128`.
 - Give PostgreSQL its own host or a managed service if you can. Run `aqs migrate --service-role aqs_app` as the owner role, then point `AQS_DATABASE__URL` at the service role.
-- Add bucket lifecycle rules as a safety net: abort incomplete multipart uploads after 1 day, and expire `*/q/*` after a few days if the store can match it.
+- Images are pinned by digest. Update the digests when you want their security fixes.
+- Add bucket lifecycle rules. **Abort incomplete multipart uploads after 1 day:** after a crash, nothing else removes them. As a safety net, also expire `*/q/*` after a few days if the store can match it.
 
 ## Monitoring
 
-Scrape the internal listener from inside the server's network and load [`deploy/alerts.yml`](../deploy/alerts.yml).
+The internal listener is on the loopback address of the server's container. To scrape it, set `AQS_INTERNAL_LISTEN=0.0.0.0:9090` for the server in a Compose override file and put Prometheus on the `metadata` network, never on `workers`. Then load [`deploy/alerts.yml`](../deploy/alerts.yml).
 
 | Question | Metric |
 | --- | --- |
-| Is it up? | `aqs_database_up`, `aqs_workers{state}`, `/readyz` |
+| Is it up? | `aqs_database_up`, `aqs_storage_up`, `aqs_workers{state}`, `/readyz` |
 | Are customers waiting? | `aqs_queue_seconds`, `aqs_queue_depth`, `aqs_queue_rejections_total`, `aqs_worker_acquire_seconds` |
 | Do queries fail? | `aqs_queries_total{state,code}`, `aqs_worker_exits_total{reason}` |
 | Do they stop when told? | `aqs_interrupt_to_stop_seconds`, `aqs_worker_kills_total` |
+| Is expired data deleted? | `aqs_retention_backlog`, `aqs_housekeeping_failures_total{step}` |
+| Do clients open too much at once? | `aqs_busy_rejections_total{what}` |
 | Is memory close to the limit? | `aqs_worker_peak_rss_bytes` next to `aqs_worker_engine_memory_bytes` |
 | Is someone probing? | `aqs_policy_refusals_total`; then `query.policy` in the project's audit log |
 
@@ -54,11 +60,13 @@ Metrics carry no project or query IDs. Logs do: search for `request_id` or `quer
 ## Backup and restore
 
 ```sh
-deploy/backup.sh > aqs-$(date +%F).dump     # daily, copied off the host
-deploy/restore.sh < aqs-2026-12-28.dump     # stops the server, replaces the metadata
+deploy/backup.sh aqs-$(date +%F).dump     # daily, copied off the host
+deploy/restore.sh aqs-2026-12-28.dump     # replaces the metadata
 ```
 
-- `scripts/deployment_test.py` runs both, on an empty volume. Still, restore a real backup once before the first customer.
+- **A backup that cannot be restored changes nothing.** It goes into a second database first; the server only stops for the exchange. If the server then does not start, the old metadata is still in the database `aqs_replaced`.
+
+- `scripts/deployment_test.py` runs both: with a damaged file, over live metadata, and on an empty volume. Still, restore a real backup once before the first customer.
 - **Datasets live only in object storage.** Turn on bucket versioning or replication. Deleted datasets keep their files for 2 hours, so a restored database can point to files that are gone if it is older.
 - **Without the master key,** stored SQL text is unreadable and queued queries cannot resume. Datasets, keys and results still work.
 

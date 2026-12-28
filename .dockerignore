@@ -3,3 +3,7 @@ target
 docs
 .dev
 .env
+.env.*
+!.env.example
+*.dump
+*.dump.part

@@ -3,3 +3,7 @@
 *.log
 .env
 /.dev
+.env.*
+!.env.example
+*.dump
+*.dump.part

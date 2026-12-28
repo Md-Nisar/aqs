@@ -46,7 +46,11 @@ Paths are under `crates/`. Suites in `aqs-cli/tests` drive the real binary again
 | Deadlines include queue time | Done | `cancel_and_timeout` |
 | `wait_ms`, bound parameters, idempotency | Done | `results_errors_and_types`, `idempotency` |
 | JSON and Arrow results, 24-hour life | Done | `large_results_page_exactly_once`, `results_expire` |
-| Restart recovery | Done | `server_crash_fails_running_and_resumes_queued` |
+| Restart recovery | Done | `server_crash_fails_running_and_resumes_queued`, `graceful_restart_loses_nothing` |
+| A lost answer to a commit changes no outcome | Done | `aqs-store/tests/postgres.rs` |
+| A hostile worker harms only its own query | Done | `aqs-cli/tests/hostile_worker.rs` |
+| Failures leave no objects behind; retention keeps pace | Done | `failed_and_interrupted_uploads_leave_nothing_behind`, `retention_keeps_pace` |
+| Audit survives a client that disconnects | Done | `disconnecting_does_not_avoid_the_audit_log` |
 | Worker, database and storage failures | Done | `aqs-cli/tests/faults.rs` |
 | Hardened containers, network rules, no Docker socket | Done | Deployment test |
 | Metrics, structured logs, basic alerts | Done | `deploy/alerts.yml`, checked with `promtool` |
@@ -64,6 +68,8 @@ Left out, as the review says: result cache, JSON as a source format, exports, ex
 - **Object stores outside the host need an outbound proxy** for the worker network. It is described in the operations guide, not shipped.
 - **No 24-hour soak test and no nightly random-SQL fuzzing.** CI runs a short, fixed set of damaged Parquet files.
 - **Each commit of a dataset checks all its files again,** so appending to a version with thousands of files gets slower.
+- **Replaced dataset versions are kept** until the dataset is deleted, so storage grows with every `replace`.
+- **`UHUGEINT` and `TIMETZ` results are refused** unless cast to `VARCHAR`, because Arrow cannot hold them exactly.
 - **Quotas are not enforced.** Usage is recorded for them.
 - **Signed URLs last 2 hours.** A revoked grant stops new queries at once, but a query that is already running finishes.
 - **ARM64 images are prepared but not tested.**

@@ -9,11 +9,14 @@ import json, os, pathlib, subprocess, sys, tempfile, time, urllib.error, urllib.
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PORT = os.environ.get("AQS_TEST_PORT", "18080")
 URL = f"http://127.0.0.1:{PORT}"
-env_file = tempfile.NamedTemporaryFile("w", suffix=".env")
-env_file.write(subprocess.check_output([ROOT / "deploy/make-env.sh"], text=True)
-               + f"AQS_BIND=127.0.0.1:{PORT}\nWORKERS=3\nWORKER_MEMORY_MB=512\nWORKER_CPUS=1\nWORKER_SPILL_MB=500\n")
-env_file.flush()
-ARGS = ["-p", "aqs-deploytest", "--env-file", env_file.name]
+tmp = tempfile.TemporaryDirectory()
+env_file = pathlib.Path(tmp.name, "env")
+subprocess.run([ROOT / "deploy/make-env.sh", env_file], check=True)
+assert env_file.stat().st_mode & 0o777 == 0o600
+assert subprocess.run([ROOT / "deploy/make-env.sh", env_file], stderr=subprocess.DEVNULL).returncode, "it replaced the secrets"
+with env_file.open("a") as f:
+    f.write(f"AQS_BIND=127.0.0.1:{PORT}\nWORKERS=3\nWORKER_MEMORY_MB=512\nWORKER_CPUS=1\nWORKER_SPILL_MB=500\n")
+ARGS = ["-p", "aqs-deploytest", "--env-file", str(env_file)]
 os.environ["AQS_COMPOSE_ARGS"] = " ".join(ARGS)
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -83,6 +86,10 @@ def run():
     secrets = json.loads(docker("inspect", workers[0]).stdout)[0]["Config"]["Env"]
     assert not any(w in e for e in secrets for w in ("KEY", "SECRET", "PASSWORD", "DATABASE")), secrets
 
+    for c in dc("ps", "-q", "postgres", "storage").split():
+        h = json.loads(docker("inspect", c).stdout)[0]["HostConfig"]
+        assert h["CapDrop"] == ["ALL"] and "no-new-privileges:true" in h["SecurityOpt"] and h["Memory"] and h["PidsLimit"], h
+
     step("workers reach object storage and nothing else")
     def reach(host, port):
         probe = docker("run", "--rm", "--network", f"container:{workers[0]}", "alpine", "nc", "-z", "-w", "3", host, str(port), check=False)
@@ -116,15 +123,27 @@ def run():
     assert query(a, count)["page"]["rows"][0][0] == 50000
 
     step("backup and restore")
-    with tempfile.TemporaryFile() as dump:
-        subprocess.run([ROOT / "deploy/backup.sh"], stdout=dump, check=True)
-        assert api(a, "DELETE", "/v1/datasets/t")[0] == 204
-        assert query(a, count)["state"] == "FAILED"
-        dc("rm", "-sf", "postgres", stderr=subprocess.DEVNULL)
-        docker("volume", "rm", "aqs-deploytest_postgres")
-        dump.seek(0)
-        subprocess.run([ROOT / "deploy/restore.sh"], stdin=dump, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    assert query(a, count)["page"]["rows"][0][0] == 50000
+    dump, broken = pathlib.Path(tmp.name, "a.dump"), pathlib.Path(tmp.name, "broken.dump")
+    def restore(file):
+        return subprocess.run([ROOT / "deploy/restore.sh", file], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    subprocess.run([ROOT / "deploy/backup.sh", dump], check=True)
+    assert dump.stat().st_mode & 0o777 == 0o600
+    assert api(a, "DELETE", "/v1/datasets/t")[0] == 204
+    assert query(a, count)["state"] == "FAILED"
+    # A damaged backup changes nothing and does not stop the server.
+    broken.write_bytes(dump.read_bytes()[:dump.stat().st_size * 2 // 3])
+    server = dc("ps", "-q", "server")
+    r = restore(broken)
+    assert r.returncode and "nothing was changed" in r.stderr, r
+    assert dc("ps", "-q", "server") == server and query(a, "SELECT 1")["state"] == "SUCCEEDED"
+    # Over the live metadata, then onto an empty volume.
+    for empty in (False, True):
+        if empty:
+            dc("rm", "-sf", "postgres", stderr=subprocess.DEVNULL)
+            docker("volume", "rm", "aqs-deploytest_postgres")
+        r = restore(dump)
+        assert r.returncode == 0, r.stderr
+        assert query(a, count)["page"]["rows"][0][0] == 50000
 
 
 try:

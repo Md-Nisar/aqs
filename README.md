@@ -20,7 +20,7 @@ It implements the MVP of the *Managed Analytical Query Service: architecture rev
 You need Docker with Compose. The first build compiles DuckDB from source and takes a while.
 
 ```sh
-deploy/make-env.sh > .env          # fresh random secrets
+deploy/make-env.sh                 # writes .env with fresh random secrets; keep a copy
 docker compose up -d --build --wait
 docker compose exec server /usr/local/bin/aqs bootstrap --organization acme   # prints the organization key once
 ```
@@ -56,12 +56,14 @@ The full contract is at `/v1/openapi.json` and in [docs/openapi.json](docs/opena
 | Cancel, delete | `POST /v1/queries/{id}/cancel`, `DELETE /v1/queries/{id}` |
 | Load data | `POST /v1/datasets`, `PUT /v1/datasets/{name}/files/{file}`, `POST /v1/datasets/{name}/versions` |
 | Share data | `PUT /v1/datasets/{name}/grants` with `role` or `api_key_id`, and `permission` |
-| Run a project | `/v1/keys`, `/v1/limits`, `/v1/usage`, `/v1/audit-logs` (role `admin`) |
+| Run a project | `/v1/keys`, `/v1/usage`, `/v1/audit-logs` (role `admin`); `/v1/limits` (every role) |
 | Run an organization | `/v1/projects`, `/v1/projects/{id}/limits` (role `org_admin`) |
 
 - **A failed query is not an HTTP error.** The reply is `200` with `state` and `error.code`. HTTP errors are about the request itself.
 - **`BIGINT`, `UBIGINT`, `HUGEINT` and `DECIMAL` are strings in JSON,** because many clients lose digits. `columns` has the types.
 - **Errors say whether to retry:** `retryable`, plus a `Retry-After` header where waiting helps.
+- **Cast `UHUGEINT` and `TIMETZ` results to `VARCHAR`.** They have no exact form in Arrow, so they are refused.
+- **Repeat a request after `429 RATE_LIMITED`.** A project can have 8 uploads and 8 large result reads open at once.
 - **SQL is one `SELECT`** over datasets by name. Files, settings, extensions and system tables are refused.
 
 | Role | Can |
@@ -87,10 +89,11 @@ scripts/test.sh         # starts PostgreSQL and object storage, runs every test
 | Every engine function is reviewed | `crates/aqs-worker/tests/functions.rs` |
 | Isolation, lifecycle, datasets, faults through the real binary | `crates/aqs-cli/tests/` |
 | Row-level security, state races | `crates/aqs-store/tests/postgres.rs`, `crates/aqs-core/src/state.rs` |
+| The server against a hostile worker | `crates/aqs-cli/tests/hostile_worker.rs` |
 | Memory limits, networks, privileges, backup in containers | `scripts/deployment_test.py` |
 | Load | `scripts/load_test.py` |
 
-After changing SQL in `aqs-store`: `cargo sqlx prepare` in that crate. After changing the API: `cargo run -p aqs-cli -- openapi > docs/openapi.json`.
+After changing SQL in `aqs-store`: `cargo sqlx prepare` in that crate, with `DATABASE_URL` set to a database that has all its migrations. After changing the API: `cargo run -p aqs-cli -- openapi > docs/openapi.json`.
 
 ## More
 

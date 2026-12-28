@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.100-bookworm AS build
+FROM rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
 WORKDIR /src
 ARG TARGETARCH
 # The signed official extension. A sandboxed worker cannot download anything itself.
@@ -24,7 +24,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && install -D target/release/aqs /out/usr/local/bin/aqs
 
 # No shell, no package manager. Includes CA certificates and libstdc++.
-FROM gcr.io/distroless/cc-debian12
+FROM gcr.io/distroless/cc-debian12@sha256:e5d81ddde149641e2a9ba55be4545bc125c67de07508b03ba4c22e6eb0ded5aa
 COPY --from=build /out/ /
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/aqs"]

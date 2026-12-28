@@ -158,7 +158,7 @@ pub async fn revoke_key(State(app): State<App>, caller: Caller, Path(id): Path<U
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Get this project's limits
+/// Get this project's limits (any role)
 #[utoipa::path(get, path = "/v1/limits", tag = "project", responses((status = 200, body = ProjectLimits)))]
 pub async fn project_limits(State(app): State<App>, caller: Caller) -> ApiResult<Json<ProjectLimits>> {
     Ok(Json((*app.limits(caller.project()?).await?).clone()))

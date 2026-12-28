@@ -99,6 +99,25 @@ async fn row_level_security_hides_other_projects_even_without_a_filter() {
         .execute(&mut *tx)
         .await;
     assert!(r.unwrap_err().to_string().contains("row-level security"));
+    drop(tx);
+
+    // Every table the service can use has policies that also bind its owner. Partitions
+    // inherit none, so the service must not be able to open them.
+    let mut tx = db.begin(Scope::System).await.unwrap();
+    let tables: Vec<(String, bool, bool, bool)> = sqlx::query_as(
+        "SELECT relname::text, relispartition, relrowsecurity AND relforcerowsecurity AND EXISTS
+                  (SELECT FROM pg_policy WHERE polrelid = c.oid),
+                has_table_privilege(c.oid, 'SELECT, INSERT, UPDATE, DELETE')
+         FROM pg_class c
+         WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p') AND relname <> '_sqlx_migrations'",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert!(tables.iter().filter(|t| t.1).count() >= 6, "{tables:?}");
+    for (name, partition, protected, usable) in tables {
+        assert!(if partition { !usable } else { protected && usable }, "{name}");
+    }
 }
 
 #[tokio::test]

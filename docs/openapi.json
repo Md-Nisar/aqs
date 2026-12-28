@@ -727,7 +727,7 @@
         "tags": [
           "project"
         ],
-        "summary": "Get this project's limits",
+        "summary": "Get this project's limits (any role)",
         "operationId": "project_limits",
         "responses": {
           "200": {

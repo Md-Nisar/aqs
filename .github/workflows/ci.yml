@@ -22,6 +22,7 @@ jobs:
       - run: scripts/dev-deps.sh
       - run: cargo fmt --check
       - run: scripts/check-boundary.sh
+      - run: docker run --rm --entrypoint promtool -v "$PWD/deploy:/deploy:ro" prom/prometheus@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c check rules /deploy/alerts.yml
       - run: . .dev/env && cargo clippy --workspace --all-targets --no-default-features -- -D warnings
       - run: scripts/test.sh
 
@@ -39,7 +40,6 @@ jobs:
           tags: aqs:local
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - run: deploy/make-env.sh > .env
       - run: python3 scripts/deployment_test.py
 
   # The same engine suites on DuckDB as the image compiles it, since the function lists of
