@@ -448,6 +448,8 @@ async fn every_column_type_has_a_name_and_a_form() {
 async fn pages_cut_short_continue_where_they_ended() {
     let s = Stack::with(1, &[("AQS_RESULTS__PAGE_BYTES", "2000"), ("AQS_RESULTS__SEGMENT_BYTES", "100000")]).await;
     let a = s.project("a").await;
+    // Many small pages in a row, faster than the default request rate allows.
+    s.set_limits(&a, json!({ "requests_per_second": 1000, "request_burst": 1000 })).await;
     for rows in [500u64, 30_000] {
         let v = a.query(&format!("SELECT range::INTEGER AS id, repeat('x', 50) AS x FROM range({rows})")).await;
         let path = format!("/v1/queries/{}/results", v["id"].as_str().unwrap());
@@ -474,7 +476,7 @@ async fn pages_cut_short_continue_where_they_ended() {
         while next < want {
             let r = a.request(Method::GET, &format!("{path}{query}"));
             let r = Api::finish(r.header("accept", "application/vnd.apache.arrow.stream")).await;
-            assert_eq!(r.status, 200);
+            assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
             let start = next;
             for b in StreamReader::try_new(r.body.as_slice(), None).unwrap() {
                 let b = b.unwrap();
