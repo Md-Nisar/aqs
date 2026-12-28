@@ -41,3 +41,15 @@ jobs:
           cache-to: type=gha,mode=max
       - run: deploy/make-env.sh > .env
       - run: python3 scripts/deployment_test.py
+
+  # The same engine suites on DuckDB as the image compiles it, since the function lists of
+  # the two builds can differ.
+  bundled-engine:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.100 --profile minimal && rustup default 1.100
+      - run: scripts/dev-deps.sh
+      - run: AQS_HTTPFS_EXTENSION="$PWD/.dev/httpfs.duckdb_extension" cargo test -p aqs-worker
