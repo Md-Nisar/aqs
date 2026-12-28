@@ -7,7 +7,7 @@ use crate::{
     stream::{self, BatchSink, NoSink},
 };
 use aqs_core::{AqsError, ErrorCode};
-use aqs_protocol::ToEngine;
+use aqs_protocol::{NamedFile, ToEngine};
 use aqs_store::{
     datasets::{FinishedVersion, PendingVersion, VersionFile},
     records::Usage,
@@ -65,7 +65,8 @@ pub async fn run(app: &App, job: IngestJob, slot: Slot) {
     let started = Instant::now();
     match register(app, &job, slot).await {
         Ok(done) => {
-            let result = retry(Duration::from_secs(60), || app.db.finish_version(job.project, job.version.id, &done)).await;
+            let result =
+                retry(Duration::from_secs(60), || app.db.finish_version(job.project, job.version.id, &done)).await;
             match result {
                 Ok(()) => {
                     tracing::info!(version = %job.version.id, project = %job.project, files = done.files.len(), "dataset version ready");
@@ -95,6 +96,10 @@ pub async fn fail(app: &App, job: &IngestJob, error: &AqsError) {
     app.ended(job.version.id);
 }
 
+fn lost() -> AqsError {
+    AqsError::new(ErrorCode::WorkerLost, "the worker was lost")
+}
+
 async fn register(app: &App, job: &IngestJob, slot: Slot) -> Result<FinishedVersion, AqsError> {
     // Final object key of every new file: Parquet stays where it is, CSV is converted.
     let new: Vec<(String, bool)> = job
@@ -110,7 +115,8 @@ async fn register(app: &App, job: &IngestJob, slot: Slot) -> Result<FinishedVers
     let sources: Vec<String> = job.version.uploads.iter().map(|u| u.object_key.clone()).collect();
     let finals: Vec<String> =
         new.iter().map(|(k, _)| k.clone()).chain(job.version.kept.iter().map(|f| f.object_key.clone())).collect();
-    let (source_urls, final_urls) = (app.objects.presign(&sources, ttl).await?, app.objects.presign(&finals, ttl).await?);
+    let (source_urls, final_urls) =
+        (app.objects.presign(&sources, ttl).await?, app.objects.presign(&finals, ttl).await?);
 
     let limits = |max_bytes| stream::Limits {
         deadline: job.deadline,
@@ -130,27 +136,45 @@ async fn register(app: &App, job: &IngestJob, slot: Slot) -> Result<FinishedVers
 
     let mut sizes: Vec<(i64, Option<String>)> =
         job.version.uploads.iter().map(|u| (u.size_bytes, u.etag.clone())).collect();
+    let names = job.version.uploads.iter().map(|u| &u.filename).chain(job.version.kept.iter().map(|f| &f.filename));
+    let named: Vec<NamedFile> =
+        final_urls.iter().zip(names).map(|(u, n)| NamedFile { url: u.clone(), name: n.clone() }).collect();
+
+    // CSV has no types of its own: use those of the Parquet files it joins, or else types
+    // that fit all of the new CSV files together.
+    let csv: Vec<String> = new.iter().zip(&source_urls).filter(|((_, c), _)| *c).map(|(_, u)| u.clone()).collect();
+    let mut columns = vec![];
+    if !csv.is_empty() {
+        let parquet = new.iter().map(|(_, c)| !c).chain(job.version.kept.iter().map(|_| true));
+        let msg = match parquet.zip(&named).find(|(p, _)| *p) {
+            Some((_, f)) => ToEngine::InspectParquet { job_id: Uuid::new_v4(), files: vec![f.clone()] },
+            None => ToEngine::SniffCsv { job_id: Uuid::new_v4(), files: csv },
+        };
+        let (l, result) = stream::run(lease, &msg, &limits(u64::MAX), &mut NoSink).await;
+        columns = result?.inspected.ok_or_else(lost)?.0;
+        lease = l.ok_or_else(lost)?;
+    }
     for (i, (key, convert)) in new.iter().enumerate() {
         if !convert {
             continue;
         }
         let name = &job.version.uploads[i].filename;
         let mut sink = ParquetSink { out: Some(app.objects.writer(key)), writer: None };
-        let msg = ToEngine::ReadCsv { job_id: Uuid::new_v4(), file: source_urls[i].clone() };
+        let msg = ToEngine::ReadCsv { job_id: Uuid::new_v4(), file: source_urls[i].clone(), columns: columns.clone() };
         let (l, result) = stream::run(lease, &msg, &limits(u64::MAX), &mut sink).await;
         result.map_err(|e| AqsError::new(e.code, format!("{name}: {}", e.message)))?;
-        lease = l.ok_or_else(|| AqsError::new(ErrorCode::WorkerLost, "the worker was lost"))?;
-        let mut writer =
-            sink.writer.ok_or_else(|| AqsError::new(ErrorCode::InvalidData, format!("{name}: the file has no rows")))?;
+        lease = l.ok_or_else(lost)?;
+        let mut writer = sink
+            .writer
+            .ok_or_else(|| AqsError::new(ErrorCode::InvalidData, format!("{name}: the file has no rows")))?;
         writer.finish().await.map_err(write_error)?;
         sizes[i] = (writer.bytes_written() as i64, None);
     }
 
-    let msg = ToEngine::InspectParquet { job_id: Uuid::new_v4(), files: final_urls };
+    let msg = ToEngine::InspectParquet { job_id: Uuid::new_v4(), files: named };
     let (lease, result) = stream::run(lease, &msg, &limits(u64::MAX), &mut NoSink).await;
     drop(lease);
-    let (schema, infos) =
-        result?.inspected.ok_or_else(|| AqsError::new(ErrorCode::WorkerLost, "the worker sent no inspection"))?;
+    let (schema, infos) = result?.inspected.ok_or_else(lost)?;
     if infos.len() != finals.len() {
         return Err(AqsError::new(ErrorCode::WorkerLost, "the worker sent an incomplete inspection"));
     }

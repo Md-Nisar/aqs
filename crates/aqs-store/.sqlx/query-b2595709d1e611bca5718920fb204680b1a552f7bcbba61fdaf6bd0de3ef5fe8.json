@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE queries q SET sql_encrypted = NULL\n             FROM (SELECT id, created_at FROM queries\n                   WHERE created_at < $1 AND sql_encrypted IS NOT NULL AND finished_at IS NOT NULL LIMIT $2) due\n             WHERE q.id = due.id AND q.created_at = due.created_at",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b2595709d1e611bca5718920fb204680b1a552f7bcbba61fdaf6bd0de3ef5fe8"
+}

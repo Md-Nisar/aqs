@@ -77,11 +77,20 @@ pub enum ToEngine {
     /// Runs customer SQL under the SQL policy.
     Query { query_id: Uuid, attempt: i32, sql: String, params: Vec<Param> },
     /// Reads the metadata of Parquet files named in the bind.
-    InspectParquet { job_id: Uuid, files: Vec<String> },
-    /// Streams a CSV file named in the bind as Arrow.
-    ReadCsv { job_id: Uuid, file: String },
+    InspectParquet { job_id: Uuid, files: Vec<NamedFile> },
+    /// Finds column types that fit all of the CSV files named in the bind.
+    SniffCsv { job_id: Uuid, files: Vec<String> },
+    /// Streams a CSV file named in the bind as Arrow, with these column types.
+    ReadCsv { job_id: Uuid, file: String, columns: Vec<ColumnInfo> },
     /// Stops the running job with this ID and attempt.
     Interrupt { id: Uuid, attempt: i32 },
+}
+
+/// A file and what its owner calls it, for error messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedFile {
+    pub url: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,14 +113,29 @@ pub struct RunStats {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FromEngine {
-    Ready { engine_version: String },
+    Ready {
+        engine_version: String,
+    },
     Bound,
-    BindFailed { code: ErrorCode, message: String },
+    BindFailed {
+        code: ErrorCode,
+        message: String,
+    },
     /// The SQL passed the policy and touches these datasets.
-    Accepted { datasets: Vec<String> },
-    Finished { stats: RunStats },
-    Failed { code: ErrorCode, message: String },
-    Inspected { columns: Vec<ColumnInfo>, files: Vec<FileInfo> },
+    Accepted {
+        datasets: Vec<String>,
+    },
+    Finished {
+        stats: RunStats,
+    },
+    Failed {
+        code: ErrorCode,
+        message: String,
+    },
+    Inspected {
+        columns: Vec<ColumnInfo>,
+        files: Vec<FileInfo>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -267,8 +291,9 @@ mod tests {
             sql: "select ?".into(),
             params: vec![Param::Null, Param::Bool(true), Param::Int(-1), Param::Float(0.5), Param::Text("é".into())],
         });
-        round(ToEngine::InspectParquet { job_id: id, files: vec!["x".into()] });
-        round(ToEngine::ReadCsv { job_id: id, file: "x".into() });
+        round(ToEngine::InspectParquet { job_id: id, files: vec![NamedFile { url: "x".into(), name: "y".into() }] });
+        round(ToEngine::SniffCsv { job_id: id, files: vec!["x".into()] });
+        round(ToEngine::ReadCsv { job_id: id, file: "x".into(), columns: vec![] });
         round(ToEngine::Interrupt { id, attempt: 2 });
         round(FromEngine::Ready { engine_version: "v2".into() });
         round(FromEngine::Bound);

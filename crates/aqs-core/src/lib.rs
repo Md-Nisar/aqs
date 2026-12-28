@@ -35,9 +35,7 @@ impl Role {
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
-        [Role::OrgAdmin, Role::Admin, Role::Writer, Role::Reader]
-            .into_iter()
-            .find(|r| r.as_str() == s)
+        [Role::OrgAdmin, Role::Admin, Role::Writer, Role::Reader].into_iter().find(|r| r.as_str() == s)
     }
 }
 
@@ -85,17 +83,12 @@ pub fn validate_dataset_name(name: &str) -> Result<()> {
 pub fn redact_urls(message: &str) -> String {
     let mut out = String::with_capacity(message.len());
     let mut rest = message;
-    while let Some(pos) = ["http://", "https://", "s3://"]
-        .iter()
-        .filter_map(|p| rest.find(p))
-        .min()
-    {
+    while let Some(pos) = ["http://", "https://", "s3://"].iter().filter_map(|p| rest.find(p)).min() {
         out.push_str(&rest[..pos]);
         out.push_str("<dataset file>");
         let tail = &rest[pos..];
-        let end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | ','))
-            .unwrap_or(tail.len());
+        let end =
+            tail.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | ',')).unwrap_or(tail.len());
         rest = &tail[end..];
     }
     out.push_str(rest);
@@ -119,10 +112,7 @@ mod tests {
     #[test]
     fn urls_are_redacted() {
         let m = r#"IO Error on "http://s3/a?X-Amz-Signature=abc", then https://x/y?z=1 failed"#;
-        assert_eq!(
-            redact_urls(m),
-            r#"IO Error on "<dataset file>", then <dataset file> failed"#
-        );
+        assert_eq!(redact_urls(m), r#"IO Error on "<dataset file>", then <dataset file> failed"#);
         assert_eq!(redact_urls("no url"), "no url");
     }
 }

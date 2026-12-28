@@ -56,7 +56,7 @@ fn repeated_interrupts_stop_a_query() {
 fn damaged_and_mismatched_files_are_reported() {
     let f = fixture();
     let ok = f.path("a/1.parquet");
-    let (cols, files) = f.engine.inspect_parquet(std::slice::from_ref(&ok)).unwrap();
+    let (cols, files) = f.engine.inspect_parquet(&[named(&ok)]).unwrap();
     assert_eq!(cols[0].name, "id");
     assert_eq!(cols[0].data_type, "BIGINT");
     assert_eq!(files[0].rows, 200_000);
@@ -64,5 +64,9 @@ fn damaged_and_mismatched_files_are_reported() {
     let n = bytes.len();
     bytes[n - 200..n - 20].fill(0xff);
     std::fs::write(&ok, bytes).unwrap();
-    assert_eq!(f.engine.inspect_parquet(&[ok]).unwrap_err().code, InvalidData);
+    assert_eq!(f.engine.inspect_parquet(&[named(&ok)]).unwrap_err().code, InvalidData);
+}
+
+fn named(url: &str) -> aqs_protocol::NamedFile {
+    aqs_protocol::NamedFile { url: url.into(), name: "f".into() }
 }

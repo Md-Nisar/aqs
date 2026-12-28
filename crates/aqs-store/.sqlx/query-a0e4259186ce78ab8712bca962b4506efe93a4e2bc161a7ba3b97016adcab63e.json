@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE queries SET dataset_versions = $3 WHERE id = $1 AND created_at = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a0e4259186ce78ab8712bca962b4506efe93a4e2bc161a7ba3b97016adcab63e"
+}

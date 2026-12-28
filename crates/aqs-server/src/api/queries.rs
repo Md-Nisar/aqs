@@ -129,13 +129,23 @@ fn param(v: &serde_json::Value) -> Result<Param, AqsError> {
         Number(n) => match (n.as_i64(), n.as_f64()) {
             (Some(i), _) => Param::Int(i),
             (None, Some(f)) if !n.is_u64() => Param::Float(f),
-            _ => return Err(AqsError::invalid(format!("parameter {n} does not fit in 64 bits; send it as a string and cast it"))),
+            _ => {
+                return Err(AqsError::invalid(format!(
+                    "parameter {n} does not fit in 64 bits; send it as a string and cast it"
+                )));
+            }
         },
         Array(_) | Object(_) => return Err(AqsError::invalid("parameters are null, booleans, numbers or strings")),
     })
 }
 
-fn view(app: &App, caller: &Caller, q: &QueryRow, r: Option<&ResultRow>, with_sql: bool) -> Result<QueryView, AqsError> {
+fn view(
+    app: &App,
+    caller: &Caller,
+    q: &QueryRow,
+    r: Option<&ResultRow>,
+    with_sql: bool,
+) -> Result<QueryView, AqsError> {
     let sql = q
         .sql_encrypted
         .as_deref()
@@ -173,18 +183,13 @@ fn view(app: &App, caller: &Caller, q: &QueryRow, r: Option<&ResultRow>, with_sq
 /// Queries belong to the key that submitted them; admins see all of the project.
 async fn load(app: &App, caller: &Caller, id: Uuid) -> Result<QueryRow, AqsError> {
     let q = app.db.query(caller.project()?, id).await?;
-    if caller.is_admin() || q.api_key_id == caller.principal.key_id {
-        Ok(q)
-    } else {
-        Err(AqsError::not_found("query"))
-    }
+    if caller.is_admin() || q.api_key_id == caller.principal.key_id { Ok(q) } else { Err(AqsError::not_found("query")) }
 }
 
 async fn json_page(app: &App, q: Uuid, r: &ResultRow, cursor: Option<&str>, limit: u64) -> Result<PageView, AqsError> {
     let page = app.results.page(q, r, cursor, limit).await?;
     let (rows, count) = json::rows(&page.batches, app.cfg.results.page_bytes)?;
-    let next_cursor =
-        if count < page.rows { Some(app.results.cursor_after(q, cursor, count)?) } else { page.next };
+    let next_cursor = if count < page.rows { Some(app.results.cursor_after(q, cursor, count)?) } else { page.next };
     let rows = String::from_utf8(rows).ok().and_then(|s| RawValue::from_string(s).ok()).ok_or_else(|| {
         tracing::error!(query = %q, "encoder produced invalid JSON");
         AqsError::internal()
@@ -428,7 +433,10 @@ pub async fn results(
         let state = q.state()?;
         return Err(if state.is_final() {
             let code = q.error_code.as_deref().and_then(ErrorCode::parse).unwrap_or(ErrorCode::Internal);
-            AqsError::new(ErrorCode::Conflict, format!("the query has no result: it ended as {} ({})", state.as_str(), code.as_str()))
+            AqsError::new(
+                ErrorCode::Conflict,
+                format!("the query has no result: it ended as {} ({})", state.as_str(), code.as_str()),
+            )
         } else {
             AqsError::new(ErrorCode::ResultNotReady, format!("the query is {}", state.as_str())).retry_after(1)
         }

@@ -2,9 +2,10 @@
 
 use crate::{WorkerConfig, policy};
 use aqs_core::{AqsError, ErrorCode, redact_urls};
-use aqs_protocol::{ColumnInfo, DatasetView, FileInfo, Param, RunStats};
+use aqs_protocol::{ColumnInfo, DatasetView, FileInfo, NamedFile, Param, RunStats};
 use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
 use duckdb::{Connection, InterruptHandle, params_from_iter, profiling::ProfilingInfo, types::Value};
+use std::collections::HashMap;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -39,9 +40,8 @@ impl SpillWatch {
         let thread = std::thread::spawn(move || {
             let mut peak = 0;
             while stopped.recv_timeout(Duration::from_millis(50)) == Err(mpsc::RecvTimeoutError::Timeout) {
-                let size = std::fs::read_dir(&dir).map_or(0, |files| {
-                    files.flatten().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum()
-                });
+                let size = std::fs::read_dir(&dir)
+                    .map_or(0, |files| files.flatten().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum());
                 peak = peak.max(size);
             }
             peak
@@ -134,11 +134,8 @@ impl Engine {
             .map_err(|e| map_error(&e))?;
         }
 
-        let allowed: Vec<String> = datasets
-            .iter()
-            .flat_map(|d| d.files.iter().cloned())
-            .chain(extra_files.iter().cloned())
-            .collect();
+        let allowed: Vec<String> =
+            datasets.iter().flat_map(|d| d.files.iter().cloned()).chain(extra_files.iter().cloned()).collect();
         conn.execute_batch(&format!(
             "PRAGMA enable_profiling = 'no_output';
              SET allowed_paths = {};
@@ -148,11 +145,7 @@ impl Engine {
         ))
         .map_err(|e| AqsError::new(ErrorCode::Internal, redact_urls(&e.to_string())))?;
 
-        Ok(Self {
-            conn,
-            datasets: datasets.iter().map(|d| d.name.clone()).collect(),
-            spill_dir: cfg.spill_dir.clone(),
-        })
+        Ok(Self { conn, datasets: datasets.iter().map(|d| d.name.clone()).collect(), spill_dir: cfg.spill_dir.clone() })
     }
 
     pub fn interrupt_handle(&self) -> Arc<InterruptHandle> {
@@ -218,63 +211,91 @@ impl Engine {
     }
 
     /// Reads the schema, row count and row group count of Parquet files.
-    pub fn inspect_parquet(&self, files: &[String]) -> Result<(Vec<ColumnInfo>, Vec<FileInfo>), AqsError> {
+    pub fn inspect_parquet(&self, files: &[NamedFile]) -> Result<(Vec<ColumnInfo>, Vec<FileInfo>), AqsError> {
+        let urls: Vec<String> = files.iter().map(|f| f.url.clone()).collect();
+        let list = file_list(&urls);
         let bad = |e: duckdb::Error| match map_error(&e) {
             e if matches!(e.code, ErrorCode::StorageUnavailable | ErrorCode::QueryOutOfMemory) => e,
-            e => AqsError::new(ErrorCode::InvalidData, e.message),
+            e => {
+                // Errors do not say which file of a list is broken.
+                let culprit = files.iter().find_map(|f| {
+                    let one = format!("SELECT count(*) FROM parquet_file_metadata({})", quote_str(&f.url));
+                    let e = self.conn.query_row(&one, [], |_| Ok(())).err()?;
+                    Some(format!("{}: {}", f.name, map_error(&e).message))
+                });
+                AqsError::new(ErrorCode::InvalidData, culprit.unwrap_or(e.message))
+            }
         };
-        let list = file_list(files);
-        let schemas: i64 = self
+        // Writers annotate the same columns differently, so files with different raw
+        // schemas are compared by the types DuckDB gives them.
+        let samples = self
             .conn
-            .query_row(
-                &format!(
-                    "SELECT count(DISTINCT s) FROM (
-                       SELECT file_name, list((name, type, converted_type, logical_type, num_children)) AS s
-                       FROM parquet_schema({list}) GROUP BY file_name)"
-                ),
-                [],
-                |r| r.get(0),
-            )
+            .prepare(&format!(
+                "SELECT any_value(file_name) FROM (
+                   SELECT file_name, list((name, type, converted_type, logical_type, num_children)) AS s
+                   FROM parquet_schema({list}) GROUP BY file_name) GROUP BY s"
+            ))
+            .and_then(|mut q| q.query_map([], |r| r.get::<_, String>(0))?.collect::<duckdb::Result<Vec<_>>>())
             .map_err(bad)?;
-        if schemas != 1 {
-            return Err(AqsError::new(
-                ErrorCode::InvalidData,
-                "all files of a version must have the same columns and types",
-            ));
+        let mut columns: Option<Vec<ColumnInfo>> = None;
+        for f in samples {
+            let c = self.describe(&format!("read_parquet({})", quote_str(&f))).map_err(bad)?;
+            if *columns.get_or_insert_with(|| c.clone()) != c {
+                let name = files.iter().find(|x| x.url == f).map_or("a file", |x| &x.name);
+                return Err(AqsError::new(
+                    ErrorCode::InvalidData,
+                    format!("{name}: all files of a version must have the same columns and types"),
+                ));
+            }
         }
-        let mut stmt = self
+        let columns = columns.ok_or_else(|| AqsError::new(ErrorCode::InvalidData, "no files"))?;
+        let mut found: HashMap<String, FileInfo> = self
             .conn
-            .prepare(&format!("DESCRIBE SELECT * FROM read_parquet({list})"))
-            .map_err(bad)?;
-        let columns = stmt
-            .query_map([], |r| Ok(ColumnInfo { name: r.get(0)?, data_type: r.get(1)? }))
-            .and_then(Iterator::collect::<duckdb::Result<Vec<_>>>)
+            .prepare(&format!(
+                "SELECT file_name, num_rows::BIGINT, num_row_groups::BIGINT FROM parquet_file_metadata({list})"
+            ))
+            .and_then(|mut q| {
+                q.query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        FileInfo { rows: r.get::<_, i64>(1)? as u64, row_groups: r.get::<_, i64>(2)? as u64 },
+                    ))
+                })?
+                .collect()
+            })
             .map_err(bad)?;
         let infos = files
             .iter()
             .map(|f| {
-                self.conn.query_row(
-                    &format!(
-                        "SELECT num_rows::BIGINT, num_row_groups::BIGINT FROM parquet_file_metadata({})",
-                        quote_str(f)
-                    ),
-                    [],
-                    |r| Ok(FileInfo { rows: r.get::<_, i64>(0)? as u64, row_groups: r.get::<_, i64>(1)? as u64 }),
-                )
+                found.remove(&f.url).ok_or_else(|| AqsError::new(ErrorCode::InvalidData, "a file has no metadata"))
             })
-            .collect::<duckdb::Result<Vec<_>>>()
-            .map_err(bad)?;
+            .collect::<Result<Vec<_>, _>>()?;
         Ok((columns, infos))
     }
 
-    pub fn read_csv(&self, file: &str, sink: &mut dyn Sink) -> Result<RunStats, RunError> {
-        self.run_unchecked(&format!("SELECT * FROM read_csv({})", quote_str(file)), &[], sink)
-            .map_err(|e| match e {
-                RunError::Job(e) if e.code == ErrorCode::SqlError => {
-                    RunError::Job(AqsError::new(ErrorCode::InvalidData, e.message))
-                }
-                e => e,
-            })
+    fn describe(&self, from: &str) -> duckdb::Result<Vec<ColumnInfo>> {
+        self.conn
+            .prepare(&format!("DESCRIBE SELECT * FROM {from}"))?
+            .query_map([], |r| Ok(ColumnInfo { name: r.get(0)?, data_type: r.get(1)? }))?
+            .collect()
+    }
+
+    /// Types that fit all of the CSV files, judged by samples.
+    pub fn sniff_csv(&self, files: &[String]) -> Result<Vec<ColumnInfo>, AqsError> {
+        self.describe(&format!("read_csv({}, union_by_name = true)", file_list(files)))
+            .map_err(|e| AqsError::new(ErrorCode::InvalidData, map_error(&e).message))
+    }
+
+    pub fn read_csv(&self, file: &str, columns: &[ColumnInfo], sink: &mut dyn Sink) -> Result<RunStats, RunError> {
+        let types: Vec<_> =
+            columns.iter().map(|c| format!("{}: {}", quote_str(&c.name), quote_str(&c.data_type))).collect();
+        let sql = format!("SELECT * FROM read_csv({}, types = {{{}}})", quote_str(file), types.join(", "));
+        self.run_unchecked(&sql, &[], sink).map_err(|e| match e {
+            RunError::Job(e) if e.code == ErrorCode::SqlError => {
+                RunError::Job(AqsError::new(ErrorCode::InvalidData, e.message))
+            }
+            e => e,
+        })
     }
 
     #[doc(hidden)]

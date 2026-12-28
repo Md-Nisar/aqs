@@ -64,7 +64,6 @@ fn encode_ipc(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Vec<u8>, Aq
     write().map_err(encode_error)
 }
 
-
 /// Collects batches and writes a segment whenever enough data has arrived.
 pub struct ResultSink {
     objects: Objects,
@@ -107,9 +106,7 @@ impl ResultSink {
         let batches = std::mem::take(&mut self.pending);
         self.pending_bytes = 0;
         let schema = schema.clone();
-        tokio::task::spawn_blocking(move || encode_ipc(&schema, &batches))
-            .await
-            .map_err(encode_error)?
+        tokio::task::spawn_blocking(move || encode_ipc(&schema, &batches)).await.map_err(encode_error)?
     }
 
     async fn flush(&mut self, schema: &SchemaRef) -> Result<(), AqsError> {
@@ -164,11 +161,7 @@ impl BatchSink for ResultSink {
 
 /// Published column types, in DuckDB's spelling.
 pub fn columns(schema: &SchemaRef) -> Vec<ColumnInfo> {
-    schema
-        .fields()
-        .iter()
-        .map(|f| ColumnInfo { name: f.name().clone(), data_type: type_name(f.data_type()) })
-        .collect()
+    schema.fields().iter().map(|f| ColumnInfo { name: f.name().clone(), data_type: type_name(f.data_type()) }).collect()
 }
 
 fn type_name(t: &DataType) -> String {

@@ -21,10 +21,7 @@ async fn database() -> Db {
     for role in ["aqs_owner", "aqs_app"] {
         let _ = admin.execute(sqlx::AssertSqlSafe(format!("CREATE ROLE {role} LOGIN PASSWORD 'test'"))).await;
     }
-    admin
-        .execute(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name} OWNER aqs_owner")))
-        .await
-        .unwrap();
+    admin.execute(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name} OWNER aqs_owner"))).await.unwrap();
     let host = base.rsplit('@').next().unwrap();
     Db::migrate(&format!("postgres://aqs_owner:test@{host}/{name}"), Some("aqs_app")).await.unwrap();
     let db = Db::connect(&format!("postgres://aqs_app:test@{host}/{name}"), 5).await.unwrap();
@@ -77,8 +74,10 @@ async fn row_level_security_hides_other_projects_even_without_a_filter() {
     db.create_dataset(&a, "sales", "").await.unwrap();
     db.submit_query(&query(&a), None).await.unwrap();
 
-    let tables = ["datasets", "queries", "api_keys", "project_limits", "projects", "storage_connections", "dataset_grants"];
-    for (scope, all) in [(Scope::Project(a.project_id.unwrap()), true), (Scope::Project(b.project_id.unwrap()), false)] {
+    let tables =
+        ["datasets", "queries", "api_keys", "project_limits", "projects", "storage_connections", "dataset_grants"];
+    for (scope, all) in [(Scope::Project(a.project_id.unwrap()), true), (Scope::Project(b.project_id.unwrap()), false)]
+    {
         let mut tx = db.begin(scope).await.unwrap();
         for t in tables {
             let sql = sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {t}"));
@@ -117,7 +116,12 @@ async fn audit_and_usage_are_append_only_and_versions_are_frozen() {
     };
     db.write_audit(&entry).await.unwrap();
     assert_eq!(db.list_audit(a.project_id.unwrap(), None, 10).await.unwrap().len(), 1);
-    for sql in ["UPDATE audit_logs SET action = 'x'", "DELETE FROM audit_logs", "DELETE FROM usage_events", "TRUNCATE audit_logs"] {
+    for sql in [
+        "UPDATE audit_logs SET action = 'x'",
+        "DELETE FROM audit_logs",
+        "DELETE FROM usage_events",
+        "TRUNCATE audit_logs",
+    ] {
         let mut tx = db.begin(Scope::System).await.unwrap();
         assert!(sqlx::query(sql).execute(&mut *tx).await.is_err(), "{sql}");
     }
@@ -135,7 +139,14 @@ async fn audit_and_usage_are_append_only_and_versions_are_frozen() {
     };
     let done = |key: &str| FinishedVersion {
         schema: vec![],
-        files: vec![VersionFile { object_key: key.into(), filename: "f".into(), size_bytes: 1, etag: None, row_count: 1, row_groups: 1 }],
+        files: vec![VersionFile {
+            object_key: key.into(),
+            filename: "f".into(),
+            size_bytes: 1,
+            etag: None,
+            row_count: 1,
+            row_groups: 1,
+        }],
         warnings: vec![],
         discard: vec![],
     };
@@ -178,7 +189,8 @@ async fn grants_decide_what_a_key_sees() {
             Principal { key_id: id, org_id: org, project_id: Some(p), role }
         }
     };
-    let (writer, reader, other) = (key("w", Role::Writer).await, key("r", Role::Reader).await, key("o", Role::Reader).await);
+    let (writer, reader, other) =
+        (key("w", Role::Writer).await, key("r", Role::Reader).await, key("o", Role::Reader).await);
     let d = db.create_dataset(&writer, "sales", "").await.unwrap();
     assert!(db.dataset(&writer, "sales", Permission::Write).await.is_ok(), "the creator may write");
     assert_eq!(code(db.dataset(&reader, "sales", Permission::Read).await), ErrorCode::NotFound);
@@ -222,7 +234,10 @@ async fn idempotency_and_recovery() {
     let (failed, queued) = db.recover_queries().await.unwrap();
     assert_eq!((failed, queued.len()), (2, 1));
     let row = db.query(p, running.id).await.unwrap();
-    assert_eq!((row.state.as_str(), row.error_code.as_deref(), row.retryable), ("FAILED", Some("SERVER_RESTARTED"), true));
+    assert_eq!(
+        (row.state.as_str(), row.error_code.as_deref(), row.retryable),
+        ("FAILED", Some("SERVER_RESTARTED"), true)
+    );
     assert_eq!(db.query(p, cancelling.id).await.unwrap().state, "CANCELLED");
 
     // Expiry removes data but keeps the record.

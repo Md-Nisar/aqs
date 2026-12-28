@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE dataset_versions SET state = 'FAILED', error_code = $3, error_message = $4, finished_at = now()\n             WHERE id = $1 AND project_id = $2 AND state = 'PENDING'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "336d110f9e555b683d28438445094b79f8582e6f298e03cf63fe3e85f0e22e72"
+}

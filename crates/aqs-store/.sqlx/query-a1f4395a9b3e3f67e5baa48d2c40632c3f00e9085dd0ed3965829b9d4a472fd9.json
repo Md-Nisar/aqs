@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO audit_logs (id, org_id, project_id, api_key_id, action, target, outcome, source_addr, request_id, detail)\n             SELECT $1, org_id, id, $3, 'query.policy', $4, 'denied', '', '', jsonb_build_object('reason', $5::text)\n             FROM projects WHERE id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a1f4395a9b3e3f67e5baa48d2c40632c3f00e9085dd0ed3965829b9d4a472fd9"
+}

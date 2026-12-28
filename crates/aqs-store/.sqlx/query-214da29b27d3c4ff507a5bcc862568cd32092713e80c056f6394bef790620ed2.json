@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE queries SET cancel_requested_at = coalesce(cancel_requested_at, now())\n                     WHERE id = $1 AND created_at = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "214da29b27d3c4ff507a5bcc862568cd32092713e80c056f6394bef790620ed2"
+}

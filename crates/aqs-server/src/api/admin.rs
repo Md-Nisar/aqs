@@ -173,7 +173,11 @@ pub struct UsageParams {
 
 /// Usage per day
 #[utoipa::path(get, path = "/v1/usage", tag = "project", params(UsageParams), responses((status = 200, body = UsageList)))]
-pub async fn usage(State(app): State<App>, caller: Caller, Params(p): Params<UsageParams>) -> ApiResult<Json<UsageList>> {
+pub async fn usage(
+    State(app): State<App>,
+    caller: Caller,
+    Params(p): Params<UsageParams>,
+) -> ApiResult<Json<UsageList>> {
     caller.require(&[Role::Admin])?;
     let days = p.days.unwrap_or(30).clamp(1, 366);
     Ok(Json(UsageList { days: app.db.usage_by_day(caller.project()?, days).await? }))
@@ -189,7 +193,11 @@ pub struct AuditParams {
 
 /// Read the audit log, newest first
 #[utoipa::path(get, path = "/v1/audit-logs", tag = "project", params(AuditParams), responses((status = 200, body = AuditList)))]
-pub async fn audit_logs(State(app): State<App>, caller: Caller, Params(p): Params<AuditParams>) -> ApiResult<Json<AuditList>> {
+pub async fn audit_logs(
+    State(app): State<App>,
+    caller: Caller,
+    Params(p): Params<AuditParams>,
+) -> ApiResult<Json<AuditList>> {
     caller.require(&[Role::Admin])?;
     let limit = p.limit.unwrap_or(100).clamp(1, 500);
     let entries = app.db.list_audit(caller.project()?, p.before, limit).await?;
@@ -226,7 +234,11 @@ pub async fn list_projects(State(app): State<App>, caller: Caller) -> ApiResult<
 /// Get a project's limits
 #[utoipa::path(get, path = "/v1/projects/{id}/limits", tag = "organization", params(("id" = Uuid, Path)),
     responses((status = 200, body = ProjectLimits), (status = 404, body = ErrorBody)))]
-pub async fn get_limits(State(app): State<App>, caller: Caller, Path(id): Path<Uuid>) -> ApiResult<Json<ProjectLimits>> {
+pub async fn get_limits(
+    State(app): State<App>,
+    caller: Caller,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<ProjectLimits>> {
     caller.require(&[Role::OrgAdmin])?;
     app.db.require_project_in_org(caller.principal.org_id, id).await?;
     Ok(Json(app.db.limits(id).await?))

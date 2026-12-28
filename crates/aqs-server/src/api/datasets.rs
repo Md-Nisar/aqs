@@ -241,7 +241,11 @@ pub async fn upload(
 /// List uploaded files that no version uses yet
 #[utoipa::path(get, path = "/v1/datasets/{name}/files", tag = "datasets", params(("name" = String, Path)),
     responses((status = 200, body = FileList)))]
-pub async fn pending_files(State(app): State<App>, caller: Caller, Path(name): Path<String>) -> ApiResult<Json<FileList>> {
+pub async fn pending_files(
+    State(app): State<App>,
+    caller: Caller,
+    Path(name): Path<String>,
+) -> ApiResult<Json<FileList>> {
     let d = app.db.dataset(&caller.principal, &name, Permission::Write).await?;
     let files = app.db.pending_uploads(caller.project()?, d.id).await?.into_iter().map(Into::into).collect();
     Ok(Json(FileList { files }))
@@ -320,7 +324,11 @@ async fn find_version(app: &App, project: Uuid, dataset: Uuid, number: i32) -> R
 /// List versions, newest first
 #[utoipa::path(get, path = "/v1/datasets/{name}/versions", tag = "datasets", params(("name" = String, Path)),
     responses((status = 200, body = VersionList)))]
-pub async fn versions(State(app): State<App>, caller: Caller, Path(name): Path<String>) -> ApiResult<Json<VersionList>> {
+pub async fn versions(
+    State(app): State<App>,
+    caller: Caller,
+    Path(name): Path<String>,
+) -> ApiResult<Json<VersionList>> {
     let d = app.db.dataset(&caller.principal, &name, Permission::Read).await?;
     let versions = app.db.versions(caller.project()?, d.id).await?.into_iter().map(Into::into).collect();
     Ok(Json(VersionList { versions }))

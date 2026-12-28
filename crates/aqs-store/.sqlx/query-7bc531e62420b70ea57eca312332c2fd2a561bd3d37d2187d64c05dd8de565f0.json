@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE api_key_secrets SET expires_at = $2 WHERE api_key_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7bc531e62420b70ea57eca312332c2fd2a561bd3d37d2187d64c05dd8de565f0"
+}

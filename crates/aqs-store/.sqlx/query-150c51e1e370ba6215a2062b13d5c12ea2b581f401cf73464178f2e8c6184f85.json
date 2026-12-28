@@ -1,0 +1,113 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT schema AS \"schema: Json<Vec<ColumnInfo>>\", row_count, byte_count, segment_count, inline_data,\n                 manifest_key, expires_at, purged_at\n               FROM query_results WHERE query_id = $1 AND project_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "schema: Json<Vec<ColumnInfo>>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "query_results",
+            "name": "schema"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "row_count",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "query_results",
+            "name": "row_count"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "byte_count",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "query_results",
+            "name": "byte_count"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "segment_count",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "query_results",
+            "name": "segment_count"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "inline_data",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "query_results",
+            "name": "inline_data"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "manifest_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "query_results",
+            "name": "manifest_key"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "query_results",
+            "name": "expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "purged_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "query_results",
+            "name": "purged_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "150c51e1e370ba6215a2062b13d5c12ea2b581f401cf73464178f2e8c6184f85"
+}

@@ -4,7 +4,10 @@ use crate::{app::App, scheduler::enqueue_query};
 use aqs_core::{AqsError, ErrorCode};
 use aqs_store::StoreResult;
 use metrics::{counter, gauge};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    time::Duration,
+};
 use time::OffsetDateTime;
 
 pub async fn recover(app: &App) -> anyhow::Result<()> {
@@ -14,17 +17,21 @@ pub async fn recover(app: &App) -> anyhow::Result<()> {
     let mut resumed = 0;
     for q in queued {
         if q.deadline <= OffsetDateTime::now_utc() {
-            let e = AqsError::new(ErrorCode::QueryTimedOut, "the query reached its time limit while waiting in the queue");
+            let e =
+                AqsError::new(ErrorCode::QueryTimedOut, "the query reached its time limit while waiting in the queue");
             app.db.time_out_queued(q.id, &e).await?;
             continue;
         }
-        if !limits.contains_key(&q.project_id) {
-            // These were admitted before the restart, so the queue limit does not apply.
-            let mut l = (*app.limits(q.project_id).await?).clone();
-            l.max_queued = i32::MAX / 2;
-            limits.insert(q.project_id, l);
-        }
-        app.queue.lock().unwrap().reserve(q.project_id, &limits[&q.project_id]);
+        let limits = match limits.entry(q.project_id) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                // These were admitted before the restart, so the queue limit does not apply.
+                let mut l = (*app.limits(q.project_id).await?).clone();
+                l.max_queued = i32::MAX / 2;
+                e.insert(l)
+            }
+        };
+        app.queue.lock().unwrap().reserve(q.project_id, limits);
         enqueue_query(app, q.project_id, q.id, q.deadline);
         resumed += 1;
     }

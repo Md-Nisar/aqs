@@ -60,9 +60,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let e = self.0;
         let status = StatusCode::from_u16(e.code.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        let body = ErrorBody {
-            error: ErrorDetail { code: e.code, message: e.message, retryable: e.code.retryable() },
-        };
+        let body = ErrorBody { error: ErrorDetail { code: e.code, message: e.message, retryable: e.code.retryable() } };
         let mut r = (status, Json(body)).into_response();
         if let Some(s) = e.retry_after_secs {
             r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(s));
@@ -316,7 +314,10 @@ pub fn router(app: App) -> Router {
         .route("/healthz", axum::routing::get(|| async { "ok" }))
         .fallback(|| async { ApiError(AqsError::not_found("route")) })
         .method_not_allowed_fallback(|| async {
-            (StatusCode::METHOD_NOT_ALLOWED, ApiError(AqsError::invalid("method not allowed")).into_response().into_body())
+            (
+                StatusCode::METHOD_NOT_ALLOWED,
+                ApiError(AqsError::invalid("method not allowed")).into_response().into_body(),
+            )
         })
         .layer(middleware::from_fn_with_state(app.clone(), observe))
         .layer(TraceLayer::new_for_http())

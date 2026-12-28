@@ -408,14 +408,9 @@ impl Db {
         sqlx::query!("DELETE FROM idempotency_keys WHERE project_id = $1 AND query_id = $2", project, id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query!(
-            "DELETE FROM queries WHERE id = $1 AND created_at = $2 AND project_id = $3",
-            id,
-            at,
-            project
-        )
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query!("DELETE FROM queries WHERE id = $1 AND created_at = $2 AND project_id = $3", id, at, project)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(())
     }

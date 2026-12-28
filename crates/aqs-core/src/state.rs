@@ -18,9 +18,7 @@ pub enum QueryState {
 use QueryState::*;
 
 impl QueryState {
-    pub const ALL: [QueryState; 7] = [
-        Queued, Running, Finalizing, Succeeded, Failed, Cancelled, TimedOut,
-    ];
+    pub const ALL: [QueryState; 7] = [Queued, Running, Finalizing, Succeeded, Failed, Cancelled, TimedOut];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -55,10 +53,7 @@ impl QueryState {
 
     /// States from which `self` can be reached.
     pub fn sources(self) -> Vec<QueryState> {
-        Self::ALL
-            .into_iter()
-            .filter(|s| s.can_become(self))
-            .collect()
+        Self::ALL.into_iter().filter(|s| s.can_become(self)).collect()
     }
 }
 
@@ -79,20 +74,12 @@ pub struct Record {
 
 impl Record {
     pub fn new() -> Self {
-        Self {
-            state: Queued,
-            attempt: 0,
-            cancel_requested: false,
-        }
+        Self { state: Queued, attempt: 0, cancel_requested: false }
     }
 
     /// Applies a transition; returns whether it took effect.
     pub fn apply(&mut self, t: Transition) -> bool {
-        let attempt_ok = if t.to == Running {
-            t.attempt == self.attempt + 1
-        } else {
-            t.attempt == self.attempt
-        };
+        let attempt_ok = if t.to == Running { t.attempt == self.attempt + 1 } else { t.attempt == self.attempt };
         // A cancel that was accepted while running must win over completion.
         let cancel_blocks = self.cancel_requested && matches!(t.to, Running | Finalizing);
         if !attempt_ok || cancel_blocks || !self.state.can_become(t.to) {

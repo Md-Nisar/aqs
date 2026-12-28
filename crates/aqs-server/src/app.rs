@@ -34,6 +34,9 @@ pub struct Live {
     pub finished: CancellationToken,
 }
 
+/// Requests per second, burst, and the limiter built from them.
+type Rate = (i32, i32, Arc<DefaultDirectRateLimiter>);
+
 pub struct AppState {
     pub cfg: ServerConfig,
     pub db: Db,
@@ -47,7 +50,7 @@ pub struct AppState {
     pub tasks: TaskTracker,
     keys: moka::future::Cache<String, Arc<SecretRow>>,
     limits: moka::future::Cache<Uuid, Arc<ProjectLimits>>,
-    rates: Mutex<HashMap<Uuid, (i32, i32, Arc<DefaultDirectRateLimiter>)>>,
+    rates: Mutex<HashMap<Uuid, Rate>>,
 }
 
 pub type App = Arc<AppState>;

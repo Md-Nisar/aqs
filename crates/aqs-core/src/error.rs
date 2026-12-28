@@ -57,11 +57,7 @@ pub struct AqsError {
 
 impl AqsError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-            retry_after_secs: None,
-        }
+        Self { code, message: message.into(), retry_after_secs: None }
     }
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::InvalidRequest, message)

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO query_results (query_id, query_created_at, project_id, schema, row_count, byte_count,\n               segment_count, inline_data, manifest_key, expires_at)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Uuid",
+        "Jsonb",
+        "Int8",
+        "Int8",
+        "Int4",
+        "Bytea",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d3094616f253d3cd6798314a0f2ab0956f6c8dc3fa2e6305164b11434370bf53"
+}

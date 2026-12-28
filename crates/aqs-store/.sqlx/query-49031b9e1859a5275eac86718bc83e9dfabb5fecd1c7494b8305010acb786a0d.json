@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE queries SET state = $5, error_code = $6, error_message = $7, retryable = $8,\n           finished_at = CASE WHEN $9 THEN now() END\n         WHERE id = $1 AND created_at = $2 AND project_id = $3 AND attempt = $4 AND state = ANY($10)\n           AND ($5 <> 'FINALIZING' OR cancel_requested_at IS NULL)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Uuid",
+        "Int4",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Bool",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "49031b9e1859a5275eac86718bc83e9dfabb5fecd1c7494b8305010acb786a0d"
+}

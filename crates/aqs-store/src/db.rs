@@ -42,9 +42,9 @@ impl StoreError {
                 | sqlx::Error::WorkerCrashed
                 | sqlx::Error::Protocol(_) => true,
                 // Connection exceptions, shutdown and start-up, too many connections.
-                sqlx::Error::Database(d) => d
-                    .code()
-                    .is_some_and(|c| c.starts_with("08") || c.starts_with("57P") || c == "53300"),
+                sqlx::Error::Database(d) => {
+                    d.code().is_some_and(|c| c.starts_with("08") || c.starts_with("57P") || c == "53300")
+                }
                 _ => false,
             },
             StoreError::Objects(e) => !matches!(e, object_store::Error::NotFound { .. }),
@@ -58,11 +58,7 @@ impl StoreError {
 
     /// Names the thing that already exists when a uniqueness rule was broken.
     pub fn or_conflict(self, message: &str) -> StoreError {
-        if self.is_unique_violation() {
-            AqsError::new(ErrorCode::Conflict, message).into()
-        } else {
-            self
-        }
+        if self.is_unique_violation() { AqsError::new(ErrorCode::Conflict, message).into() } else { self }
     }
 }
 
@@ -164,10 +160,7 @@ impl Db {
     /// Applies migrations as the schema owner and grants the service role its rights.
     pub async fn migrate(owner_url: &str, service_role: Option<&str>) -> StoreResult<()> {
         let pool = PgPoolOptions::new().max_connections(1).connect(owner_url).await?;
-        MIGRATOR
-            .run(&pool)
-            .await
-            .map_err(|e| StoreError::Db(sqlx::Error::Migrate(Box::new(e))))?;
+        MIGRATOR.run(&pool).await.map_err(|e| StoreError::Db(sqlx::Error::Migrate(Box::new(e))))?;
         if let Some(role) = service_role {
             sqlx::query("SELECT aqs_grant_service_role($1)").bind(role).execute(&pool).await?;
         }

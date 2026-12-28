@@ -1,0 +1,89 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT f.object_key, f.filename, f.size_bytes, f.etag, f.row_count, f.row_groups\n                     FROM dataset_files f JOIN dataset_versions v ON v.id = f.version_id\n                     WHERE v.dataset_id = $1 AND v.version = $2 ORDER BY ordinal",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "object_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "dataset_files",
+            "name": "object_key"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "filename",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "dataset_files",
+            "name": "filename"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "size_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "dataset_files",
+            "name": "size_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "etag",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "dataset_files",
+            "name": "etag"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "row_count",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "dataset_files",
+            "name": "row_count"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "row_groups",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "dataset_files",
+            "name": "row_groups"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "944c1825e5efe27712a2b9501f18b517a2595beadf5b3a907cca93afacf85d03"
+}

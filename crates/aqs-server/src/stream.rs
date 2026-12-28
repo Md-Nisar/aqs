@@ -44,7 +44,9 @@ pub struct Output {
 fn job_id(job: &ToEngine) -> (Uuid, i32) {
     match job {
         ToEngine::Query { query_id, attempt, .. } => (*query_id, *attempt),
-        ToEngine::InspectParquet { job_id, .. } | ToEngine::ReadCsv { job_id, .. } => (*job_id, 0),
+        ToEngine::InspectParquet { job_id, .. }
+        | ToEngine::SniffCsv { job_id, .. }
+        | ToEngine::ReadCsv { job_id, .. } => (*job_id, 0),
         ToEngine::Bind { .. } | ToEngine::Interrupt { .. } => unreachable!("not a job"),
     }
 }

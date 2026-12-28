@@ -1,0 +1,112 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT max_running, max_queued, weight, default_timeout_ms, max_timeout_ms, max_result_bytes,\n               requests_per_second, request_burst\n             FROM project_limits WHERE project_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "max_running",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "project_limits",
+            "name": "max_running"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "max_queued",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "project_limits",
+            "name": "max_queued"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "weight",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "project_limits",
+            "name": "weight"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "default_timeout_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "project_limits",
+            "name": "default_timeout_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "max_timeout_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "project_limits",
+            "name": "max_timeout_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "max_result_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "project_limits",
+            "name": "max_result_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "requests_per_second",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "project_limits",
+            "name": "requests_per_second"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "request_burst",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "project_limits",
+            "name": "request_burst"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "6947c4210cbee8c56d58e0e10b8fc16d2f6951de016d508cc9b73a2db5798407"
+}

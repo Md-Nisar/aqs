@@ -84,7 +84,8 @@ pub async fn dispatch_loop(app: App) {
 async fn expire(app: &App, job: Job) {
     match job {
         Job::Query(id) => {
-            let error = AqsError::new(ErrorCode::QueryTimedOut, "the query reached its time limit while waiting in the queue");
+            let error =
+                AqsError::new(ErrorCode::QueryTimedOut, "the query reached its time limit while waiting in the queue");
             // The project is not at hand here, so look it up through the system scope.
             if let Err(e) = retry(SAVE_RETRY, || app.db.time_out_queued(id, &error)).await {
                 tracing::error!(query = %id, error = %e, "cannot save a timeout");
@@ -93,7 +94,8 @@ async fn expire(app: &App, job: Job) {
             app.ended(id);
         }
         Job::Ingest(job) => {
-            crate::ingest::fail(app, &job, &AqsError::new(ErrorCode::QueryTimedOut, "no worker became free in time")).await;
+            crate::ingest::fail(app, &job, &AqsError::new(ErrorCode::QueryTimedOut, "no worker became free in time"))
+                .await;
         }
     }
 }
@@ -121,6 +123,9 @@ async fn end(app: &App, q: &QueryRow, attempt: i32, error: &AqsError) {
     if error.code == ErrorCode::SqlNotAllowed {
         counter!("aqs_policy_refusals_total").increment(1);
         tracing::warn!(query = %q.id, project = %q.project_id, api_key = %q.api_key_id, reason = %error.message, "SQL refused by policy");
+        if let Err(e) = app.db.audit_refusal(q.project_id, q.api_key_id, q.id, &error.message).await {
+            tracing::error!(query = %q.id, error = %e, "audit entry could not be saved");
+        }
     }
 }
 
@@ -134,7 +139,12 @@ fn fingerprint(datasets: &[BoundDataset]) -> Vec<u8> {
 }
 
 /// A worker bound to everything the submitting key may read, and nothing else.
-async fn lease_for(app: &App, q: &QueryRow, slot: Slot, deadline: Instant) -> Result<(Lease, Vec<BoundDataset>), AqsError> {
+async fn lease_for(
+    app: &App,
+    q: &QueryRow,
+    slot: Slot,
+    deadline: Instant,
+) -> Result<(Lease, Vec<BoundDataset>), AqsError> {
     let datasets = app
         .db
         .readable_datasets(q.project_id, q.api_key_id)
@@ -219,7 +229,8 @@ async fn run_query(app: &App, project: Uuid, id: Uuid, slot: Slot) {
     };
     let job = ToEngine::Query { query_id: id, attempt, sql: request.sql, params: request.params };
     let outcome = async {
-        let prefix = format!("{}/q/{id}/{attempt}/", app.db.project_prefix(project).await.map_err(|e| (e.into(), None))?);
+        let prefix =
+            format!("{}/q/{id}/{attempt}/", app.db.project_prefix(project).await.map_err(|e| (e.into(), None))?);
         let mut sink = ResultSink::new(app.objects.clone(), prefix.clone(), &app.cfg.results);
         let (lease, result) = stream::run(lease, &job, &limits, &mut sink).await;
         if let Some(l) = lease {

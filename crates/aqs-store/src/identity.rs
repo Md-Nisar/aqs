@@ -126,9 +126,7 @@ impl Db {
     pub async fn create_organization(&self, name: &str, secret: NewSecret<'_>) -> StoreResult<Uuid> {
         let mut tx = self.begin(Scope::System).await?;
         let org = new_id();
-        sqlx::query!("INSERT INTO organizations (id, name) VALUES ($1, $2)", org, name)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query!("INSERT INTO organizations (id, name) VALUES ($1, $2)", org, name).execute(&mut *tx).await?;
         insert_key(&mut tx, org, None, "bootstrap", Role::OrgAdmin, &secret).await?;
         tx.commit().await?;
         Ok(org)
@@ -145,13 +143,9 @@ impl Db {
 
     pub async fn list_projects(&self, org: Uuid) -> StoreResult<Vec<Project>> {
         let mut tx = self.begin(Scope::System).await?;
-        Ok(sqlx::query_as!(
-            Project,
-            "SELECT id, name, created_at FROM projects WHERE org_id = $1 ORDER BY id",
-            org
-        )
-        .fetch_all(&mut *tx)
-        .await?)
+        Ok(sqlx::query_as!(Project, "SELECT id, name, created_at FROM projects WHERE org_id = $1 ORDER BY id", org)
+            .fetch_all(&mut *tx)
+            .await?)
     }
 
     /// Fails unless the project belongs to the organization.
@@ -198,12 +192,7 @@ impl Db {
         .await?;
         row.map(|r| {
             Ok(SecretRow {
-                principal: Principal {
-                    key_id: r.id,
-                    org_id: r.org_id,
-                    project_id: r.project_id,
-                    role: role(&r.role)?,
-                },
+                principal: Principal { key_id: r.id, org_id: r.org_id, project_id: r.project_id, role: role(&r.role)? },
                 digest: r.digest,
                 expires_at: r.expires_at,
             })
@@ -259,12 +248,9 @@ impl Db {
         sqlx::query!("DELETE FROM api_key_secrets WHERE api_key_id = $1 AND expires_at <= now()", key)
             .execute(&mut *tx)
             .await?;
-        let live = sqlx::query_scalar!(
-            r#"SELECT count(*) AS "n!" FROM api_key_secrets WHERE api_key_id = $1"#,
-            key
-        )
-        .fetch_one(&mut *tx)
-        .await?;
+        let live = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM api_key_secrets WHERE api_key_id = $1"#, key)
+            .fetch_one(&mut *tx)
+            .await?;
         if live >= 2 {
             return Err(AqsError::new(
                 ErrorCode::Conflict,

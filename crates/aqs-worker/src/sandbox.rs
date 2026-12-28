@@ -42,10 +42,8 @@ fn limit_resources(cfg: &WorkerConfig) -> anyhow::Result<()> {
 
 fn limit_files(cfg: &WorkerConfig) -> anyhow::Result<RulesetStatus> {
     let abi = ABI::V5;
-    let mut read: Vec<PathBuf> = ["/usr", "/lib", "/lib64", "/etc", "/proc", "/sys", "/dev"]
-        .iter()
-        .map(PathBuf::from)
-        .collect();
+    let mut read: Vec<PathBuf> =
+        ["/usr", "/lib", "/lib64", "/etc", "/proc", "/sys", "/dev"].iter().map(PathBuf::from).collect();
     read.extend(cfg.httpfs_extension.iter().cloned());
     let status = Ruleset::default()
         .set_compatibility(CompatLevel::BestEffort)
@@ -108,10 +106,7 @@ fn limit_syscalls() -> anyhow::Result<()> {
     let cond = |arg, op, value| SeccompCondition::new(arg, SeccompCmpArgLen::Dword, op, value);
     // Threads are allowed, new processes are not.
     let thread = libc::CLONE_THREAD as u64;
-    rules.insert(
-        libc::SYS_clone,
-        vec![SeccompRule::new(vec![cond(0, SeccompCmpOp::MaskedEq(thread), 0)?])?],
-    );
+    rules.insert(libc::SYS_clone, vec![SeccompRule::new(vec![cond(0, SeccompCmpOp::MaskedEq(thread), 0)?])?]);
     // Only internet sockets.
     rules.insert(
         libc::SYS_socket,

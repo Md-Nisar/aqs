@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO project_limits VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)\n         ON CONFLICT (project_id) DO UPDATE SET max_running = $2, max_queued = $3, weight = $4,\n           default_timeout_ms = $5, max_timeout_ms = $6, max_result_bytes = $7,\n           requests_per_second = $8, request_burst = $9",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int4",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4a13e8517fdbc4da8bc3bd504bd2c15f5250417d8667a9df17cadc7d126e4f57"
+}

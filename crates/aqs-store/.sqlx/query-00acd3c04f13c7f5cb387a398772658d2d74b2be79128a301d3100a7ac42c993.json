@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO storage_connections (id, project_id, provider, prefix) VALUES ($1, $2, 'managed', $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "00acd3c04f13c7f5cb387a398772658d2d74b2be79128a301d3100a7ac42c993"
+}

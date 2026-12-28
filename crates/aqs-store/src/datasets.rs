@@ -92,8 +92,7 @@ pub struct Grant {
 }
 
 fn project_of(p: &Principal) -> StoreResult<Uuid> {
-    p.project_id
-        .ok_or_else(|| AqsError::denied("this key manages the organization and has no project").into())
+    p.project_id.ok_or_else(|| AqsError::denied("this key manages the organization and has no project").into())
 }
 
 /// Finds a live dataset the caller may use. A dataset without a grant looks the same

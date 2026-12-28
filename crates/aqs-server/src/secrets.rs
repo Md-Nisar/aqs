@@ -74,9 +74,9 @@ impl Secrets {
         let bytes: Vec<u8> = (0..master_hex.len() / 2)
             .map(|i| u8::from_str_radix(master_hex.get(2 * i..2 * i + 2).unwrap_or("x"), 16))
             .collect::<Result<_, _>>()?;
-        let master: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("AQS_SECRETS__MASTER_KEY must be 64 hex digits; try `openssl rand -hex 32`"))?;
+        let master: [u8; 32] = bytes.try_into().map_err(|_| {
+            anyhow::anyhow!("AQS_SECRETS__MASTER_KEY must be 64 hex digits; try `openssl rand -hex 32`")
+        })?;
         let derive = |label: &str| -> [u8; 32] { mac(&master, label.as_bytes()).try_into().expect("32 bytes") };
         Ok(Self {
             sql: Aes256Gcm::new_from_slice(&derive("aqs sql v1"))?,

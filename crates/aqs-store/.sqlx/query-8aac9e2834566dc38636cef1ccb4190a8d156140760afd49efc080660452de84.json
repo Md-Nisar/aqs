@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO dataset_grants (id, project_id, dataset_id, api_key_id, permission) VALUES ($1, $2, $3, $4, 'write')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8aac9e2834566dc38636cef1ccb4190a8d156140760afd49efc080660452de84"
+}

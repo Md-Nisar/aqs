@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH gone AS (DELETE FROM dataset_uploads WHERE version_id IS NULL AND created_at < $1 RETURNING object_key)\n             INSERT INTO object_deletions (object_key, delete_after) SELECT object_key, now() FROM gone\n             ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "376e275c1b113393c7bc346c3b97e539796978d5132b09e37820193e499a35a8"
+}

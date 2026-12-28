@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (created_at AT TIME ZONE 'UTC')::date AS \"day!\", kind, count(*) AS \"events!\",\n                 sum(compute_ms)::bigint AS \"compute_ms!\", sum(bytes_scanned)::bigint AS \"bytes_scanned!\",\n                 sum(bytes_returned)::bigint AS \"bytes_returned!\"\n               FROM usage_events\n               WHERE project_id = $1 AND created_at >= now() - make_interval(days => $2)\n               GROUP BY 1, 2 ORDER BY 1 DESC, 2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "day!",
+        "type_info": "Date",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "usage_events",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "events!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "compute_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "bytes_scanned!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "bytes_returned!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "0979d1a22088067131cadee98ee3fe4d9a15d46b8dc0470f5796453ad5b6eb94"
+}

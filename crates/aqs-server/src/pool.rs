@@ -177,10 +177,12 @@ impl Pool {
         tokio::spawn(pump(read, tx));
         let kill = CancellationToken::new();
         let (exit_tx, exit) = watch::channel(None);
-        self.0.state.lock().unwrap().workers.insert(
-            id,
-            Worker { phase: Phase::Spare(Conn { write, frames }), kill: kill.clone(), exit },
-        );
+        self.0
+            .state
+            .lock()
+            .unwrap()
+            .workers
+            .insert(id, Worker { phase: Phase::Spare(Conn { write, frames }), kill: kill.clone(), exit });
         self.changed();
         self.watch_guard(id, guard, kill, exit_tx).await;
         Ok(())
@@ -246,11 +248,7 @@ impl Pool {
     /// Claims capacity for one job, if a spare or idle worker is left.
     pub fn reserve(&self) -> Option<Slot> {
         let mut s = self.0.state.lock().unwrap();
-        let free = s
-            .workers
-            .values()
-            .filter(|w| matches!(w.phase, Phase::Spare(_) | Phase::Idle { .. }))
-            .count();
+        let free = s.workers.values().filter(|w| matches!(w.phase, Phase::Spare(_) | Phase::Idle { .. })).count();
         if free <= s.reserved {
             return None;
         }
@@ -425,10 +423,9 @@ impl Lease {
     async fn lost(&mut self) -> AqsError {
         let exit = timeout(Duration::from_secs(3), self.exit.wait_for(Option::is_some)).await;
         match exit {
-            Ok(Ok(e)) if e.as_ref().is_some_and(|e| e.out_of_memory) => AqsError::new(
-                ErrorCode::QueryOutOfMemory,
-                "the query used more memory than its worker is allowed",
-            ),
+            Ok(Ok(e)) if e.as_ref().is_some_and(|e| e.out_of_memory) => {
+                AqsError::new(ErrorCode::QueryOutOfMemory, "the query used more memory than its worker is allowed")
+            }
             _ => AqsError::new(ErrorCode::WorkerLost, "the worker running this job was lost"),
         }
     }
@@ -438,12 +435,7 @@ impl Lease {
         let conn = self.conn.take().expect("lease is active");
         let mut s = self.pool.0.state.lock().unwrap();
         if let Some(w) = s.workers.get_mut(&self.id) {
-            w.phase = Phase::Idle {
-                conn,
-                binding: self.binding.clone(),
-                since: Instant::now(),
-                expires: self.expires,
-            };
+            w.phase = Phase::Idle { conn, binding: self.binding.clone(), since: Instant::now(), expires: self.expires };
         }
         drop(s);
         self.pool.changed();

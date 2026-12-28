@@ -16,23 +16,40 @@ pub const DENIED_FUNCTIONS: &str = include_str!("../policy/denied_functions.txt"
 
 /// Parses a function list into `(kind, name)` pairs.
 pub fn function_list(text: &'static str) -> impl Iterator<Item = (&'static str, &'static str)> {
-    text.lines()
-        .filter(|l| !l.starts_with('#'))
-        .filter_map(|l| l.split_once(' '))
+    text.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once(' '))
 }
 
-static ALLOWED: LazyLock<HashSet<(&str, &str)>> =
-    LazyLock::new(|| function_list(ALLOWED_FUNCTIONS).collect());
+static ALLOWED: LazyLock<HashSet<(&str, &str)>> = LazyLock::new(|| function_list(ALLOWED_FUNCTIONS).collect());
 
 const QUERY_NODES: &[&str] = &["SELECT_NODE", "SET_OPERATION_NODE", "RECURSIVE_CTE_NODE", "CTE_NODE"];
 const TABLE_REFS: &[&str] = &["SUBQUERY", "JOIN", "EXPRESSION_LIST", "EMPTY", "PIVOT"];
 const OTHER_TYPES: &[&str] = &[
-    "ORDER_MODIFIER", "LIMIT_MODIFIER", "LIMIT_PERCENT_MODIFIER", "DISTINCT_MODIFIER",
-    "ASCENDING", "DESCENDING", "ORDER_DEFAULT",
+    "ORDER_MODIFIER",
+    "LIMIT_MODIFIER",
+    "LIMIT_PERCENT_MODIFIER",
+    "DISTINCT_MODIFIER",
+    "ASCENDING",
+    "DESCENDING",
+    "ORDER_DEFAULT",
 ];
 const EXPRESSION_CLASSES: &[&str] = &[
-    "CONSTANT", "COLUMN_REF", "STAR", "FUNCTION", "OPERATOR", "CAST", "CASE", "COMPARISON", "CONJUNCTION",
-    "WINDOW", "SUBQUERY", "BETWEEN", "LAMBDA", "LAMBDA_REF", "POSITIONAL_REFERENCE", "PARAMETER", "COLLATE",
+    "CONSTANT",
+    "COLUMN_REF",
+    "STAR",
+    "FUNCTION",
+    "OPERATOR",
+    "CAST",
+    "CASE",
+    "COMPARISON",
+    "CONJUNCTION",
+    "WINDOW",
+    "SUBQUERY",
+    "BETWEEN",
+    "LAMBDA",
+    "LAMBDA_REF",
+    "POSITIONAL_REFERENCE",
+    "PARAMETER",
+    "COLLATE",
     "TYPE",
 ];
 
@@ -46,8 +63,7 @@ pub fn check(conn: &Connection, sql: &str, granted: &BTreeSet<String>) -> Result
         .query_row("SELECT json_serialize_sql(?)", [sql], |r| r.get(0))
         .map_err(|e| AqsError::new(ErrorCode::SqlError, format!("the SQL could not be parsed: {e}")))?;
     // Default recursion limit of serde_json (128) also bounds the walk below.
-    let tree: Value = serde_json::from_str(&text)
-        .or_else(|_| refuse("the query is nested too deeply"))?;
+    let tree: Value = serde_json::from_str(&text).or_else(|_| refuse("the query is nested too deeply"))?;
     if tree["error"].as_bool() != Some(false) {
         let message = tree["error_message"].as_str().unwrap_or("invalid SQL");
         return if tree["error_type"] == "not implemented" {

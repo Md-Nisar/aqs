@@ -170,9 +170,12 @@ impl Db {
     /// Queues objects for deletion. A key ending in `/` stands for everything below it.
     pub async fn discard_objects(&self, key: &str) -> StoreResult<()> {
         let mut tx = self.begin(Scope::System).await?;
-        sqlx::query!("INSERT INTO object_deletions (object_key, delete_after) VALUES ($1, now()) ON CONFLICT DO NOTHING", key)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query!(
+            "INSERT INTO object_deletions (object_key, delete_after) VALUES ($1, now()) ON CONFLICT DO NOTHING",
+            key
+        )
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }

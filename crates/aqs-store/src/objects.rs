@@ -82,11 +82,8 @@ fn build(cfg: &ObjectConfig, endpoint: &str) -> StoreResult<AmazonS3> {
 impl Objects {
     pub fn new(cfg: &ObjectConfig) -> StoreResult<Self> {
         let store = Arc::new(build(cfg, &cfg.endpoint)?);
-        let signer = if cfg.worker_endpoint.is_empty() {
-            store.clone()
-        } else {
-            Arc::new(build(cfg, &cfg.worker_endpoint)?)
-        };
+        let signer =
+            if cfg.worker_endpoint.is_empty() { store.clone() } else { Arc::new(build(cfg, &cfg.worker_endpoint)?) };
         Ok(Self { store, signer })
     }
 
@@ -161,6 +158,18 @@ impl Objects {
         let paths: Vec<Path> = keys.iter().map(|k| Path::from(k.as_str())).collect();
         let urls = self.signer.signed_urls(Method::GET, &paths, ttl).await?;
         Ok(urls.into_iter().map(String::from).collect())
+    }
+
+    /// For development stores. In production the bucket comes with its policies.
+    pub async fn create_bucket(&self) -> StoreResult<()> {
+        let url = self.store.signed_url(Method::PUT, &Path::default(), Duration::from_secs(60)).await?;
+        let failed = |e: String| StoreError::App(AqsError::new(ErrorCode::StorageUnavailable, e));
+        let r = reqwest::Client::new().put(url).send().await.map_err(|e| failed(e.without_url().to_string()))?;
+        match r.status().as_u16() {
+            // 409: it already exists.
+            200 | 409 => self.check().await,
+            s => Err(failed(format!("the store refused to create the bucket: HTTP {s}"))),
+        }
     }
 
     pub async fn check(&self) -> StoreResult<()> {

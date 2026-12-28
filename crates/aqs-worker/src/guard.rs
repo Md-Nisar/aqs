@@ -112,10 +112,6 @@ fn oom_kills() -> u64 {
     ["/sys/fs/cgroup/memory.events", "/sys/fs/cgroup/memory/memory.oom_control"]
         .iter()
         .filter_map(|p| fs::read_to_string(p).ok())
-        .find_map(|text| {
-            text.lines()
-                .find_map(|l| l.strip_prefix("oom_kill "))
-                .and_then(|n| n.trim().parse().ok())
-        })
+        .find_map(|text| text.lines().find_map(|l| l.strip_prefix("oom_kill ")).and_then(|n| n.trim().parse().ok()))
         .unwrap_or(0)
 }

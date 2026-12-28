@@ -131,7 +131,9 @@ pub fn run(cfg: WorkerConfig) -> anyhow::Result<()> {
         };
         let (id, attempt) = match &msg {
             ToEngine::Query { query_id, attempt, .. } => (*query_id, *attempt),
-            ToEngine::InspectParquet { job_id, .. } | ToEngine::ReadCsv { job_id, .. } => (*job_id, 0),
+            ToEngine::InspectParquet { job_id, .. }
+            | ToEngine::SniffCsv { job_id, .. }
+            | ToEngine::ReadCsv { job_id, .. } => (*job_id, 0),
             ToEngine::Bind { .. } => bail!("already bound"),
             ToEngine::Interrupt { id, attempt } => {
                 let current = *progress.current.lock().unwrap();
@@ -186,7 +188,10 @@ fn run_job(
             }
             stream(socket, |sink| engine.run_unchecked(&sql, &params, sink))
         }
-        ToEngine::ReadCsv { file, .. } => stream(socket, |sink| engine.read_csv(&file, sink)),
+        ToEngine::ReadCsv { file, columns, .. } => stream(socket, |sink| engine.read_csv(&file, &columns, sink)),
+        ToEngine::SniffCsv { files, .. } => {
+            Ok(FromEngine::Inspected { columns: engine.sniff_csv(&files)?, files: vec![] })
+        }
         ToEngine::InspectParquet { files, .. } => {
             let (columns, files) = engine.inspect_parquet(&files)?;
             Ok(FromEngine::Inspected { columns, files })

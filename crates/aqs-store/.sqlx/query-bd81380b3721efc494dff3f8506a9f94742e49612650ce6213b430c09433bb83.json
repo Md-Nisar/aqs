@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO dataset_versions (id, project_id, dataset_id, version, state, mode, created_by)\n             VALUES ($1, $2, $3, $4, 'PENDING', $5, $6)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bd81380b3721efc494dff3f8506a9f94742e49612650ce6213b430c09433bb83"
+}

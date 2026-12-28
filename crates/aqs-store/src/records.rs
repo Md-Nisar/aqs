@@ -75,6 +75,25 @@ impl Db {
         Ok(())
     }
 
+    /// Records SQL that the policy refused. The API request itself had succeeded.
+    pub async fn audit_refusal(&self, project: Uuid, key: Uuid, query: Uuid, reason: &str) -> StoreResult<()> {
+        let mut tx = self.begin(Scope::System).await?;
+        sqlx::query!(
+            "INSERT INTO audit_logs (id, org_id, project_id, api_key_id, action, target, outcome, source_addr, request_id, detail)
+             SELECT $1, org_id, id, $3, 'query.policy', $4, 'denied', '', '', jsonb_build_object('reason', $5::text)
+             FROM projects WHERE id = $2",
+            new_id(),
+            project,
+            key,
+            query.to_string(),
+            reason
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn list_audit(&self, project: Uuid, before: Option<Uuid>, limit: i64) -> StoreResult<Vec<AuditRow>> {
         let mut tx = self.begin(Scope::Project(project)).await?;
         let before_time = before.and_then(aqs_core::id::created_at).map(|t| t + time::Duration::seconds(5));

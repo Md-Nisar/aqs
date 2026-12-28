@@ -2,7 +2,7 @@
 
 use anyhow::Context;
 use aqs_server::{ServerConfig, secrets::new_key};
-use aqs_store::{Db, identity::NewSecret};
+use aqs_store::{Db, Objects, identity::NewSecret};
 use aqs_worker::WorkerConfig;
 use clap::{Parser, Subcommand};
 use std::{
@@ -51,6 +51,8 @@ enum Command {
         #[arg(long)]
         organization: String,
     },
+    /// Development only: create the bucket named in the `AQS_STORAGE__*` settings.
+    CreateBucket,
     /// Print the OpenAPI specification.
     Openapi,
     /// Exit with 0 if the server is ready.
@@ -117,6 +119,12 @@ async fn run(command: Command) -> anyhow::Result<()> {
             db.create_organization(&organization, secret).await?;
             eprintln!("Organization key, shown only once:");
             println!("{}", key.token);
+            Ok(())
+        }
+        Command::CreateBucket => {
+            let env = config::Environment::with_prefix("AQS_STORAGE").prefix_separator("__").try_parsing(true);
+            let cfg = config::Config::builder().add_source(env).build()?.try_deserialize()?;
+            Objects::new(&cfg)?.create_bucket().await?;
             Ok(())
         }
         Command::Openapi => {

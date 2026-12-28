@@ -45,9 +45,7 @@ impl EncoderFactory for ExactNumbers {
 /// Encodes rows as `[[…],[…]]`. Stops after the row that passes `max_bytes`, and always
 /// encodes at least one. Returns the JSON and the number of rows in it.
 pub fn rows(batches: &[RecordBatch], max_bytes: usize) -> Result<(Vec<u8>, u64), AqsError> {
-    let options = EncoderOptions::default()
-        .with_explicit_nulls(true)
-        .with_encoder_factory(Arc::new(ExactNumbers));
+    let options = EncoderOptions::default().with_explicit_nulls(true).with_encoder_factory(Arc::new(ExactNumbers));
     let mut out = vec![b'['];
     let mut count = 0;
     let mut write = || -> Result<(), ArrowError> {
@@ -113,9 +111,8 @@ mod tests {
             ("t", Arc::new(StringArray::from(vec!["a\"b", "é"]))),
             ("dict", Arc::new(vec!["x", "y"].into_iter().collect::<DictionaryArray<Int32Type>>())),
         ];
-        let schema = Schema::new(
-            columns.iter().map(|(n, a)| Field::new(*n, a.data_type().clone(), true)).collect::<Vec<_>>(),
-        );
+        let schema =
+            Schema::new(columns.iter().map(|(n, a)| Field::new(*n, a.data_type().clone(), true)).collect::<Vec<_>>());
         let batch = RecordBatch::try_new(Arc::new(schema), columns.into_iter().map(|c| c.1).collect()).unwrap();
         let (json, n) = rows(std::slice::from_ref(&batch), 1 << 20).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&json).unwrap();

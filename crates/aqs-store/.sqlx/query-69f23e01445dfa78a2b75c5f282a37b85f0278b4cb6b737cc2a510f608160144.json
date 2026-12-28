@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM dataset_grants WHERE id = $1 AND project_id = $2 AND dataset_id = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "69f23e01445dfa78a2b75c5f282a37b85f0278b4cb6b737cc2a510f608160144"
+}

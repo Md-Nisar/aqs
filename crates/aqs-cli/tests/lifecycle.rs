@@ -1,0 +1,311 @@
+mod common;
+
+use arrow::ipc::reader::StreamReader;
+use common::*;
+use reqwest::Method;
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn results_errors_and_types() {
+    let s = Stack::start(2).await;
+    let a = s.project("a").await;
+    a.dataset("sales", "p.parquet", parquet("a", 0, 1000)).await;
+
+    let v = a.query("SELECT count(*) AS n, min(label) AS first FROM sales").await;
+    assert_eq!(Api::rows_of(&v), json!([["1000", "a0"]]));
+    assert_eq!(v["page"]["columns"][0]["name"], "n");
+    assert_eq!(v["page"]["columns"][0]["type"], "BIGINT");
+    assert_eq!(v["datasets"][0]["dataset"], "sales", "{v}");
+    assert_eq!(v["datasets"][0]["version"], 1);
+    assert_eq!(v["result"]["row_count"], 1);
+
+    // Values that JSON numbers would damage are strings.
+    let types = a
+        .rows(
+            "SELECT 9007199254740993::BIGINT, 170141183460469231731687303715884105727::HUGEINT, 1.10::DECIMAL(10,2), \
+             1::INTEGER, 0.5::DOUBLE, DATE '2026-01-02', TIMESTAMP '2026-01-02 03:04:05.123456', true, NULL, \
+             [1,2]::INTEGER[], {'x': 1::INTEGER}, 'é\"', gen_random_uuid() IS NOT NULL, INTERVAL 1 DAY IS NOT NULL",
+        )
+        .await;
+    assert_eq!(types[0][0], "9007199254740993");
+    assert_eq!(types[0][1], "170141183460469231731687303715884105727");
+    assert_eq!(types[0][2], "1.10");
+    assert_eq!(types[0][3], 1);
+    assert_eq!(types[0][4], 0.5);
+    assert_eq!(types[0][5], "2026-01-02");
+    assert_eq!(types[0][6], "2026-01-02T03:04:05.123456");
+    assert_eq!((&types[0][7], &types[0][8]), (&json!(true), &Value::Null));
+    assert_eq!((&types[0][9], &types[0][10]), (&json!([1, 2]), &json!({"x": 1})));
+    assert_eq!(types[0][11], "é\"");
+
+    let body =
+        json!({ "sql": "SELECT ?::INTEGER + 1, ?, ?::DATE", "params": [41, "it's", "2026-02-03"], "wait_ms": 20000 });
+    let v = a.post("/v1/queries", body).await.ok(200);
+    assert_eq!(Api::rows_of(&v), json!([[42, "it's", "2026-02-03"]]));
+
+    assert_eq!(a.error("SELEC 1").await, "SQL_ERROR");
+    assert_eq!(a.error("SELECT nope FROM sales").await, "SQL_ERROR");
+    assert_eq!(a.error("SELECT * FROM unknown_table").await, "SQL_NOT_ALLOWED");
+    assert_eq!(a.error("SELECT 1; SELECT 2").await, "SQL_NOT_ALLOWED");
+    assert_eq!(a.error("SELECT CAST('x' AS INTEGER)").await, "SQL_ERROR");
+
+    a.post("/v1/queries", json!({ "sql": "" })).await.fails(400, "INVALID_REQUEST");
+    a.post("/v1/queries", json!({ "sql": "SELECT 1", "timeout_ms": 0 })).await.fails(400, "INVALID_REQUEST");
+    a.post("/v1/queries", json!({ "sql": "SELECT 1", "project_id": a.project })).await.fails(400, "INVALID_REQUEST");
+    a.post("/v1/queries", json!({ "sql": "SELECT ?", "params": [[1]] })).await.fails(400, "INVALID_REQUEST");
+    Api::new(&s.base, "aqs_000000000000_x").get("/v1/queries").await.fails(401, "UNAUTHENTICATED");
+    a.get("/v1/nope").await.fails(404, "NOT_FOUND");
+
+    // Stored text is only shown to its author and to admins, never listed.
+    let id = v["id"].as_str().unwrap();
+    assert!(a.get(&format!("/v1/queries/{id}")).await.ok(200)["sql"].as_str().unwrap().contains("?::DATE"));
+    let list = a.get("/v1/queries?limit=3").await.ok(200);
+    assert_eq!(list["queries"].as_array().unwrap().len(), 3);
+    assert!(list["queries"][0].get("sql").is_none());
+    let next = list["next"].as_str().unwrap();
+    let older = a.get(&format!("/v1/queries?limit=200&before={next}")).await.ok(200);
+    assert!(older["queries"].as_array().unwrap().len() >= 5 && older["next"].is_null());
+    let failed = a.get("/v1/queries?state=FAILED").await.ok(200);
+    assert!(failed["queries"].as_array().unwrap().iter().all(|q| q["state"] == "FAILED"));
+
+    a.delete(&format!("/v1/queries/{id}")).await.ok(204);
+    a.get(&format!("/v1/queries/{id}")).await.fails(404, "NOT_FOUND");
+
+    // Usage and audit saw it all; metrics carry no customer identifiers.
+    let days = a.get("/v1/usage").await.ok(200);
+    assert!(!days["days"].as_array().unwrap().is_empty(), "{days}");
+    let audit = a.get("/v1/audit-logs?limit=500").await.ok(200);
+    let actions: Vec<_> = audit["entries"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
+    for want in ["dataset.create", "dataset.upload", "dataset.commit", "query.submit", "query.delete"] {
+        assert!(actions.contains(&want), "{want} is missing in {actions:?}");
+    }
+    let m = s.metrics().await;
+    assert!(m.contains("aqs_queries_total") && !m.contains(&a.project), "{m}");
+    a.get("/metrics").await.fails(404, "NOT_FOUND");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn large_results_page_exactly_once() {
+    let s = Stack::with(1, &[("AQS_RESULTS__SEGMENT_BYTES", "4000000")]).await;
+    let a = s.project("a").await;
+    let v = a.query("SELECT range AS id, md5(range::VARCHAR) AS h FROM range(700000)").await;
+    assert_eq!(v["result"]["row_count"], 700_000, "{v}");
+    assert!(v["result"]["byte_count"].as_i64().unwrap() > 12 << 20, "not segmented: {v}");
+    let id = v["id"].as_str().unwrap();
+    let path = format!("/v1/queries/{id}/results");
+
+    // Arrow: the whole result.
+    let (mut cursor, mut next_id, mut pages) = (None::<String>, 0i64, 0);
+    loop {
+        let q = cursor.as_ref().map(|c| format!("?cursor={c}")).unwrap_or_default();
+        let r = Api::finish(
+            a.request(Method::GET, &format!("{path}{q}")).header("accept", "application/vnd.apache.arrow.stream"),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        for b in StreamReader::try_new(r.body.as_slice(), None).unwrap() {
+            let b = b.unwrap();
+            for id in arrow::array::cast::as_primitive_array::<arrow::datatypes::Int64Type>(b.column(0)).values() {
+                assert_eq!(*id, next_id);
+                next_id += 1;
+            }
+        }
+        pages += 1;
+        cursor = r.headers.get("aqs-next-cursor").map(|c| c.to_str().unwrap().to_owned());
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(next_id, 700_000);
+    assert!(pages >= 7);
+
+    // JSON: small pages, then one larger than the byte limit of a page.
+    let p1 = a.get(&format!("{path}?limit=3")).await.ok(200);
+    assert_eq!(p1["rows"][2][0], "2");
+    let c = p1["next_cursor"].as_str().unwrap();
+    let p2 = a.get(&format!("{path}?limit=100000&cursor={c}")).await.ok(200);
+    assert_eq!(p2["rows"][0][0], "3");
+    let n = p2["row_count"].as_i64().unwrap();
+    let p3 = a.get(&format!("{path}?limit=1&cursor={}", p2["next_cursor"].as_str().unwrap())).await.ok(200);
+    assert_eq!(p3["rows"][0][0], (3 + n).to_string());
+
+    // Cursors are signed and belong to one query.
+    a.get(&format!("{path}?cursor=AAAA{}", &c[4..])).await.fails(400, "INVALID_REQUEST");
+    let other = a.query("SELECT 1").await["id"].as_str().unwrap().to_owned();
+    a.get(&format!("/v1/queries/{other}/results?cursor={c}")).await.fails(400, "INVALID_REQUEST");
+
+    // An empty result still has its columns.
+    let v = a.query("SELECT 1 AS x WHERE false").await;
+    assert_eq!((Api::rows_of(&v), &v["page"]["columns"][0]["name"]), (json!([]), &json!("x")));
+
+    s.set_limits(&a, json!({ "max_result_bytes": 1 << 20 })).await;
+    assert_eq!(a.error("SELECT md5(range::VARCHAR) FROM range(700000)").await, "RESULT_TOO_LARGE");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_and_timeout() {
+    let s = Stack::start(2).await;
+    let a = s.project("a").await;
+    s.set_limits(&a, json!({ "max_running": 1 })).await;
+
+    let running = a.submit(SLOW).await;
+    a.wait_state(&running, "RUNNING").await;
+    let queued = a.submit("SELECT 1").await;
+    let v = a.post(&format!("/v1/queries/{queued}/cancel"), json!({})).await.ok(200);
+    assert_eq!((&v["outcome"], &v["state"]), (&json!("cancelled"), &json!("CANCELLED")));
+    a.get(&format!("/v1/queries/{running}/results")).await.fails(409, "RESULT_NOT_READY");
+    a.delete(&format!("/v1/queries/{running}")).await.fails(409, "CONFLICT");
+
+    let t = Instant::now();
+    let v = a.post(&format!("/v1/queries/{running}/cancel"), json!({})).await.ok(202);
+    assert_eq!(v["outcome"], "stopping");
+    let v = a.wait_final(&running).await;
+    assert_eq!((&v["state"], &v["error"]["code"]), (&json!("CANCELLED"), &json!("QUERY_CANCELLED")));
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    let v = a.post(&format!("/v1/queries/{running}/cancel"), json!({})).await.ok(200);
+    assert_eq!((&v["outcome"], &v["state"]), (&json!("too_late"), &json!("CANCELLED")));
+    a.get(&format!("/v1/queries/{running}/results")).await.fails(409, "CONFLICT");
+
+    let t = Instant::now();
+    let v = a.post("/v1/queries", json!({ "sql": SLOW, "timeout_ms": 700, "wait_ms": 20000 })).await.ok(200);
+    assert_eq!((&v["state"], &v["error"]["code"]), (&json!("TIMED_OUT"), &json!("QUERY_TIMED_OUT")));
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+
+    // Time in the queue counts too.
+    let running = a.submit(SLOW).await;
+    a.wait_state(&running, "RUNNING").await;
+    let v = a.post("/v1/queries", json!({ "sql": "SELECT 1", "timeout_ms": 500, "wait_ms": 20000 })).await.ok(200);
+    assert_eq!((&v["state"], &v["started_at"]), (&json!("TIMED_OUT"), &Value::Null));
+    a.post(&format!("/v1/queries/{running}/cancel"), json!({})).await.ok(202);
+    a.wait_final(&running).await;
+    // The worker is still fine.
+    assert_eq!(a.rows("SELECT 1::INTEGER").await, json!([[1]]));
+}
+
+/// Definition of done: a query that never looks at interrupts ends within 5 seconds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_that_ignores_interrupts_is_killed() {
+    let s = Stack::start(1).await;
+    let a = s.project("a").await;
+    // One scalar call that works on a single huge string.
+    let stuck = "SELECT length(regexp_replace(repeat('ab', 150000000), '(a|b)', 'xy', 'g')) \
+                 + length(regexp_replace(repeat('ba', 150000000), '(a|b)', 'xy', 'g'))";
+    for cancel in [true, false] {
+        let body = if cancel { json!({ "sql": stuck }) } else { json!({ "sql": stuck, "timeout_ms": 1000 }) };
+        let id = a.post("/v1/queries", body).await.ok(202)["id"].as_str().unwrap().to_owned();
+        a.wait_state(&id, "RUNNING").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if cancel {
+            a.post(&format!("/v1/queries/{id}/cancel"), json!({})).await.ok(202);
+        }
+        let t = Instant::now();
+        let v = a.wait_final(&id).await;
+        assert_eq!(v["state"], if cancel { "CANCELLED" } else { "TIMED_OUT" }, "{v}");
+        assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
+    }
+    assert!(s.metrics().await.contains("aqs_worker_exits_total{reason=\"killed\"}"), "{}", s.metrics().await);
+    assert_eq!(a.rows("SELECT 1::INTEGER").await, json!([[1]]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idempotency() {
+    let s = Stack::start(1).await;
+    let a = s.project("a").await;
+    let send = |api: Api, key: &'static str, sql: &'static str| async move {
+        Api::finish(
+            api.request(Method::POST, "/v1/queries")
+                .header("idempotency-key", key)
+                .json(&json!({ "sql": sql, "wait_ms": 20000 })),
+        )
+        .await
+    };
+    let mut ids = vec![];
+    for r in futures(8, |_| send(a.clone(), "k1", "SELECT random() AS r")).await {
+        let v = r.ok(200);
+        ids.push((v["id"].clone(), v["page"]["rows"].clone()));
+    }
+    assert!(ids.iter().all(|i| *i == ids[0]), "{ids:?}");
+    send(a.clone(), "k1", "SELECT 2").await.fails(422, "IDEMPOTENCY_KEY_REUSED");
+    let v = send(a.clone(), "k2", "SELECT random() AS r").await.ok(200);
+    assert_ne!(v["id"], ids[0].0);
+    let n: Vec<i64> = s.sql("SELECT count(*) FROM queries").await;
+    assert_eq!(n, [2]);
+    // Keys are unique per project, but a replay never crosses API keys or projects.
+    let (w, _) = a.new_key("writer").await;
+    send(w, "k1", "SELECT random() AS r").await.fails(422, "IDEMPOTENCY_KEY_REUSED");
+    let b = s.project("b").await;
+    assert_ne!(send(b, "k1", "SELECT random() AS r").await.ok(200)["id"], ids[0].0);
+}
+
+async fn futures<T: Send + 'static, F: Future<Output = T> + Send + 'static>(
+    n: usize,
+    f: impl Fn(usize) -> F,
+) -> Vec<T> {
+    let tasks: Vec<_> = (0..n).map(|i| tokio::spawn(f(i))).collect();
+    let mut out = vec![];
+    for t in tasks {
+        out.push(t.await.unwrap());
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queue_limit_rate_limit_and_noisy_neighbour() {
+    let s = Stack::start(2).await;
+    let (noisy, quiet) = (s.project("noisy").await, s.project("quiet").await);
+    s.set_limits(&noisy, json!({ "max_running": 1, "max_queued": 3 })).await;
+
+    let first = noisy.submit(SLOW).await;
+    noisy.wait_state(&first, "RUNNING").await;
+    let mut all = vec![first];
+    for _ in 0..3 {
+        all.push(noisy.submit(SLOW).await);
+    }
+    let r = noisy.post("/v1/queries", json!({ "sql": "SELECT 1" })).await;
+    assert!(r.headers.contains_key("retry-after"));
+    assert_eq!(r.fails(429, "QUEUE_FULL")["error"]["retryable"], true);
+
+    // A full queue next door does not matter.
+    for _ in 0..5 {
+        let t = Instant::now();
+        assert_eq!(quiet.rows("SELECT 1::INTEGER").await, json!([[1]]));
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    }
+    for id in &all {
+        noisy.post(&format!("/v1/queries/{id}/cancel"), json!({})).await;
+    }
+    for id in &all {
+        assert_eq!(noisy.wait_final(id).await["state"], "CANCELLED");
+    }
+
+    s.set_limits(&quiet, json!({ "requests_per_second": 1, "request_burst": 5 })).await;
+    let mut limited = 0;
+    for _ in 0..12 {
+        let r = quiet.get("/v1/limits").await;
+        if r.status == 429 {
+            assert!(r.headers.contains_key("retry-after"));
+            r.fails(429, "RATE_LIMITED");
+            limited += 1;
+        }
+    }
+    assert!((5..=8).contains(&limited), "{limited}");
+    noisy.get("/v1/limits").await.ok(200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn results_expire() {
+    let s = Stack::with(1, &[("AQS_RESULTS__TTL_SECS", "2"), ("AQS_RESULTS__INLINE_BYTES", "1000")]).await;
+    let a = s.project("a").await;
+    let v = a.query("SELECT range, md5(range::VARCHAR) FROM range(5000)").await;
+    let path = format!("/v1/queries/{}/results", v["id"].as_str().unwrap());
+    a.get(&path).await.ok(200);
+    let keys: Vec<String> = s.sql("SELECT manifest_key FROM query_results").await;
+    assert!(keys[0].contains("/q/"), "{keys:?}");
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    a.get(&path).await.fails(410, "RESULT_EXPIRED");
+    let v = a.get(path.trim_end_matches("/results")).await.ok(200);
+    assert_eq!((&v["state"], &v["result"]["expired"]), (&json!("SUCCEEDED"), &json!(true)));
+    let left: Vec<i64> = s.sql("SELECT count(*) FROM object_deletions").await;
+    assert_eq!(left, [0], "objects are deleted");
+}
