@@ -65,6 +65,8 @@ impl Link {
     }
     pub fn cut(&self) {
         self.up.store(false, Ordering::SeqCst);
+        // Open connections notice within 20 ms; wait until all of them have.
+        std::thread::sleep(Duration::from_millis(100));
     }
     pub fn restore(&self) {
         self.up.store(true, Ordering::SeqCst);

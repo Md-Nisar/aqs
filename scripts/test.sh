@@ -13,4 +13,4 @@ for i in 1 2 3 4 5 6 7 8 9 10; do
   [ "$i" = 10 ] && exit 1
   sleep 1
 done
-exec cargo test --workspace --no-default-features "$@" -- --test-threads 2
+exec cargo test --workspace --no-default-features --no-fail-fast "$@" -- --test-threads 2
