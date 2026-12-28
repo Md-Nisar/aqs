@@ -258,6 +258,17 @@ impl Stack {
         self.server = Some(Process(child));
     }
 
+    /// Starts another server with superuser access to the database, and returns its output.
+    pub fn start_as_superuser(&self) -> std::process::Output {
+        Command::new("timeout")
+            .args(["20", env!("CARGO_BIN_EXE_aqs"), "server"])
+            .env_remove("AQS_HTTPFS_EXTENSION")
+            .envs(self.envs.clone())
+            .env("AQS_DATABASE__URL", &self.admin_db)
+            .output()
+            .unwrap()
+    }
+
     pub fn add_worker(&mut self) {
         let n = self.workers.len();
         let child = Command::new(env!("CARGO_BIN_EXE_aqs"))

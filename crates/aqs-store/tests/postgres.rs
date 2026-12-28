@@ -387,3 +387,29 @@ fn database_matches_the_state_model() {
         })
         .unwrap();
 }
+
+#[tokio::test]
+async fn unsafe_roles_and_unknown_schemas_are_refused() {
+    let db = database().await;
+    let mut tx = db.begin(Scope::System).await.unwrap();
+    let name: String = sqlx::query_scalar("SELECT current_database()::text").fetch_one(&mut *tx).await.unwrap();
+    drop(tx);
+    let base = std::env::var("AQS_TEST_PG").unwrap_or("postgres://postgres@127.0.0.1:55432".into());
+    let mut admin = PgConnection::connect(&format!("{base}/{name}")).await.unwrap();
+    // Not a superuser, but row-level security does not apply to it either.
+    let _ = admin.execute("CREATE ROLE aqs_bypass LOGIN BYPASSRLS PASSWORD 'test'").await;
+    let host = base.rsplit('@').next().unwrap();
+    for url in [format!("{base}/{name}"), format!("postgres://aqs_bypass:test@{host}/{name}")] {
+        let unsafe_db = Db::connect(&url, 1).await.unwrap();
+        assert_eq!(code(unsafe_db.check_role().await), ErrorCode::InvalidRequest, "{url}");
+    }
+
+    admin
+        .execute(
+            "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+             VALUES (9999, 'from a newer build', true, '', 0)",
+        )
+        .await
+        .unwrap();
+    assert_eq!(code(db.check_schema().await), ErrorCode::InvalidRequest);
+}

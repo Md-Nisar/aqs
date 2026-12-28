@@ -61,10 +61,11 @@ async fn generation(cfg: &WorkerConfig) -> anyhow::Result<()> {
 
     let oom_before = oom_kills();
     // No inherited environment: the engine has no secrets to find.
-    let mut child = Command::new("/proc/self/exe")
-        .arg("worker-engine")
-        .arg(serde_json::to_string(&engine_cfg)?)
-        .env_clear()
+    let mut command = Command::new("/proc/self/exe");
+    command.arg("worker-engine").arg(serde_json::to_string(&engine_cfg)?).env_clear();
+    #[cfg(coverage)] // only in builds by scripts/coverage.sh
+    command.envs(std::env::var_os("LLVM_PROFILE_FILE").map(|f| ("LLVM_PROFILE_FILE", f)));
+    let mut child = command
         .stdin(Stdio::from(OwnedFd::from(data)))
         .stdout(Stdio::null())
         .kill_on_drop(true)

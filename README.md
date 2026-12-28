@@ -80,6 +80,7 @@ Linux x86-64, Rust 1.100, Docker.
 ```sh
 scripts/dev-deps.sh     # official libduckdb and httpfs into .dev/, checked by hash
 scripts/test.sh         # starts PostgreSQL and object storage, runs every test
+scripts/coverage.sh     # the same tests, with a coverage report
 . .dev/env              # for cargo in your shell; add --no-default-features to skip compiling DuckDB
 ```
 

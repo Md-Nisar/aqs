@@ -26,6 +26,25 @@ jobs:
       - run: . .dev/env && cargo clippy --workspace --all-targets --no-default-features -- -D warnings
       - run: scripts/test.sh
 
+  # A report, not a gate: see the summary page of the run.
+  coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.100 --profile minimal --component llvm-tools && rustup default 1.100
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target/coverage/build"
+      - run: scripts/dev-deps.sh
+      - run: scripts/coverage.sh > coverage.md
+      - run: cat coverage.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: target/coverage/html
+          retention-days: 14
+
   # The shipped image: DuckDB compiled from source, real cgroup limits, real networks.
   image:
     runs-on: ubuntu-24.04

@@ -372,3 +372,122 @@ async fn wide_results_use_few_segments() {
     let segments = s.sql::<i32>("SELECT segment_count FROM query_results").await;
     assert!((2..=4).contains(&segments[0]), "32 MB in {segments:?} segments");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_key_gets_nothing_from_the_queue() {
+    let s = Stack::start(1).await;
+    let a = s.project("a").await;
+    a.dataset("t", "a.parquet", parquet("a", 0, 10)).await;
+    s.set_limits(&a, json!({ "max_running": 1 })).await;
+    let (writer, key) = a.new_key("writer").await;
+    let slow = a.submit(SLOW).await;
+    a.wait_state(&slow, "RUNNING").await;
+    let waiting = writer.submit("SELECT 1").await;
+    a.delete(&format!("/v1/keys/{key}")).await.ok(204);
+    a.post(&format!("/v1/queries/{slow}/cancel"), json!({})).await.ok(202);
+    let v = a.wait_final(&waiting).await;
+    assert_eq!((&v["state"], &v["error"]["code"]), (&json!("FAILED"), &json!("PERMISSION_DENIED")), "{v}");
+    assert_eq!((&v["attempt"], &v["result"]), (&json!(0), &Value::Null), "it never ran: {v}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_that_reads_too_many_files_is_told_so() {
+    let s = Stack::with(1, &[("AQS_EXECUTION__MAX_FILES_PER_BINDING", "2")]).await;
+    let a = s.project("a").await;
+    a.dataset("t", "0.parquet", parquet("a", 0, 10)).await;
+    a.upload("t", "1.parquet", parquet("a", 10, 10)).await.ok(201);
+    a.commit("t", "append").await;
+    assert_eq!(a.rows("SELECT count(*)::INTEGER FROM t").await, json!([[20]]));
+    a.upload("t", "2.parquet", parquet("a", 20, 10)).await.ok(201);
+    a.commit("t", "append").await;
+    let v = a.query("SELECT count(*) FROM t").await;
+    assert_eq!((&v["state"], &v["error"]["code"]), (&json!("FAILED"), &json!("INVALID_REQUEST")), "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("3 files, more than the limit of 2"), "{v}");
+}
+
+/// Every type a result can have: its published name and its form in JSON.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_column_type_has_a_name_and_a_form() {
+    let s = Stack::start(1).await;
+    let a = s.project("a").await;
+    let types = [
+        ("(-1)::TINYINT", "TINYINT", json!(-1)),
+        ("(-2)::SMALLINT", "SMALLINT", json!(-2)),
+        ("255::UTINYINT", "UTINYINT", json!(255)),
+        ("65535::USMALLINT", "USMALLINT", json!(65535)),
+        ("4294967295::UINTEGER", "UINTEGER", json!(4294967295u32)),
+        ("18446744073709551615::UBIGINT", "UBIGINT", json!("18446744073709551615")),
+        ("0.5::FLOAT", "FLOAT", json!(0.5)),
+        ("'\\x00\\xFF'::BLOB", "BLOB", json!("00ff")),
+        ("TIME '03:04:05.123456'", "TIME", json!("03:04:05.123456")),
+        ("'2026-01-02 03:04:05'::TIMESTAMP_S", "TIMESTAMP_S", json!("2026-01-02T03:04:05")),
+        ("'2026-01-02 03:04:05.123'::TIMESTAMP_MS", "TIMESTAMP_MS", json!("2026-01-02T03:04:05.123")),
+        ("'2026-01-02 03:04:05.123456789'::TIMESTAMP_NS", "TIMESTAMP_NS", json!("2026-01-02T03:04:05.123456789")),
+        ("'2026-01-02 03:04:05+02'::TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE", json!("2026-01-02T01:04:05Z")),
+        ("INTERVAL '14 months 3 days 4 seconds'", "INTERVAL", json!("14 mons 3 days 4.000000000 secs")),
+        ("MAP {'k': 7::BIGINT}", "MAP(VARCHAR, BIGINT)", json!({ "k": "7" })),
+        ("[1, 2]::INTEGER[2]", "INTEGER[2]", json!([1, 2])),
+        ("[1.5::DECIMAL(4,1)]", "DECIMAL(4,1)[]", json!(["1.5"])),
+        ("'b'::ENUM('a', 'b')", "VARCHAR", json!("b")),
+        ("'8c2b3f0e-1111-4222-8333-444455556666'::UUID", "VARCHAR", json!("8c2b3f0e-1111-4222-8333-444455556666")),
+        ("NULL::BLOB", "BLOB", Value::Null),
+    ];
+    let mut wrong = vec![];
+    for (sql, name, value) in types {
+        let v = a.query(&format!("SELECT {sql} AS c")).await;
+        let page = &v["page"];
+        if page["columns"][0]["type"] != name || page["rows"][0][0] != value {
+            wrong.push(format!("{sql}: {} {} {}", page["columns"], page["rows"], v["error"]));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Pages end at the row limit or, for JSON, at the byte limit. Both continue exactly there.
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_cut_short_continue_where_they_ended() {
+    let s = Stack::with(1, &[("AQS_RESULTS__PAGE_BYTES", "2000"), ("AQS_RESULTS__SEGMENT_BYTES", "100000")]).await;
+    let a = s.project("a").await;
+    for rows in [500u64, 30_000] {
+        let v = a.query(&format!("SELECT range::INTEGER AS id, repeat('x', 50) AS x FROM range({rows})")).await;
+        let path = format!("/v1/queries/{}/results", v["id"].as_str().unwrap());
+        // Only the start of the large one: what matters there is that it has segments.
+        let want = rows.min(3000);
+
+        let (mut query, mut next, mut pages) = ("?limit=1000".to_owned(), 0, 0);
+        while next < want {
+            let page = a.get(&format!("{path}{query}")).await.ok(200);
+            for r in page["rows"].as_array().unwrap() {
+                assert_eq!(r[0], next);
+                next += 1;
+            }
+            assert!(page["row_count"].as_u64().unwrap() < 50, "the byte limit ends the page");
+            pages += 1;
+            match page["next_cursor"].as_str() {
+                Some(c) => query = format!("?limit=1000&cursor={c}"),
+                None => assert_eq!(next, rows),
+            }
+        }
+        assert!(pages > 10);
+
+        let (mut query, mut next) = ("?limit=70".to_owned(), 0);
+        while next < want {
+            let r = a.request(Method::GET, &format!("{path}{query}"));
+            let r = Api::finish(r.header("accept", "application/vnd.apache.arrow.stream")).await;
+            assert_eq!(r.status, 200);
+            let start = next;
+            for b in StreamReader::try_new(r.body.as_slice(), None).unwrap() {
+                let b = b.unwrap();
+                for id in arrow::array::cast::as_primitive_array::<arrow::datatypes::Int32Type>(b.column(0)).values() {
+                    assert_eq!(*id as u64, next);
+                    next += 1;
+                }
+            }
+            assert!(next > start && next - start <= 70);
+            match r.headers.get("aqs-next-cursor") {
+                Some(c) => query = format!("?limit=70&cursor={}", c.to_str().unwrap()),
+                None => assert_eq!(next, rows),
+            }
+        }
+    }
+}

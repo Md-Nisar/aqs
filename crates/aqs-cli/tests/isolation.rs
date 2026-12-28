@@ -169,3 +169,14 @@ async fn roles_and_grants() {
     admin.delete(&format!("/v1/keys/{reader_id}")).await.ok(204);
     renewed.get("/v1/datasets").await.fails(401, "UNAUTHENTICATED");
 }
+
+/// Row-level security does not apply to superusers, so the server must not run as one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_refuses_a_superuser() {
+    let mut s = Stack::start(0).await;
+    s.server.take().unwrap().crash();
+    let out = s.start_as_superuser();
+    let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("disables project isolation"), "{text}");
+}
