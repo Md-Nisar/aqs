@@ -111,7 +111,7 @@ Past one client per worker, more clients only wait longer. The data is small and
 
 ## Soak test
 
-`scripts/soak_test.py` runs the Compose deployment under mixed load for hours, checks every answer, and compares memory, open files and storage between the second and the last quarter of the run. `--chaos-minutes` also kills, freezes and restarts services.
+`scripts/soak_test.py` runs the Compose deployment under mixed load for hours, checks every answer, looks for stored objects that the database has forgotten, and compares memory, open files and storage between the second and the last quarter of the run. `--chaos-minutes` also kills, freezes and restarts services.
 
 Six hours without injected failures, on 28 December 2026: 4 clients, 3 workers of 768 MB, 4 cores. All 192,330 steps were right, the logs had no errors, no query was stuck and no deletion was late.
 
@@ -124,4 +124,6 @@ Six hours without injected failures, on 28 December 2026: 4 clients, 3 workers o
 | Stored objects | 1,993 MB | 1,922 MB |
 | Database | 133 MB | 298 MB |
 
-The database grows with the history of queries, here by about 55 MB an hour at 31,000 queries an hour.
+The database grows with the history of queries, here by about 55 MB an hour at 31,000 queries an hour. This run did not look for forgotten objects yet.
+
+One hour with a failure every 3 minutes, on the same day and setup: the server and the workers killed, PostgreSQL and the store frozen for up to 20 seconds and restarted, 19 failures in all. Of 30,718 steps, 33 failed, all during a failure or in the 45 seconds after it. No answer was wrong, no query was stuck, no deletion was late, and the database knew all 400 stored objects at the end.
