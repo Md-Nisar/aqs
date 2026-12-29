@@ -243,7 +243,7 @@ pub async fn submit(
         Some(v) => Some(
             v.to_str()
                 .ok()
-                .filter(|k| !k.is_empty() && k.len() <= 128)
+                .filter(|k| !k.is_empty() && k.len() <= 128 && k.bytes().all(|b| b.is_ascii_graphic()))
                 .ok_or_else(|| AqsError::invalid("Idempotency-Key must be 1 to 128 visible ASCII characters"))?,
         ),
     };

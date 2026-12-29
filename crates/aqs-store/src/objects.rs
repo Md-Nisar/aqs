@@ -146,7 +146,7 @@ impl Objects {
     pub async fn delete(&self, key: &str) -> StoreResult<()> {
         if key.ends_with('/') {
             let list = self.store.list(Some(&Path::from(key))).map_ok(|m| m.location).boxed();
-            self.store.delete_stream(list).try_collect::<Vec<_>>().await?;
+            self.store.delete_stream(list).try_for_each(|_| std::future::ready(Ok(()))).await?;
             return Ok(());
         }
         match self.store.delete(&Path::from(key)).await {

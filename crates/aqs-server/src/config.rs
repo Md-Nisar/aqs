@@ -94,7 +94,7 @@ pub struct RetentionConfig {
 
 impl RetentionConfig {
     pub fn write_grace(&self) -> time::Duration {
-        time::Duration::seconds(self.write_grace_secs as i64)
+        time::Duration::seconds(i64::try_from(self.write_grace_secs).unwrap_or(i64::MAX))
     }
 }
 

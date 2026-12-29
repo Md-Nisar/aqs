@@ -122,7 +122,10 @@ async fn run(command: Command) -> anyhow::Result<()> {
             Ok(())
         }
         Command::CreateBucket => {
-            let env = config::Environment::with_prefix("AQS_STORAGE").prefix_separator("__").try_parsing(true);
+            let env = config::Environment::with_prefix("AQS_STORAGE")
+                .prefix_separator("__")
+                .try_parsing(true)
+                .ignore_empty(true);
             let cfg = config::Config::builder().add_source(env).build()?.try_deserialize()?;
             Objects::new(&cfg)?.create_bucket().await?;
             Ok(())

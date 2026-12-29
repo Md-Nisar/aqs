@@ -17,7 +17,7 @@ use axum::{
 use metrics::{counter, histogram};
 use serde::Serialize;
 use std::{net::SocketAddr, time::Instant};
-use tower_http::trace::TraceLayer;
+use tracing::Instrument;
 use utoipa::{
     Modify, OpenApi, ToSchema,
     openapi::security::{Http, HttpAuthScheme, SecurityScheme},
@@ -236,7 +236,8 @@ async fn observe(State(app): State<App>, mut req: Request, next: Next) -> Respon
         .filter(|v| v.len() <= 64 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
         .map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
     req.extensions_mut().insert(RequestInfo { id: id.clone(), addr });
-    let mut res = next.run(req).await;
+    let span = tracing::info_span!("http_request", request_id = %id, %method, %route);
+    let mut res = next.run(req).instrument(span).await;
     if let Ok(v) = HeaderValue::from_str(&id) {
         res.headers_mut().insert("x-request-id", v);
     }
@@ -323,13 +324,11 @@ pub fn router(app: App) -> Router {
         .route("/healthz", axum::routing::get(|| async { "ok" }))
         .fallback(|| async { ApiError(AqsError::not_found("route")) })
         .method_not_allowed_fallback(|| async {
-            (
-                StatusCode::METHOD_NOT_ALLOWED,
-                ApiError(AqsError::invalid("method not allowed")).into_response().into_body(),
-            )
+            let mut res = ApiError(AqsError::invalid("method not allowed")).into_response();
+            *res.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
+            res
         })
         .layer(middleware::from_fn_with_state(app.clone(), observe))
-        .layer(TraceLayer::new_for_http())
         .with_state(app)
 }
 
