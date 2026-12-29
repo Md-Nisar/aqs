@@ -56,6 +56,16 @@ impl ParquetSink {
     }
 }
 
+fn check_output_size(bytes: u64, max_bytes: u64) -> Result<(), AqsError> {
+    if bytes > max_bytes {
+        return Err(AqsError::new(
+            ErrorCode::PayloadTooLarge,
+            format!("the converted Parquet file exceeds the limit of {max_bytes} bytes"),
+        ));
+    }
+    Ok(())
+}
+
 impl BatchSink for ParquetSink {
     async fn batch(&mut self, batch: RecordBatch) -> Result<(), AqsError> {
         if let Some(out) = self.out.take() {
@@ -67,14 +77,12 @@ impl BatchSink for ParquetSink {
         }
         let writer = self.writer.as_mut().expect("just created");
         writer.write(&batch).await.map_err(write_error)?;
-        if writer.bytes_written() as u64 > self.max_bytes {
-            return Err(AqsError::new(
-                ErrorCode::PayloadTooLarge,
-                format!("the converted Parquet file exceeds the limit of {} bytes", self.max_bytes),
-            ));
-        }
-        if writer.memory_size() > ROW_GROUP_BYTES {
+        check_output_size(writer.bytes_written() as u64, self.max_bytes)?;
+        let near_limit = writer.memory_size() > 0
+            && (writer.bytes_written() as u64).saturating_add(writer.memory_size() as u64) > self.max_bytes;
+        if writer.memory_size() > ROW_GROUP_BYTES || near_limit {
             writer.flush().await.map_err(write_error)?;
+            check_output_size(writer.bytes_written() as u64, self.max_bytes)?;
         }
         Ok(())
     }
@@ -108,7 +116,9 @@ pub async fn run(app: &App, job: IngestJob, slot: Slot) {
         Err(e) => fail(app, &job, &e).await,
     }
     // Nothing is left to abandon after a success.
-    if let Err(e) = app.db.abandon_objects(&converted, app.cfg.retention.write_grace()).await {
+    if !converted.is_empty()
+        && let Err(e) = app.db.abandon_objects(&converted, app.cfg.retention.write_grace()).await
+    {
         tracing::warn!(error = %e, version = %job.version.id, "converted files stay until their planned deletion");
     }
     app.usage(Usage {
@@ -216,7 +226,9 @@ async fn register(
             return Err(AqsError::new(ErrorCode::InvalidData, format!("{name}: the file has no rows")));
         };
         writer.finish().await.map_err(write_error)?;
-        sizes[i] = (writer.bytes_written() as i64, None);
+        let written = writer.bytes_written() as u64;
+        check_output_size(written, max_output).map_err(|e| AqsError::new(e.code, format!("{name}: {}", e.message)))?;
+        sizes[i] = (i64::try_from(written).unwrap_or(i64::MAX), None);
     }
 
     let msg = ToEngine::InspectParquet { job_id: Uuid::new_v4(), files: named };
@@ -233,8 +245,8 @@ async fn register(
             filename: job.version.uploads[i].filename.clone(),
             size_bytes: sizes[i].0,
             etag: sizes[i].1.clone(),
-            row_count: infos[i].rows as i64,
-            row_groups: infos[i].row_groups as i64,
+            row_count: i64::try_from(infos[i].rows).unwrap_or(i64::MAX),
+            row_groups: i64::try_from(infos[i].row_groups).unwrap_or(i64::MAX),
         });
     }
     Ok(FinishedVersion {
@@ -295,5 +307,11 @@ mod tests {
         assert_eq!(layout_warnings(&vec![file(1000, 10, 1); 11]).len(), 1);
         assert_eq!(layout_warnings(&[file(20_000_000_000, 10_000, 5)]).len(), 2);
         assert_eq!(layout_warnings(&[file(1_000_000, 5_000_000, 1)]).len(), 1);
+    }
+
+    #[test]
+    fn output_size_limit_is_enforced() {
+        assert!(check_output_size(100, 100).is_ok());
+        assert_eq!(check_output_size(101, 100).unwrap_err().code, ErrorCode::PayloadTooLarge);
     }
 }
