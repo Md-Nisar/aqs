@@ -26,6 +26,7 @@ pub enum Role {
 }
 
 impl Role {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Role::OrgAdmin => "org_admin",
@@ -34,6 +35,7 @@ impl Role {
             Role::Reader => "reader",
         }
     }
+    #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         [Role::OrgAdmin, Role::Admin, Role::Writer, Role::Reader].into_iter().find(|r| r.as_str() == s)
     }
@@ -47,6 +49,7 @@ pub enum Permission {
 }
 
 impl Permission {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Permission::Read => "read",
@@ -83,6 +86,7 @@ const MAX_ENGINE_MESSAGE: usize = 4000;
 /// Removes URLs from an engine message. Worker file locations are presigned, so a
 /// URL in an error message would hand out a temporary credential. Queries can produce
 /// messages of any size, so they are also cut.
+#[must_use]
 pub fn redact_urls(message: &str) -> String {
     let (message, cut) = match message.char_indices().map(|(i, _)| i).find(|i| *i >= MAX_ENGINE_MESSAGE) {
         Some(end) => (&message[..end], true),
@@ -90,7 +94,7 @@ pub fn redact_urls(message: &str) -> String {
     };
     let mut out = String::with_capacity(message.len());
     let mut rest = message;
-    while let Some(pos) = ["http://", "https://", "s3://"].iter().filter_map(|p| rest.find(p)).min() {
+    while let Some(pos) = find_url_scheme(rest) {
         out.push_str(&rest[..pos]);
         out.push_str("<dataset file>");
         let tail = &rest[pos..];
@@ -103,6 +107,16 @@ pub fn redact_urls(message: &str) -> String {
         out.push_str("...");
     }
     out
+}
+
+fn find_url_scheme(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    (0..bytes.len()).find(|&i| {
+        s.is_char_boundary(i)
+            && ["http://", "https://", "s3://"]
+                .iter()
+                .any(|p| bytes[i..].len() >= p.len() && bytes[i..i + p.len()].eq_ignore_ascii_case(p.as_bytes()))
+    })
 }
 
 #[cfg(test)]
@@ -123,6 +137,8 @@ mod tests {
     fn urls_are_redacted() {
         let m = r#"IO Error on "http://s3/a?X-Amz-Signature=abc", then https://x/y?z=1 failed"#;
         assert_eq!(redact_urls(m), r#"IO Error on "<dataset file>", then <dataset file> failed"#);
+        let upper = "GET HTTPS://s3/a?sig=secret and S3://bucket/key and Http://x/y";
+        assert_eq!(redact_urls(upper), "GET <dataset file> and <dataset file> and <dataset file>");
         assert_eq!(redact_urls("no url"), "no url");
         assert!(redact_urls(&"é s3://a ".repeat(1_000_000)).len() < 20_000);
     }
