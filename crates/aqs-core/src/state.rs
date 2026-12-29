@@ -20,6 +20,7 @@ use QueryState::*;
 impl QueryState {
     pub const ALL: [QueryState; 7] = [Queued, Running, Finalizing, Succeeded, Failed, Cancelled, TimedOut];
 
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Queued => "QUEUED",
@@ -32,16 +33,19 @@ impl QueryState {
         }
     }
 
+    #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|x| x.as_str() == s)
     }
 
+    #[must_use]
     pub fn is_final(self) -> bool {
         matches!(self, Succeeded | Failed | Cancelled | TimedOut)
     }
 
     /// `Queued -> Failed` covers failures before a worker is assigned, for example
     /// when the bind to a worker fails.
+    #[must_use]
     pub fn can_become(self, next: QueryState) -> bool {
         match self {
             Queued => matches!(next, Running | Cancelled | TimedOut | Failed),
@@ -52,6 +56,7 @@ impl QueryState {
     }
 
     /// States from which `self` can be reached.
+    #[must_use]
     pub fn sources(self) -> Vec<QueryState> {
         Self::ALL.into_iter().filter(|s| s.can_become(self)).collect()
     }
