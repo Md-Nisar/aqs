@@ -1,7 +1,7 @@
 //! Moves jobs from the queue to workers, and queries through their states.
 
 use crate::{
-    app::{App, Job, Live, retry},
+    app::{App, Job, Live, lock_unpoisoned, retry},
     pool::{BindFiles, Binding, Lease, Slot},
     results::{ResultSink, columns},
     stream,
@@ -45,13 +45,13 @@ pub fn enqueue_query(app: &App, project: Uuid, id: Uuid, deadline: OffsetDateTim
 /// Starts waiting jobs until `stop`. What is still queued then resumes at the next start.
 pub async fn dispatch_loop(app: App, stop: CancellationToken) {
     while !stop.is_cancelled() {
-        let expired = app.queue.lock().unwrap().expired(Instant::now());
+        let expired = lock_unpoisoned(&app.queue).expired(Instant::now());
         for job in expired {
             let app = app.clone();
             app.clone().tasks.spawn(async move { expire(&app, job).await });
         }
         while let Some(slot) = app.pool.reserve() {
-            let Some((project, job)) = app.queue.lock().unwrap().next() else { break };
+            let Some((project, job)) = lock_unpoisoned(&app.queue).next() else { break };
             app.queue_gauge();
             let task = app.clone();
             let id = job.id();
@@ -69,11 +69,11 @@ pub async fn dispatch_loop(app: App, stop: CancellationToken) {
                 }
                 // After a panic too: the reconciler only repairs jobs that nobody works on.
                 task.ended(id);
-                task.queue.lock().unwrap().finish(project);
+                lock_unpoisoned(&task.queue).finish(project);
                 task.queue_changed.notify_one();
             });
         }
-        let deadline = app.queue.lock().unwrap().next_deadline();
+        let deadline = lock_unpoisoned(&app.queue).next_deadline();
         let tick = Instant::now() + Duration::from_millis(250);
         tokio::select! {
             () = stop.cancelled() => {}

@@ -63,7 +63,13 @@ pub fn check(conn: &Connection, sql: &str, granted: &BTreeSet<String>) -> Result
         .query_row("SELECT json_serialize_sql(?)", [sql], |r| r.get(0))
         .map_err(|e| AqsError::new(ErrorCode::SqlError, format!("the SQL could not be parsed: {e}")))?;
     // Default recursion limit of serde_json (128) also bounds the walk below.
-    let tree: Value = serde_json::from_str(&text).or_else(|_| refuse("the query is nested too deeply"))?;
+    let tree: Value = serde_json::from_str(&text).or_else(|e| {
+        if e.to_string().contains("recursion limit") {
+            refuse("the query is nested too deeply")
+        } else {
+            Err(AqsError::new(ErrorCode::SqlError, "the SQL syntax tree could not be read"))
+        }
+    })?;
     if tree["error"].as_bool() != Some(false) {
         let message = tree["error_message"].as_str().unwrap_or("invalid SQL");
         return if tree["error_type"] == "not implemented" {
@@ -125,9 +131,8 @@ impl Walk<'_> {
                     match kind {
                         "BASE_TABLE" => return self.table(v, scope),
                         "TABLE_FUNCTION" => {
-                            let f = &v["function"];
-                            self.function(f, "table")?;
-                            return self.visit(&f["arguments"], scope);
+                            self.function(&v["function"], "table")?;
+                            return map.values().try_for_each(|x| self.visit(x, scope));
                         }
                         k if TABLE_REFS.contains(&k) || OTHER_TYPES.contains(&k) => {}
                         k => return refuse(format!("this kind of query is not allowed: {k}")),
@@ -169,17 +174,21 @@ impl Walk<'_> {
 
     fn function(&self, f: &Value, kind: &str) -> Result<(), AqsError> {
         let name = f["function_name"].as_str().unwrap_or_default().to_ascii_lowercase();
-        let qualified = f["qualified_name"]["path"]
+        let path: Vec<String> = f["qualified_name"]["path"]
             .as_array()
-            .and_then(|p| p.last())
-            .and_then(Value::as_str)
-            .map(str::to_ascii_lowercase);
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_ascii_lowercase)
+            .collect();
         let allowed = |n: &str| ALLOWED.contains(&(kind, n));
-        if allowed(&name) && qualified.as_deref().is_none_or(allowed) {
-            Ok(())
-        } else {
-            refuse(format!("function {name}() is not allowed"))
-        }
+        let path_ok = match path.as_slice() {
+            [] => true,
+            [n] => allowed(n),
+            [schema, n] if schema == "main" => allowed(n),
+            _ => false,
+        };
+        if allowed(&name) && path_ok { Ok(()) } else { refuse(format!("function {name}() is not allowed")) }
     }
 
     fn table(&mut self, t: &Value, scope: &Scope) -> Result<(), AqsError> {

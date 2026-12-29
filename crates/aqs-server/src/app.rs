@@ -50,6 +50,33 @@ pub struct Gate {
     projects: Mutex<HashMap<Uuid, Arc<Semaphore>>>,
 }
 
+pub(crate) fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// An admitted place in a project's queue. Dropping it without calling [`enqueue`](Self::enqueue)
+/// releases the reservation automatically, even on error or panic.
+pub struct QueueReservation {
+    app: App,
+    project: Uuid,
+    active: bool,
+}
+
+impl QueueReservation {
+    pub fn enqueue(mut self, id: Uuid, deadline: Instant, job: Job) -> Live {
+        self.active = false;
+        self.app.enqueue(self.project, id, deadline, job)
+    }
+}
+
+impl Drop for QueueReservation {
+    fn drop(&mut self) {
+        if self.active {
+            lock_unpoisoned(&self.app.queue).unreserve(self.project);
+        }
+    }
+}
+
 /// A place behind a [`Gate`], until it is dropped.
 pub struct Pass(#[allow(dead_code)] OwnedSemaphorePermit, #[allow(dead_code)] OwnedSemaphorePermit);
 
@@ -61,7 +88,7 @@ impl Gate {
     /// Waits a moment for a place, so that clients can send a set of small files at once.
     pub async fn enter(&self, project: Uuid) -> Result<Pass, AqsError> {
         let own = {
-            let mut p = self.projects.lock().unwrap();
+            let mut p = lock_unpoisoned(&self.projects);
             p.entry(project).or_insert_with(|| Arc::new(Semaphore::new(self.per_project))).clone()
         };
         let places = async {
@@ -171,7 +198,7 @@ impl AppState {
         l.validate()?;
         self.db.set_limits(project, l).await?;
         self.limits.invalidate(&project).await;
-        self.queue.lock().unwrap().set_limits(project, l);
+        lock_unpoisoned(&self.queue).set_limits(project, l);
         self.queue_changed.notify_one();
         Ok(())
     }
@@ -181,7 +208,7 @@ impl AppState {
         let l = self.limits(project).await?;
         let key = (l.requests_per_second, l.request_burst);
         let limiter = {
-            let mut rates = self.rates.lock().unwrap();
+            let mut rates = lock_unpoisoned(&self.rates);
             let entry = rates.entry(project).or_insert_with(|| (0, 0, new_limiter(1, 1)));
             if (entry.0, entry.1) != key {
                 *entry = (key.0, key.1, new_limiter(key.0, key.1));
@@ -195,13 +222,13 @@ impl AppState {
     }
 
     pub fn queue_gauge(&self) {
-        gauge!("aqs_queue_depth").set(self.queue.lock().unwrap().waiting() as f64);
+        gauge!("aqs_queue_depth").set(lock_unpoisoned(&self.queue).waiting() as f64);
     }
 
-    /// Admits a job or answers 429. Pairs with `enqueue` or `queue.unreserve`.
-    pub fn admit(&self, project: Uuid, l: &ProjectLimits) -> Result<(), AqsError> {
-        if self.queue.lock().unwrap().reserve(project, l) {
-            return Ok(());
+    /// Admits a job or answers 429. Returning a [`QueueReservation`] guarantees release on drop.
+    pub fn admit(self: &App, project: Uuid, l: &ProjectLimits) -> Result<QueueReservation, AqsError> {
+        if lock_unpoisoned(&self.queue).reserve(project, l) {
+            return Ok(QueueReservation { app: self.clone(), project, active: true });
         }
         counter!("aqs_queue_rejections_total").increment(1);
         Err(AqsError::new(ErrorCode::QueueFull, "the project's queue is full").retry_after(2))
@@ -209,15 +236,15 @@ impl AppState {
 
     pub fn enqueue(&self, project: Uuid, id: Uuid, deadline: Instant, job: Job) -> Live {
         let live = Live::default();
-        self.live.lock().unwrap().insert(id, live.clone());
-        self.queue.lock().unwrap().push(project, id, deadline, job);
+        lock_unpoisoned(&self.live).insert(id, live.clone());
+        lock_unpoisoned(&self.queue).push(project, id, deadline, job);
         self.queue_changed.notify_one();
         self.queue_gauge();
         live
     }
 
     pub fn live(&self, id: Uuid) -> Option<Live> {
-        self.live.lock().unwrap().get(&id).cloned()
+        lock_unpoisoned(&self.live).get(&id).cloned()
     }
 
     /// Whether PostgreSQL and object storage answer. Without a limit of its own, the storage
@@ -229,11 +256,11 @@ impl AppState {
     }
 
     pub fn live_ids(&self) -> HashSet<Uuid> {
-        self.live.lock().unwrap().keys().copied().collect()
+        lock_unpoisoned(&self.live).keys().copied().collect()
     }
 
     pub fn ended(&self, id: Uuid) {
-        if let Some(l) = self.live.lock().unwrap().remove(&id) {
+        if let Some(l) = lock_unpoisoned(&self.live).remove(&id) {
             l.finished.cancel();
         }
     }

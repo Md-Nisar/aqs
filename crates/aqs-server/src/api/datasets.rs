@@ -1,8 +1,5 @@
 use super::{ApiResult, Body, Caller, ErrorBody, Path, audited};
-use crate::{
-    app::App,
-    ingest::{self, IngestJob},
-};
+use crate::{app::App, ingest::IngestJob};
 use aqs_core::{AqsError, ColumnInfo, Permission, Role, id::new_id, validate_dataset_name};
 use aqs_store::datasets::{Dataset, Grant, Upload, Version};
 use axum::{
@@ -298,16 +295,17 @@ pub async fn commit(
         let detail = json!({ "mode": if append { "append" } else { "replace" } });
         async move {
             audited(&app, &caller, "dataset.commit", name, detail, async {
-                app.admit(project, &limits)?;
-                let begin = async {
-                    let prefix = app.db.dataset_prefix(project, d.id).await?;
-                    Ok::<_, AqsError>((prefix, app.db.begin_version(&caller.principal, d.id, append).await?))
-                };
-                let (dataset_prefix, version) =
-                    begin.await.inspect_err(|_| app.queue.lock().unwrap().unreserve(project))?;
+                let reservation = app.admit(project, &limits)?;
+                let dataset_prefix = app.db.dataset_prefix(project, d.id).await?;
+                let version = app.db.begin_version(&caller.principal, d.id, append).await?;
                 let deadline = Instant::now() + Duration::from_secs(app.cfg.execution.ingest_timeout_secs);
                 let number = version.version;
-                Ok((number, ingest::enqueue(&app, IngestJob { project, dataset_prefix, version, deadline })))
+                let live = reservation.enqueue(
+                    version.id,
+                    deadline,
+                    crate::app::Job::Ingest(IngestJob { project, dataset_prefix, version, deadline }),
+                );
+                Ok((number, live))
             })
             .await
         }

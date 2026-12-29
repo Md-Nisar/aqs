@@ -33,7 +33,7 @@ pub async fn recover(app: &App) -> anyhow::Result<()> {
                 e.insert(l)
             }
         };
-        app.queue.lock().unwrap().reserve(q.project_id, limits);
+        crate::app::lock_unpoisoned(&app.queue).reserve(q.project_id, limits);
         enqueue_query(app, q.project_id, q.id, q.deadline);
         resumed += 1;
     }

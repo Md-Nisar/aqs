@@ -71,12 +71,13 @@ const TAG: usize = 16;
 
 impl Secrets {
     pub fn new(master_hex: &str) -> anyhow::Result<Self> {
-        let bytes: Vec<u8> = (0..master_hex.len() / 2)
-            .map(|i| u8::from_str_radix(master_hex.get(2 * i..2 * i + 2).unwrap_or("x"), 16))
-            .collect::<Result<_, _>>()?;
-        let master: [u8; 32] = bytes.try_into().map_err(|_| {
-            anyhow::anyhow!("AQS_SECRETS__MASTER_KEY must be 64 hex digits; try `openssl rand -hex 32`")
-        })?;
+        anyhow::ensure!(
+            master_hex.len() == 64 && master_hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            "AQS_SECRETS__MASTER_KEY must be 64 hex digits; try `openssl rand -hex 32`"
+        );
+        let bytes: Vec<u8> =
+            (0..32).map(|i| u8::from_str_radix(&master_hex[2 * i..2 * i + 2], 16)).collect::<Result<_, _>>()?;
+        let master: [u8; 32] = bytes.try_into().expect("validated 64 hex digits");
         let derive = |label: &str| -> [u8; 32] { mac(&master, label.as_bytes()).try_into().expect("32 bytes") };
         Ok(Self {
             sql: Aes256Gcm::new_from_slice(&derive("aqs sql v1"))?,
@@ -141,6 +142,8 @@ mod tests {
             assert_eq!(key_prefix(bad), None, "{bad}");
         }
         assert!(Secrets::new("abc").is_err() && Secrets::new(&"zz".repeat(32)).is_err());
+        assert!(Secrets::new(&format!("{}z", "ab".repeat(32))).is_err());
+        assert!(Secrets::new(&format!("{}a", "ab".repeat(32))).is_err());
     }
 
     #[test]

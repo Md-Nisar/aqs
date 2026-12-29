@@ -138,7 +138,7 @@ pub fn run(cfg: WorkerConfig) -> anyhow::Result<()> {
             | ToEngine::ReadCsv { job_id, .. } => (*job_id, 0),
             ToEngine::Bind { .. } => bail!("already bound"),
             ToEngine::Interrupt { id, attempt } => {
-                let current = *progress.current.lock().unwrap();
+                let current = *progress.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some((cid, cattempt, seq)) = current
                     && (cid, cattempt) == (*id, *attempt)
                 {
@@ -147,7 +147,8 @@ pub fn run(cfg: WorkerConfig) -> anyhow::Result<()> {
                     thread::spawn(move || {
                         loop {
                             {
-                                let completed = progress.completed.lock().unwrap();
+                                let completed =
+                                    progress.completed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                                 if *completed >= seq {
                                     return;
                                 }
@@ -161,7 +162,7 @@ pub fn run(cfg: WorkerConfig) -> anyhow::Result<()> {
             }
         };
         seq += 1;
-        *progress.current.lock().unwrap() = Some((id, attempt, seq));
+        *progress.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((id, attempt, seq));
         tx.send((seq, msg)).context("engine thread ended")?;
     }
 }
@@ -169,7 +170,7 @@ pub fn run(cfg: WorkerConfig) -> anyhow::Result<()> {
 fn execute(engine: &Engine, socket: &mut UnixStream, p: &Progress, seq: u64, job: ToEngine) -> anyhow::Result<()> {
     let result = run_job(engine, socket, p, seq, job);
     // From here on no interrupt may be sent: the next job must not see it.
-    *p.completed.lock().unwrap() = seq;
+    *p.completed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = seq;
     let reply = match result {
         Ok(reply) => reply,
         Err(RunError::Job(e)) => FromEngine::Failed { code: e.code, message: e.message },

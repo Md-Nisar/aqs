@@ -3,6 +3,7 @@
 //! exactly the same binding, and has it killed otherwise. A used worker is never bound
 //! again: its guard starts a clean one.
 
+use crate::app::lock_unpoisoned;
 use aqs_core::{AqsError, ErrorCode};
 use aqs_protocol::{
     Channel, DatasetView, EngineExited, Frame, FromEngine, ProtocolError, ToEngine, ToGuard, recv_control, recv_frame,
@@ -84,7 +85,9 @@ pub struct Slot(Pool);
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.0.state.lock().unwrap().reserved -= 1;
+        let mut s = lock_unpoisoned(&self.0.0.state);
+        s.reserved = s.reserved.saturating_sub(1);
+        drop(s);
         self.0.0.changed.notify_waiters();
     }
 }
@@ -146,7 +149,7 @@ impl Pool {
         let hello = timeout(Duration::from_secs(5), recv_hello(&mut stream)).await??;
         let id = hello.worker_id;
         let (guard, engine) = {
-            let mut s = self.0.state.lock().unwrap();
+            let mut s = lock_unpoisoned(&self.0.state);
             let known = s.workers.len() + s.guards.len().max(s.engines.len());
             anyhow::ensure!(known < self.0.max_workers, "more than {} workers", self.0.max_workers);
             anyhow::ensure!(!s.workers.contains_key(&id), "worker ID is already in use");
@@ -162,7 +165,7 @@ impl Pool {
                 let pool = self.clone();
                 tokio::spawn(async move {
                     sleep(Duration::from_secs(10)).await;
-                    let mut s = pool.0.state.lock().unwrap();
+                    let mut s = lock_unpoisoned(&pool.0.state);
                     s.guards.remove(&id);
                     s.engines.remove(&id);
                 });
@@ -178,10 +181,7 @@ impl Pool {
         tokio::spawn(pump(read, tx));
         let kill = CancellationToken::new();
         let (exit_tx, exit) = watch::channel(None);
-        self.0
-            .state
-            .lock()
-            .unwrap()
+        lock_unpoisoned(&self.0.state)
             .workers
             .insert(id, Worker { phase: Phase::Spare(Conn { write, frames }), kill: kill.clone(), exit });
         self.changed();
@@ -213,14 +213,14 @@ impl Pool {
         if !kill.is_cancelled() {
             tracing::warn!(worker = %id, reason, exit = ?ended, "worker ended on its own");
         }
-        self.0.state.lock().unwrap().workers.remove(&id);
+        lock_unpoisoned(&self.0.state).workers.remove(&id);
         exit.send_replace(ended);
         self.changed();
     }
 
     fn changed(&self) {
         let (mut spare, mut idle, mut busy) = (0, 0, 0);
-        for w in self.0.state.lock().unwrap().workers.values() {
+        for w in lock_unpoisoned(&self.0.state).workers.values() {
             match w.phase {
                 Phase::Spare(_) => spare += 1,
                 Phase::Idle { .. } => idle += 1,
@@ -243,12 +243,12 @@ impl Pool {
     }
 
     pub fn worker_count(&self) -> usize {
-        self.0.state.lock().unwrap().workers.len()
+        lock_unpoisoned(&self.0.state).workers.len()
     }
 
     /// Claims capacity for one job, if a spare or idle worker is left.
     pub fn reserve(&self) -> Option<Slot> {
-        let mut s = self.0.state.lock().unwrap();
+        let mut s = lock_unpoisoned(&self.0.state);
         let free = s.workers.values().filter(|w| matches!(w.phase, Phase::Spare(_) | Phase::Idle { .. })).count();
         if free <= s.reserved {
             return None;
@@ -276,7 +276,7 @@ impl Pool {
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
-                let mut s = self.0.state.lock().unwrap();
+                let mut s = lock_unpoisoned(&self.0.state);
                 let warm = s.workers.iter().find_map(|(id, w)| match &w.phase {
                     Phase::Idle { binding: b, expires, .. } if *b == binding && *expires > needed_until => Some(*id),
                     _ => None,
@@ -337,7 +337,7 @@ impl Pool {
     fn recycle_stale(&self) {
         let now = Instant::now();
         let mut any = false;
-        for w in self.0.state.lock().unwrap().workers.values_mut() {
+        for w in lock_unpoisoned(&self.0.state).workers.values_mut() {
             if let Phase::Idle { since, expires, .. } = &w.phase
                 && (now.duration_since(*since) > self.0.warm || *expires <= now)
             {
@@ -437,7 +437,7 @@ impl Lease {
     /// Hands the worker back, still bound, for the next job with the same binding.
     pub fn release(mut self) {
         let conn = self.conn.take().expect("lease is active");
-        let mut s = self.pool.0.state.lock().unwrap();
+        let mut s = lock_unpoisoned(&self.pool.0.state);
         if let Some(w) = s.workers.get_mut(&self.id) {
             w.phase = Phase::Idle { conn, binding: self.binding.clone(), since: Instant::now(), expires: self.expires };
         }
@@ -449,7 +449,7 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         if self.conn.is_some() {
-            if let Some(w) = self.pool.0.state.lock().unwrap().workers.get_mut(&self.id) {
+            if let Some(w) = lock_unpoisoned(&self.pool.0.state).workers.get_mut(&self.id) {
                 w.phase = Phase::Dying;
             }
             self.kill.cancel();

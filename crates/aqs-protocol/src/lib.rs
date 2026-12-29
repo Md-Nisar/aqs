@@ -22,7 +22,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME: usize = 64 << 20;
 /// Largest control frame the server accepts from a worker. Short items take far more memory
 /// once decoded, so this bounds what a compromised worker can make the server allocate.
-pub const MAX_REPLY: usize = 4 << 20;
+pub const MAX_REPLY: usize = 512 << 10;
 /// Largest data frame. Workers split their Arrow output into chunks of this size.
 pub const DATA_CHUNK: usize = 1 << 20;
 
@@ -192,7 +192,11 @@ fn parse_header(h: [u8; 5], max_control: usize) -> Res<(usize, u8)> {
     if len == 0 {
         return Err(ProtocolError::Malformed);
     }
-    let limit = if h[4] == KIND_DATA { DATA_CHUNK + 1 } else { max_control };
+    let limit = match h[4] {
+        KIND_DATA => DATA_CHUNK + 1,
+        KIND_CONTROL => max_control + 1,
+        _ => return Err(ProtocolError::Malformed),
+    };
     if len > limit {
         return Err(ProtocolError::TooLarge(len));
     }
@@ -335,6 +339,11 @@ mod tests {
         let datasets = vec![String::new(); MAX_REPLY];
         assert!(too_large(encode_control(&FromEngine::Accepted { datasets }).unwrap()).await);
         assert!(too_large([&(DATA_CHUNK as u32 + 2).to_le_bytes()[..], &[KIND_DATA]].concat()).await);
+        let unknown_kind = [1, 0, 0, 0, 99];
+        assert!(matches!(recv_frame::<FromEngine>(&mut &unknown_kind[..]).await, Err(ProtocolError::Malformed)));
+        let exact_control =
+            [&((MAX_REPLY + 1) as u32).to_le_bytes()[..], &[KIND_CONTROL], &vec![0; MAX_REPLY]].concat();
+        assert!(matches!(recv_frame::<FromEngine>(&mut &exact_control[..]).await, Err(ProtocolError::Malformed)));
         let mut largest = Vec::new();
         write_data(&mut largest, &vec![0; DATA_CHUNK]).unwrap();
         assert!(matches!(recv_frame::<FromEngine>(&mut &largest[..]).await, Ok(Frame::Data(_))));

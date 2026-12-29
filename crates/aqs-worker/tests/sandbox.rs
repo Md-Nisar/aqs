@@ -26,6 +26,14 @@ fn a_confined_process_is_confined() {
         refused("execve", libc::syscall(libc::SYS_execve, 0, 0, 0));
         refused("clone", libc::syscall(libc::SYS_clone, libc::SIGCHLD, 0, 0, 0, 0));
         refused("io_uring", libc::syscall(libc::SYS_io_uring_setup, 1, 0));
+        refused("seccomp", libc::syscall(libc::SYS_seccomp, 0, 0, 0));
+        refused("memfd_create", libc::syscall(libc::SYS_memfd_create, c"x".as_ptr(), 0));
+        refused("symlinkat", libc::syscall(libc::SYS_symlinkat, c"a".as_ptr(), libc::AT_FDCWD, c"b".as_ptr()));
+        refused("mknodat", libc::syscall(libc::SYS_mknodat, libc::AT_FDCWD, c"b".as_ptr(), 0, 0));
+        refused("setrlimit", libc::syscall(libc::SYS_setrlimit, libc::RLIMIT_NOFILE, 0));
+        refused("prlimit64", libc::syscall(libc::SYS_prlimit64, 0, libc::RLIMIT_NOFILE, 0, 0));
+        refused("prctl PR_SET_PDEATHSIG", libc::syscall(libc::SYS_prctl, libc::PR_SET_PDEATHSIG, 0, 0, 0, 0));
+        refused("prctl PR_SET_DUMPABLE", libc::syscall(libc::SYS_prctl, libc::PR_SET_DUMPABLE, 1, 0, 0, 0));
         // The same calls through the x32 numbers. ENOSYS would mean that only the kernel
         // configuration stands in the way.
         #[cfg(target_arch = "x86_64")]
@@ -33,7 +41,7 @@ fn a_confined_process_is_confined() {
         assert_eq!(libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0), 1);
         assert_eq!(libc::prctl(libc::PR_GET_DUMPABLE), 0);
     }
-    std::thread::spawn(|| ()).join().unwrap();
+    std::thread::Builder::new().name("worker".into()).spawn(|| ()).unwrap().join().unwrap();
     std::fs::write(spill.join("a"), "x").unwrap();
     if std::fs::read_to_string("/sys/kernel/security/lsm").is_ok_and(|l| l.contains("landlock")) {
         assert_eq!(std::fs::read(dir.path().join("secret")).unwrap_err().kind(), PermissionDenied);
