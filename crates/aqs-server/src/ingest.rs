@@ -2,7 +2,7 @@
 //! only opened inside a sandboxed worker that can read nothing else.
 
 use crate::{
-    app::{App, Job, retry},
+    app::{App, retry},
     pool::{BindFiles, Binding, Slot},
     stream::{self, BatchSink, NoSink},
 };
@@ -35,19 +35,25 @@ pub struct IngestJob {
     pub deadline: Instant,
 }
 
-/// Queues the registration. Capacity must have been admitted.
-pub fn enqueue(app: &App, job: IngestJob) -> crate::app::Live {
-    app.enqueue(job.project, job.version.id, job.deadline, Job::Ingest(job))
-}
-
 struct ParquetSink {
     out: Option<BufWriter>,
     writer: Option<AsyncArrowWriter<BufWriter>>,
+    max_bytes: u64,
 }
 
 fn write_error(e: impl std::fmt::Display) -> AqsError {
     tracing::error!(error = %e, "cannot write Parquet");
     AqsError::new(ErrorCode::StorageUnavailable, "the converted file could not be saved")
+}
+
+impl ParquetSink {
+    async fn abort(self) {
+        if let Some(writer) = self.writer {
+            let _ = writer.into_inner().abort().await;
+        } else if let Some(mut out) = self.out {
+            let _ = out.abort().await;
+        }
+    }
 }
 
 impl BatchSink for ParquetSink {
@@ -61,6 +67,12 @@ impl BatchSink for ParquetSink {
         }
         let writer = self.writer.as_mut().expect("just created");
         writer.write(&batch).await.map_err(write_error)?;
+        if writer.bytes_written() as u64 > self.max_bytes {
+            return Err(AqsError::new(
+                ErrorCode::PayloadTooLarge,
+                format!("the converted Parquet file exceeds the limit of {} bytes", self.max_bytes),
+            ));
+        }
         if writer.memory_size() > ROW_GROUP_BYTES {
             writer.flush().await.map_err(write_error)?;
         }
@@ -172,29 +184,43 @@ async fn register(
             Some((_, f)) => ToEngine::InspectParquet { job_id: Uuid::new_v4(), files: vec![f.clone()] },
             None => ToEngine::SniffCsv { job_id: Uuid::new_v4(), files: csv },
         };
-        let (l, result) = stream::run(lease, &msg, &limits(u64::MAX), &mut NoSink).await;
+        let (l, result) = stream::run(lease, &msg, &limits(64 << 20), &mut NoSink).await;
         columns = result?.inspected.ok_or_else(lost)?.0;
         lease = l.ok_or_else(lost)?;
     }
+    let max_output = app.cfg.uploads.max_file_bytes;
+    let max_wire = max_output.saturating_mul(8);
     for (i, (key, convert)) in new.iter().enumerate() {
         if !convert {
             continue;
         }
         let name = &job.version.uploads[i].filename;
-        let mut sink = ParquetSink { out: Some(app.objects.writer(key)), writer: None };
+        let mut sink = ParquetSink { out: Some(app.objects.writer(key)), writer: None, max_bytes: max_output };
         let msg = ToEngine::ReadCsv { job_id: Uuid::new_v4(), file: source_urls[i].clone(), columns: columns.clone() };
-        let (l, result) = stream::run(lease, &msg, &limits(u64::MAX), &mut sink).await;
-        result.map_err(|e| AqsError::new(e.code, format!("{name}: {}", e.message)))?;
-        lease = l.ok_or_else(lost)?;
-        let mut writer = sink
-            .writer
-            .ok_or_else(|| AqsError::new(ErrorCode::InvalidData, format!("{name}: the file has no rows")))?;
+        let (l, result) = stream::run(lease, &msg, &limits(max_wire), &mut sink).await;
+        if let Err(e) = result {
+            sink.abort().await;
+            return Err(AqsError::new(e.code, format!("{name}: {}", e.message)));
+        }
+        lease = match l {
+            Some(l) => l,
+            None => {
+                sink.abort().await;
+                return Err(lost());
+            }
+        };
+        let Some(mut writer) = sink.writer else {
+            if let Some(mut out) = sink.out {
+                let _ = out.abort().await;
+            }
+            return Err(AqsError::new(ErrorCode::InvalidData, format!("{name}: the file has no rows")));
+        };
         writer.finish().await.map_err(write_error)?;
         sizes[i] = (writer.bytes_written() as i64, None);
     }
 
     let msg = ToEngine::InspectParquet { job_id: Uuid::new_v4(), files: named };
-    let (lease, result) = stream::run(lease, &msg, &limits(u64::MAX), &mut NoSink).await;
+    let (lease, result) = stream::run(lease, &msg, &limits(64 << 20), &mut NoSink).await;
     drop(lease);
     let (schema, infos) = result?.inspected.ok_or_else(lost)?;
     if infos.len() != finals.len() {
