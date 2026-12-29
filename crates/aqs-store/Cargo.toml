@@ -17,10 +17,14 @@ serde_json.workspace = true
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "migrate", "uuid", "time", "json"] }
 thiserror.workspace = true
 time = "0.3"
-tokio.workspace = true
+tokio = { workspace = true, features = ["time", "rt", "sync"] }
 tracing.workspace = true
 utoipa.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 proptest = "1"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

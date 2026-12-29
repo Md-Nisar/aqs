@@ -32,10 +32,12 @@ serde_json.workspace = true
 sha2 = "0.11"
 subtle = "2"
 time = { version = "0.3", features = ["serde"] }
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "signal", "macros", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }
-tower-http = { version = "0.7", features = ["limit", "timeout", "trace"] }
 tracing.workspace = true
 utoipa.workspace = true
 utoipa-axum = "0.3"
 uuid.workspace = true
+
+[lints]
+workspace = true
