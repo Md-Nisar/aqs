@@ -173,10 +173,6 @@ impl Engine {
         self.conn.interrupt_handle()
     }
 
-    pub fn version(&self) -> String {
-        self.conn.version().unwrap_or_default()
-    }
-
     /// Applies the SQL policy and returns the datasets the query reads.
     pub fn check(&self, sql: &str) -> Result<BTreeSet<String>, AqsError> {
         policy::check(&self.conn, sql, &self.datasets)
@@ -231,7 +227,7 @@ impl Engine {
         drop(stmt);
         let mut stats = RunStats {
             rows,
-            engine_micros: started.elapsed().as_micros() as u64,
+            engine_micros: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
             bytes_scanned: self.conn.get_profiling_info().map_or(0, |p| scanned(&p)),
             spill_bytes: spill.peak(),
             peak_rss_bytes: peak_rss(),
@@ -242,7 +238,9 @@ impl Engine {
             .query_row("SELECT coalesce(sum(memory_usage_bytes), 0)::BIGINT FROM duckdb_memory()", [], |r| {
                 r.get::<_, i64>(0)
             })
-            .unwrap_or(0) as u64;
+            .ok()
+            .and_then(|v| u64::try_from(v).ok())
+            .unwrap_or(0);
         Ok(stats)
     }
 
@@ -315,7 +313,10 @@ impl Engine {
                 q.query_map([], |r| {
                     Ok((
                         r.get(0)?,
-                        FileInfo { rows: r.get::<_, i64>(1)? as u64, row_groups: r.get::<_, i64>(2)? as u64 },
+                        FileInfo {
+                            rows: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                            row_groups: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                        },
                     ))
                 })?
                 .collect()
