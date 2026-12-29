@@ -201,7 +201,7 @@ async fn authenticate(State(app): State<App>, mut req: Request, next: Next) -> A
     }
     // A client that disconnects drops its handler. Changes must not end half way, with
     // the change saved but its audit entry or its effect in this process missing.
-    let handler = tokio::spawn(next.run(req));
+    let handler = tokio::spawn(next.run(req).in_current_span());
     Ok(handler.await.map_err(|e| {
         tracing::error!(error = %e, "a request handler failed");
         AqsError::internal()
