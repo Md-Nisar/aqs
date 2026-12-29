@@ -32,7 +32,7 @@ fn limit_resources(cfg: &WorkerConfig) -> anyhow::Result<()> {
     use resource::Resource::*;
     resource::setrlimit(RLIMIT_CORE, 0, 0)?;
     // No single file may outgrow the spill quota.
-    let spill = cfg.spill_mb << 20;
+    let spill = cfg.spill_mb.saturating_mul(1 << 20);
     resource::setrlimit(RLIMIT_FSIZE, spill, spill)?;
     let (_, hard) = resource::getrlimit(RLIMIT_NOFILE)?;
     let files = hard.min(4096);

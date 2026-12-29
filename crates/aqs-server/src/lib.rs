@@ -52,8 +52,8 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
     app.set_dependencies_up(initial);
     metrics::gauge!("aqs_database_up").set(f64::from(u8::from(initial.0)));
     metrics::gauge!("aqs_storage_up").set(f64::from(u8::from(initial.1)));
-    tokio::spawn(housekeeping::watch_dependencies(app.clone()));
-    tokio::spawn(housekeeping::run(app.clone()));
+    tokio::spawn(housekeeping::watch_dependencies(app.clone(), stop.clone()));
+    tokio::spawn(housekeeping::run(app.clone(), stop.clone()));
     tracing::info!(api = %api.local_addr()?, internal = %internal.local_addr()?, "server started");
 
     let signal = stop.clone();

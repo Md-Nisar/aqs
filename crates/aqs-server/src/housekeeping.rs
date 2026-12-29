@@ -42,11 +42,14 @@ pub async fn recover(app: &App) -> anyhow::Result<()> {
 }
 
 /// Apart from the clean-up, which can take minutes while a dependency is down.
-pub async fn watch_dependencies(app: App) {
+pub async fn watch_dependencies(app: App, stop: tokio_util::sync::CancellationToken) {
     let mut tick = tokio::time::interval(Duration::from_secs(app.cfg.retention.sweep_every_secs.clamp(1, 10)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        tick.tick().await;
+        tokio::select! {
+            () = stop.cancelled() => return,
+            _ = tick.tick() => {}
+        }
         let state = app.dependencies_up().await;
         app.set_dependencies_up(state);
         gauge!("aqs_database_up").set(f64::from(u8::from(state.0)));
@@ -54,11 +57,14 @@ pub async fn watch_dependencies(app: App) {
     }
 }
 
-pub async fn run(app: App) {
+pub async fn run(app: App, stop: tokio_util::sync::CancellationToken) {
     let mut tick = tokio::time::interval(Duration::from_secs(app.cfg.retention.sweep_every_secs.max(1)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        tick.tick().await;
+        tokio::select! {
+            () = stop.cancelled() => return,
+            _ = tick.tick() => {}
+        }
         sweep(&app).await;
     }
 }
