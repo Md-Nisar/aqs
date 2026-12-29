@@ -56,14 +56,21 @@ impl<T> FairQueue<T> {
 
     pub fn unreserve(&mut self, project: Uuid) {
         if let Some(g) = self.groups.get_mut(&project) {
-            g.reserved -= 1;
+            g.reserved = g.reserved.saturating_sub(1);
         }
         self.forget_idle(project);
     }
 
     pub fn push(&mut self, project: Uuid, id: Uuid, deadline: Instant, item: T) {
-        let g = self.groups.get_mut(&project).expect("reserved");
-        g.reserved -= 1;
+        let g = self.groups.entry(project).or_insert_with(|| Group {
+            max_running: 1,
+            weight: 1,
+            credit: 0,
+            running: 0,
+            reserved: 0,
+            queue: VecDeque::new(),
+        });
+        g.reserved = g.reserved.saturating_sub(1);
         g.queue.push_back(Entry { id, deadline, item });
     }
 
@@ -102,7 +109,7 @@ impl<T> FairQueue<T> {
 
     pub fn finish(&mut self, project: Uuid) {
         if let Some(g) = self.groups.get_mut(&project) {
-            g.running -= 1;
+            g.running = g.running.saturating_sub(1);
         }
         self.forget_idle(project);
     }

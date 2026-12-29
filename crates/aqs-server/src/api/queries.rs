@@ -3,7 +3,7 @@ use crate::{
     app::{App, Pass},
     json,
     results::arrow_stream,
-    scheduler::{SavedRequest, enqueue_query},
+    scheduler::SavedRequest,
 };
 use aqs_core::{AqsError, ColumnInfo, ErrorCode, QueryState, id::new_id};
 use aqs_protocol::Param;
@@ -277,25 +277,17 @@ pub async fn submit(
             if let Some(i) = idem()
                 && let Some(old) = app.db.find_replay(project, i).await?
             {
-                return Ok(old);
+                return Ok::<_, AqsError>(old);
             }
-            app.admit(project, &limits)?;
+            let reservation = app.admit(project, &limits)?;
             let detail = serde_json::json!({ "timeout_ms": timeout_ms });
-            let save = async { Ok::<_, AqsError>(app.db.submit_query(&q, idem()).await?) };
-            match save.await {
-                Ok(Submitted::New) => {
-                    enqueue_query(&app, project, id, deadline);
+            match app.db.submit_query(&q, idem()).await? {
+                Submitted::New => {
+                    reservation.enqueue(id, crate::scheduler::instant_of(deadline), crate::app::Job::Query(id));
                     audited(&app, &caller, "query.submit", id.to_string(), detail, async { Ok(()) }).await?;
                     Ok(id)
                 }
-                other => {
-                    app.queue.lock().unwrap().unreserve(project);
-                    match other {
-                        Ok(Submitted::Replay(old)) => Ok(old),
-                        Err(e) => Err(e),
-                        Ok(Submitted::New) => unreachable!("handled above"),
-                    }
-                }
+                Submitted::Replay(old) => Ok(old),
             }
         }
     };
@@ -412,7 +404,7 @@ pub async fn cancel(State(app): State<App>, caller: Caller, Path(id): Path<Uuid>
             if let Some(l) = &live {
                 l.cancel.cancel();
             }
-            if app.queue.lock().unwrap().remove(q.project_id, id).is_some() {
+            if crate::app::lock_unpoisoned(&app.queue).remove(q.project_id, id).is_some() {
                 app.ended(id);
             }
             app.queue_gauge();
