@@ -340,7 +340,7 @@ impl ResultReader {
             Some(c) => self.secrets.open_cursor(query, c)?,
             None => Cursor { query, segment: 0, row: 0 },
         };
-        Ok(self.secrets.seal_cursor(&Cursor { row: at.row + rows, ..at }))
+        Ok(self.secrets.seal_cursor(&Cursor { row: at.row.saturating_add(rows), ..at }))
     }
 }
 
