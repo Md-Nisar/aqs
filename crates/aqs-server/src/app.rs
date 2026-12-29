@@ -20,7 +20,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::timeout;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
@@ -47,7 +47,7 @@ pub struct Gate {
     what: &'static str,
     all: Arc<Semaphore>,
     per_project: usize,
-    projects: Mutex<HashMap<Uuid, Arc<Semaphore>>>,
+    projects: moka::sync::Cache<Uuid, Arc<Semaphore>>,
 }
 
 pub(crate) fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -82,15 +82,14 @@ pub struct Pass(#[allow(dead_code)] OwnedSemaphorePermit, #[allow(dead_code)] Ow
 
 impl Gate {
     fn new(what: &'static str, all: usize, per_project: usize) -> Self {
-        Self { what, all: Arc::new(Semaphore::new(all)), per_project, projects: Default::default() }
+        let projects =
+            moka::sync::Cache::builder().max_capacity(10_000).time_to_idle(Duration::from_secs(3600)).build();
+        Self { what, all: Arc::new(Semaphore::new(all)), per_project, projects }
     }
 
     /// Waits a moment for a place, so that clients can send a set of small files at once.
     pub async fn enter(&self, project: Uuid) -> Result<Pass, AqsError> {
-        let own = {
-            let mut p = lock_unpoisoned(&self.projects);
-            p.entry(project).or_insert_with(|| Arc::new(Semaphore::new(self.per_project))).clone()
-        };
+        let own = self.projects.get_with(project, || Arc::new(Semaphore::new(self.per_project)));
         let places = async {
             let own = own.acquire_owned().await.ok()?;
             Some(Pass(own, self.all.clone().acquire_owned().await.ok()?))
@@ -125,11 +124,14 @@ pub struct AppState {
     pub tasks: TaskTracker,
     pub uploads: Gate,
     pub reads: Gate,
+    deps_tx: watch::Sender<(bool, bool)>,
+    deps_rx: watch::Receiver<(bool, bool)>,
     /// Counts revocations, so that a lookup that began before one is not cached after it.
     revocations: AtomicU64,
     keys: moka::future::Cache<String, Arc<SecretRow>>,
     limits: moka::future::Cache<Uuid, Arc<ProjectLimits>>,
-    rates: Mutex<HashMap<Uuid, Rate>>,
+    prefixes: moka::future::Cache<Uuid, Arc<str>>,
+    rates: moka::sync::Cache<Uuid, Rate>,
 }
 
 pub type App = Arc<AppState>;
@@ -137,6 +139,7 @@ pub type App = Arc<AppState>;
 impl AppState {
     pub fn new(cfg: ServerConfig, db: Db, objects: Objects, secrets: Secrets) -> App {
         let cached = Duration::from_secs(10);
+        let (deps_tx, deps_rx) = watch::channel((false, false));
         Arc::new(Self {
             pool: Pool::new(Duration::from_secs(cfg.execution.warm_secs), cfg.execution.max_workers),
             results: ResultReader::new(objects.clone(), secrets.clone(), cfg.results.cache_bytes),
@@ -150,10 +153,16 @@ impl AppState {
                 cfg.results.max_concurrent_reads,
                 cfg.results.max_concurrent_reads_per_project,
             ),
+            deps_tx,
+            deps_rx,
             revocations: AtomicU64::new(0),
             keys: moka::future::Cache::builder().max_capacity(10_000).time_to_live(cached).build(),
             limits: moka::future::Cache::builder().max_capacity(10_000).time_to_live(cached).build(),
-            rates: Default::default(),
+            prefixes: moka::future::Cache::builder()
+                .max_capacity(10_000)
+                .time_to_idle(Duration::from_secs(3600))
+                .build(),
+            rates: moka::sync::Cache::builder().max_capacity(10_000).time_to_idle(Duration::from_secs(3600)).build(),
             cfg,
             db,
             objects,
@@ -194,6 +203,15 @@ impl AppState {
         Ok(l)
     }
 
+    pub async fn project_prefix(&self, project: Uuid) -> Result<Arc<str>, AqsError> {
+        if let Some(p) = self.prefixes.get(&project).await {
+            return Ok(p);
+        }
+        let p: Arc<str> = self.db.project_prefix(project).await?.into();
+        self.prefixes.insert(project, p.clone()).await;
+        Ok(p)
+    }
+
     pub async fn set_limits(&self, project: Uuid, l: &ProjectLimits) -> Result<(), AqsError> {
         l.validate()?;
         self.db.set_limits(project, l).await?;
@@ -207,13 +225,13 @@ impl AppState {
     pub async fn check_rate(&self, project: Uuid) -> Result<(), AqsError> {
         let l = self.limits(project).await?;
         let key = (l.requests_per_second, l.request_burst);
-        let limiter = {
-            let mut rates = lock_unpoisoned(&self.rates);
-            let entry = rates.entry(project).or_insert_with(|| (0, 0, new_limiter(1, 1)));
-            if (entry.0, entry.1) != key {
-                *entry = (key.0, key.1, new_limiter(key.0, key.1));
+        let limiter = match self.rates.get(&project) {
+            Some((rps, burst, lim)) if (rps, burst) == key => lim,
+            _ => {
+                let lim = new_limiter(key.0, key.1);
+                self.rates.insert(project, (key.0, key.1, lim.clone()));
+                lim
             }
-            entry.2.clone()
         };
         limiter.check().map_err(|_| {
             counter!("aqs_rate_limited_total").increment(1);
@@ -253,6 +271,14 @@ impl AppState {
         let limit = Duration::from_secs(5);
         let (db, objects) = tokio::join!(timeout(limit, self.db.ping()), timeout(limit, self.objects.check()));
         (matches!(db, Ok(Ok(()))), matches!(objects, Ok(Ok(()))))
+    }
+
+    pub fn set_dependencies_up(&self, state: (bool, bool)) {
+        self.deps_tx.send_replace(state);
+    }
+
+    pub fn cached_dependencies_up(&self) -> (bool, bool) {
+        *self.deps_rx.borrow()
     }
 
     pub fn live_ids(&self) -> HashSet<Uuid> {

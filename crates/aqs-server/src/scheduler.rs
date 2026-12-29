@@ -197,6 +197,11 @@ async fn run_query(app: &App, project: Uuid, id: Uuid, slot: Slot) {
         return end(app, &q, q.attempt, &AqsError::internal()).await;
     };
 
+    let prefix = match app.project_prefix(project).await {
+        Ok(p) => format!("{p}/q/{id}/"),
+        Err(e) => return end(app, &q, q.attempt, &e).await,
+    };
+
     let leased = tokio::select! {
         biased;
         // The cancel request has already saved the final state.
@@ -232,8 +237,7 @@ async fn run_query(app: &App, project: Uuid, id: Uuid, slot: Slot) {
     };
     let job = ToEngine::Query { query_id: id, attempt, sql: request.sql, params: request.params };
     let outcome = async {
-        let prefix =
-            format!("{}/q/{id}/{attempt}/", app.db.project_prefix(project).await.map_err(|e| (e.into(), None))?);
+        let prefix = format!("{prefix}{attempt}/");
         let mut sink = ResultSink::new(app.objects.clone(), prefix.clone(), &app.cfg.results);
         let (lease, result) = stream::run(lease, &job, &limits, &mut sink).await;
         if let Some(l) = lease {

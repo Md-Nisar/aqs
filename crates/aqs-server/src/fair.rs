@@ -126,10 +126,17 @@ impl<T> FairQueue<T> {
     /// Takes out waiting jobs whose deadline has passed, so abandoned work never runs.
     pub fn expired(&mut self, now: Instant) -> Vec<T> {
         let mut out = vec![];
-        for g in self.groups.values_mut() {
+        let mut empty = vec![];
+        for (project, g) in self.groups.iter_mut() {
             let (late, keep): (VecDeque<_>, VecDeque<_>) = g.queue.drain(..).partition(|e| e.deadline <= now);
             g.queue = keep;
             out.extend(late.into_iter().map(|e| e.item));
+            if g.running + g.reserved == 0 && g.queue.is_empty() {
+                empty.push(*project);
+            }
+        }
+        for project in empty {
+            self.groups.remove(&project);
         }
         out
     }
@@ -201,5 +208,7 @@ mod tests {
         add(&mut q, p, &l, 8);
         assert_eq!(q.expired(Instant::now()), [7]);
         assert_eq!(q.waiting(), 1);
+        assert_eq!(q.expired(Instant::now() + Duration::from_secs(120)), [8]);
+        assert!(q.groups.is_empty(), "empty groups are pruned after expiry");
     }
 }
