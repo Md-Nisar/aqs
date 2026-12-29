@@ -141,8 +141,8 @@ pub fn run(cfg: WorkerConfig) -> anyhow::Result<()> {
                 let current = *progress.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some((cid, cattempt, seq)) = current
                     && (cid, cattempt) == (*id, *attempt)
+                    && progress.cancelled.fetch_max(seq, Ordering::SeqCst) < seq
                 {
-                    progress.cancelled.fetch_max(seq, Ordering::SeqCst);
                     let (progress, handle) = (progress.clone(), handle.clone());
                     thread::spawn(move || {
                         loop {

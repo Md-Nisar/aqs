@@ -36,6 +36,22 @@ struct SpillWatch {
     thread: JoinHandle<u64>,
 }
 
+fn dir_size(dir: &Path) -> u64 {
+    std::fs::read_dir(dir).map_or(0, |entries| {
+        entries
+            .flatten()
+            .map(|e| {
+                let path = e.path();
+                match e.metadata() {
+                    Ok(m) if m.is_dir() => dir_size(&path),
+                    Ok(m) => m.len(),
+                    Err(_) => 0,
+                }
+            })
+            .sum()
+    })
+}
+
 impl SpillWatch {
     fn start(dir: &Path) -> Self {
         let (stop, stopped) = mpsc::channel();
@@ -43,11 +59,9 @@ impl SpillWatch {
         let thread = std::thread::spawn(move || {
             let mut peak = 0;
             while stopped.recv_timeout(Duration::from_millis(50)) == Err(mpsc::RecvTimeoutError::Timeout) {
-                let size = std::fs::read_dir(&dir)
-                    .map_or(0, |files| files.flatten().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum());
-                peak = peak.max(size);
+                peak = peak.max(dir_size(&dir));
             }
-            peak
+            peak.max(dir_size(&dir))
         });
         Self { stop, thread }
     }
@@ -100,9 +114,11 @@ impl Engine {
             let conn = Connection::open_in_memory()?;
             conn.execute_batch(&format!(
                 "SET allow_persistent_secrets = false;
+                 SET allow_unsigned_extensions = false;
                  SET autoinstall_known_extensions = false;
                  SET autoload_known_extensions = false;
                  SET allow_community_extensions = false;
+                 SET preserve_insertion_order = false;
                  SET memory_limit = '{}MiB';
                  SET threads = {};
                  SET async_threads = {};
@@ -169,6 +185,16 @@ impl Engine {
     /// Runs SQL without the policy. Customer SQL must pass [`Engine::check`] first;
     /// the isolation suite calls this directly to prove the lower layers hold alone.
     pub fn run_unchecked(&self, sql: &str, params: &[Param], sink: &mut dyn Sink) -> Result<RunStats, RunError> {
+        self.run_inner(sql, params, sink, true)
+    }
+
+    fn run_inner(
+        &self,
+        sql: &str,
+        params: &[Param],
+        sink: &mut dyn Sink,
+        check_inexact: bool,
+    ) -> Result<RunStats, RunError> {
         let started = Instant::now();
         let fail = |e: duckdb::Error| RunError::Job(map_error(&e));
         let mut stmt = self.conn.prepare(sql).map_err(fail)?;
@@ -192,7 +218,7 @@ impl Engine {
         {
             let mut stream = stmt.stream_arrow(params_from_iter(&values)).map_err(fail)?;
             let schema = stream.get_schema();
-            if schema.fields().iter().any(|f| may_be_inexact(f.data_type())) {
+            if check_inexact && schema.fields().iter().any(|f| may_be_inexact(f.data_type())) {
                 self.refuse_inexact_types(sql, &values)?;
             }
             sink.schema(schema).map_err(RunError::Sink)?;
@@ -321,7 +347,7 @@ impl Engine {
         let types: Vec<_> =
             columns.iter().map(|c| format!("{}: {}", quote_str(&c.name), quote_str(&c.data_type))).collect();
         let sql = format!("SELECT * FROM read_csv({}, types = {{{}}})", quote_str(file), types.join(", "));
-        self.run_unchecked(&sql, &[], sink).map_err(|e| match e {
+        self.run_inner(&sql, &[], sink, false).map_err(|e| match e {
             RunError::Job(e) => RunError::Job(invalid_data(e)),
             e => e,
         })
