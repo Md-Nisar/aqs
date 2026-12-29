@@ -135,12 +135,12 @@ async fn lies_hurt_only_the_query_they_are_told_for() {
     assert_eq!(outcome(&a.wait_final(&id).await), ("FAILED", "INTERNAL"));
     w.assert_killed().await;
 
-    // Oversized messages are cut, absurd statistics are bounded, and the worker stays warm.
+    // Oversized messages within MAX_REPLY are cut, absurd statistics are bounded, and the worker stays warm.
     let mut w = Fake::connect(&s).await;
     let id = a.submit("SELECT 1").await;
     w.bind().await;
     w.accept().await;
-    let message = "x".repeat(2_000_000);
+    let message = "x".repeat(400_000);
     w.send(&FromEngine::Failed { code: ErrorCode::SqlError, message }).await;
     let v = a.wait_final(&id).await;
     assert_eq!(outcome(&v), ("FAILED", "SQL_ERROR"));
