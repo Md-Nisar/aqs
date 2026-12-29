@@ -60,10 +60,11 @@ fn limit_files(cfg: &WorkerConfig) -> anyhow::Result<RulesetStatus> {
 /// `audit_arch` with `KILL_PROCESS` and, on x86_64, refuse the x32 range.
 fn enforce_native_arch() -> anyhow::Result<()> {
     let op = |code: u32, jt, jf, k| seccompiler::sock_filter { code: code as u16, jt, jf, k };
+    // From Linux <linux/audit.h> and <linux/elf-em.h>: EM_* | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE.
     #[cfg(target_arch = "x86_64")]
-    let native_arch = libc::AUDIT_ARCH_X86_64;
+    let native_arch: u32 = 62 | 0x8000_0000 | 0x4000_0000;
     #[cfg(target_arch = "aarch64")]
-    let native_arch = libc::AUDIT_ARCH_AARCH64;
+    let native_arch: u32 = 183 | 0x8000_0000 | 0x4000_0000;
 
     let mut prog = vec![
         op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 4), // seccomp_data.arch
@@ -174,7 +175,8 @@ fn limit_syscalls() -> anyhow::Result<()> {
         arch,
     )?;
     enforce_native_arch()?;
-    for f in [filter, clone3] {
+    // Install `clone3` before `filter`, since `filter` blocks subsequent `SYS_seccomp` calls.
+    for f in [clone3, filter] {
         let program: BpfProgram = f.try_into()?;
         seccompiler::apply_filter(&program)?;
     }
