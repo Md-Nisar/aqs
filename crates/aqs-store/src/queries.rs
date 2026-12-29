@@ -435,23 +435,34 @@ impl Db {
     /// Removes a finished query with its result. The stored objects follow.
     pub async fn delete_query(&self, project: Uuid, id: Uuid, result_prefix: &str) -> StoreResult<()> {
         let at = partition_time(id)?;
-        let row = self.query(project, id).await?;
-        if !row.state()?.is_final() {
+        let mut tx = self.begin(Scope::Project(project)).await?;
+        let state = sqlx::query_scalar!(
+            "SELECT state FROM queries WHERE id = $1 AND created_at = $2 AND project_id = $3 FOR UPDATE",
+            id,
+            at,
+            project
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AqsError::not_found("query"))?;
+        if !QueryState::parse(&state).ok_or_else(|| StoreError::Corrupt(state))?.is_final() {
             return Err(AqsError::new(ErrorCode::Conflict, "cancel the query before deleting it").into());
         }
-        let mut tx = self.begin(Scope::System).await?;
-        sqlx::query!(
-            "INSERT INTO object_deletions (object_key, delete_after) VALUES ($1, now()) ON CONFLICT DO NOTHING",
-            result_prefix
-        )
-        .execute(&mut *tx)
-        .await?;
         sqlx::query!("DELETE FROM idempotency_keys WHERE project_id = $1 AND query_id = $2", project, id)
             .execute(&mut *tx)
             .await?;
         sqlx::query!("DELETE FROM queries WHERE id = $1 AND created_at = $2 AND project_id = $3", id, at, project)
             .execute(&mut *tx)
             .await?;
+        // object_deletions is system-scoped; elevate only for this insert and restore immediately.
+        sqlx::query("SELECT set_config('aqs.scope', 'system', true)").execute(&mut *tx).await?;
+        sqlx::query!(
+            "INSERT INTO object_deletions (object_key, delete_after) VALUES ($1, now()) ON CONFLICT DO NOTHING",
+            result_prefix
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("SELECT set_config('aqs.scope', '', true)").execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }
