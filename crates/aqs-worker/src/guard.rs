@@ -97,12 +97,15 @@ async fn generation(cfg: &WorkerConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Removes what earlier generations left. Only touches directories named by the guard.
+/// Removes everything earlier generations left inside the dedicated spill directory.
 fn clean_spill(dir: &Path) -> anyhow::Result<()> {
     for entry in fs::read_dir(dir).context("spill directory")? {
         let entry = entry?;
-        if entry.file_name().to_str().is_some_and(|n| Uuid::parse_str(n).is_ok()) {
-            fs::remove_dir_all(entry.path()).context("cannot wipe the spill directory")?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(&path).context("cannot wipe the spill directory")?;
+        } else {
+            fs::remove_file(&path).context("cannot wipe the spill directory")?;
         }
     }
     Ok(())
@@ -115,4 +118,20 @@ fn oom_kills() -> u64 {
         .filter_map(|p| fs::read_to_string(p).ok())
         .find_map(|text| text.lines().find_map(|l| l.strip_prefix("oom_kill ")).and_then(|n| n.trim().parse().ok()))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_spill_removes_all_entries() {
+        let dir = std::env::temp_dir().join(format!("aqs-clean-spill-{}", Uuid::new_v4()));
+        fs::create_dir_all(dir.join(Uuid::new_v4().to_string())).unwrap();
+        fs::create_dir_all(dir.join("stray-dir")).unwrap();
+        fs::write(dir.join("stray-file"), b"x").unwrap();
+        clean_spill(&dir).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::remove_dir(&dir).unwrap();
+    }
 }

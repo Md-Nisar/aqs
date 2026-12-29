@@ -66,6 +66,8 @@ struct State {
     /// Halves of a worker whose other connection has not arrived yet, with arrival time.
     guards: HashMap<Uuid, (UnixStream, Instant)>,
     engines: HashMap<Uuid, (UnixStream, Instant)>,
+    /// Paired workers awaiting their initial `Ready` message.
+    pending_ready: usize,
     reserved: usize,
 }
 
@@ -162,7 +164,7 @@ impl Pool {
         let id = hello.worker_id;
         let (guard, engine) = {
             let mut s = lock_unpoisoned(&self.0.state);
-            let known = s.workers.len() + s.guards.len().max(s.engines.len());
+            let known = s.workers.len() + s.pending_ready + s.guards.len().max(s.engines.len());
             anyhow::ensure!(known < self.0.max_workers, "more than {} workers", self.0.max_workers);
             anyhow::ensure!(!s.workers.contains_key(&id), "worker ID is already in use");
             let mine = match hello.channel {
@@ -171,11 +173,20 @@ impl Pool {
             };
             anyhow::ensure!(mine.insert(id, (stream, Instant::now())).is_none(), "duplicate connection");
             if s.guards.contains_key(&id) && s.engines.contains_key(&id) {
+                s.pending_ready += 1;
                 (s.guards.remove(&id).expect("checked").0, s.engines.remove(&id).expect("checked").0)
             } else {
                 return Ok(());
             }
         };
+        struct PendingReady<'a>(&'a Inner);
+        impl Drop for PendingReady<'_> {
+            fn drop(&mut self) {
+                let mut s = lock_unpoisoned(&self.0.state);
+                s.pending_ready = s.pending_ready.saturating_sub(1);
+            }
+        }
+        let pending = PendingReady(&self.0);
         let (mut read, write) = engine.into_split();
         let ready = timeout(Duration::from_secs(20), recv_control::<FromEngine>(&mut read)).await??;
         let FromEngine::Ready { engine_version } = ready else { anyhow::bail!("expected ready") };
@@ -185,9 +196,12 @@ impl Pool {
         tokio::spawn(pump(read, tx));
         let kill = CancellationToken::new();
         let (exit_tx, exit) = watch::channel(None);
-        lock_unpoisoned(&self.0.state)
-            .workers
-            .insert(id, Worker { phase: Phase::Spare(Conn { write, frames }), kill: kill.clone(), exit });
+        {
+            let mut s = lock_unpoisoned(&self.0.state);
+            s.pending_ready = s.pending_ready.saturating_sub(1);
+            s.workers.insert(id, Worker { phase: Phase::Spare(Conn { write, frames }), kill: kill.clone(), exit });
+        }
+        std::mem::forget(pending);
         self.changed();
         self.watch_guard(id, guard, kill, exit_tx).await;
         Ok(())

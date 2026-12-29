@@ -132,6 +132,7 @@ impl Walk<'_> {
                         "BASE_TABLE" => return self.table(v, scope),
                         "TABLE_FUNCTION" => {
                             self.function(&v["function"], "table")?;
+                            // DuckDB nests table-function arguments (including subqueries) inside `function.children`.
                             return map.values().try_for_each(|x| self.visit(x, scope));
                         }
                         k if TABLE_REFS.contains(&k) || OTHER_TYPES.contains(&k) => {}
@@ -172,15 +173,22 @@ impl Walk<'_> {
         Ok(())
     }
 
+    fn path_parts(v: &Value) -> Result<Vec<String>, AqsError> {
+        let Some(arr) = v["qualified_name"]["path"].as_array() else {
+            return if v["qualified_name"]["path"].is_null() { Ok(vec![]) } else { refuse("invalid qualified name") };
+        };
+        arr.iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_ascii_lowercase)
+                    .ok_or_else(|| AqsError::new(ErrorCode::SqlNotAllowed, "invalid qualified name"))
+            })
+            .collect()
+    }
+
     fn function(&self, f: &Value, kind: &str) -> Result<(), AqsError> {
         let name = f["function_name"].as_str().unwrap_or_default().to_ascii_lowercase();
-        let path: Vec<String> = f["qualified_name"]["path"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_ascii_lowercase)
-            .collect();
+        let path = Self::path_parts(f)?;
         let allowed = |n: &str| ALLOWED.contains(&(kind, n));
         let path_ok = match path.as_slice() {
             [] => true,
@@ -192,13 +200,7 @@ impl Walk<'_> {
     }
 
     fn table(&mut self, t: &Value, scope: &Scope) -> Result<(), AqsError> {
-        let path: Vec<String> = t["qualified_name"]["path"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_ascii_lowercase)
-            .collect();
+        let path = Self::path_parts(t)?;
         let legacy = t["table_name"].as_str().unwrap_or_default().to_ascii_lowercase();
         let (name, qualified) = match path.as_slice() {
             [n] => (n, false),
@@ -219,5 +221,22 @@ impl Walk<'_> {
             return Ok(());
         }
         refuse(format!("dataset \"{name}\" does not exist or is not granted to this key"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn path_parts_rejects_non_strings() {
+        assert_eq!(
+            Walk::path_parts(&json!({ "qualified_name": { "path": ["main", "Sales"] } })).unwrap(),
+            ["main", "sales"]
+        );
+        assert!(Walk::path_parts(&json!({ "qualified_name": { "path": null } })).unwrap().is_empty());
+        assert!(Walk::path_parts(&json!({ "qualified_name": { "path": ["main", 123] } })).is_err());
+        assert!(Walk::path_parts(&json!({ "qualified_name": { "path": "sales" } })).is_err());
     }
 }
