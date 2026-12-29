@@ -67,6 +67,9 @@ fn policy_refuses_everything_but_selects_on_granted_datasets() {
     }
     assert_eq!(f.code(&format!("SELECT * FROM '{a}'")), SqlNotAllowed);
     assert_eq!(f.code(&format!("SELECT * FROM read_parquet('{a}')")), SqlNotAllowed);
+    assert_eq!(f.code("SELECT pg_catalog.abs(-1)"), SqlNotAllowed);
+    assert_eq!(f.code("SELECT system.main.abs(-1)"), SqlNotAllowed);
+    assert_eq!(f.code("SELECT * FROM system.main.range(2)"), SqlNotAllowed);
     assert_eq!(f.code("SELEC 1"), SqlError);
     let deep = format!("SELECT {}1{}", "(1+".repeat(3000), ")".repeat(3000));
     assert!(f.query(&deep).is_err());
