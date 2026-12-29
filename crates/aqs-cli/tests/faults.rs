@@ -4,7 +4,10 @@ mod common;
 
 use common::*;
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::{
+    process::Command,
+    time::{Duration, Instant},
+};
 
 const OPEN: &str = "SELECT count(*) FROM queries WHERE state IN ('QUEUED', 'RUNNING', 'FINALIZING')";
 
@@ -253,6 +256,34 @@ async fn graceful_restart_loses_nothing() {
     for id in ids {
         assert_eq!(a.wait_final(&id).await["state"], "SUCCEEDED");
     }
+}
+
+/// A job that recycled a worker right before SIGTERM still gets the replacement.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_waits_for_a_replacement_worker() {
+    let mut s = Stack::start(1).await;
+    let (a, b) = (s.project("a").await, s.project("b").await);
+    a.rows("SELECT 1").await;
+    let guard = s.workers[0].pid().to_string();
+    let signal = |name: &str| assert!(Command::new("kill").args([name, &guard]).status().unwrap().success());
+    // A stopped guard cannot replace the worker until the shutdown has begun.
+    signal("-STOP");
+    b.submit("SELECT 1::INTEGER").await;
+    let until = Instant::now() + Duration::from_secs(10);
+    while !s.metrics().await.lines().any(|l| l == "aqs_queue_depth 0") {
+        assert!(Instant::now() < until, "not dispatched");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let server = s.server.take().unwrap();
+    let started = Instant::now();
+    let stopped = tokio::task::spawn_blocking(|| server.stop());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let ready = a.http.get(format!("{}/metrics", s.internal)).send().await.unwrap();
+    assert_eq!(ready.status(), 200, "metrics stay up while jobs finish");
+    signal("-CONT");
+    stopped.await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    assert_eq!(s.sql::<i64>("SELECT count(*) FROM queries WHERE state <> 'SUCCEEDED'").await, [0]);
 }
 
 /// A version without a task would block its dataset for ever.

@@ -47,7 +47,9 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
     // Before anything can be submitted: settle what the previous run left behind.
     housekeeping::recover(&app).await?;
     let stop = CancellationToken::new();
-    app.pool.listen(&app.cfg.worker_socket, stop.clone()).context("worker socket")?;
+    // Running jobs still need replacement workers, metrics and probes after `stop`.
+    let drained = CancellationToken::new();
+    app.pool.listen(&app.cfg.worker_socket, drained.clone()).context("worker socket")?;
     let initial = app.dependencies_up().await;
     app.set_dependencies_up(initial);
     metrics::gauge!("aqs_database_up").set(f64::from(u8::from(initial.0)));
@@ -67,7 +69,7 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
         signal.cancel();
     });
     let internal_router = api::internal_router(app.clone(), metrics.clone());
-    let internal_stop = stop.clone();
+    let internal_stop = drained.clone();
     tokio::spawn(async move {
         if let Err(e) =
             axum::serve(internal, internal_router).with_graceful_shutdown(internal_stop.cancelled_owned()).await
@@ -75,7 +77,7 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
             tracing::error!(error = %e, "internal listener failed");
         }
     });
-    let upkeep_stop = stop.clone();
+    let upkeep_stop = drained.clone();
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -94,6 +96,7 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
     // Let running work finish; the next start marks the rest as retryable.
     app.tasks.close();
     let _ = tokio::time::timeout(grace, app.tasks.wait()).await;
+    drained.cancel();
     tracing::info!("server stopped");
     Ok(())
 }

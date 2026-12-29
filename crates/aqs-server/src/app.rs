@@ -225,14 +225,9 @@ impl AppState {
     pub async fn check_rate(&self, project: Uuid) -> Result<(), AqsError> {
         let l = self.limits(project).await?;
         let key = (l.requests_per_second, l.request_burst);
-        let limiter = match self.rates.get(&project) {
-            Some((rps, burst, lim)) if (rps, burst) == key => lim,
-            _ => {
-                let lim = new_limiter(key.0, key.1);
-                self.rates.insert(project, (key.0, key.1, lim.clone()));
-                lim
-            }
-        };
+        // One step, so that requests arriving together share one limiter.
+        let new = || (key.0, key.1, new_limiter(key.0, key.1));
+        let (_, _, limiter) = self.rates.entry(project).or_insert_with_if(new, |r| (r.0, r.1) != key).into_value();
         limiter.check().map_err(|_| {
             counter!("aqs_rate_limited_total").increment(1);
             AqsError::new(ErrorCode::RateLimited, "too many requests for this project").retry_after(1)

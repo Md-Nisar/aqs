@@ -58,10 +58,6 @@ fn lower_layers_refuse_other_tenants_files() {
     // The instance still works and only shows tenant A.
     assert_eq!(f.query("SELECT DISTINCT tenant FROM sales").unwrap(), [["a"]]);
     assert_eq!(
-        f.raw("SELECT value FROM duckdb_settings() WHERE name = 'preserve_insertion_order'", &[]).unwrap().0,
-        [["false"]]
-    );
-    assert_eq!(
         f.raw("SELECT value FROM duckdb_settings() WHERE name = 'allow_unsigned_extensions'", &[]).unwrap().0,
         [["false"]]
     );

@@ -97,15 +97,13 @@ async fn generation(cfg: &WorkerConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Removes everything earlier generations left inside the dedicated spill directory.
+/// Removes what earlier generations left. Only touches directories named by the guard: the
+/// setting may point at a directory with other contents, and an engine can write only to its own.
 fn clean_spill(dir: &Path) -> anyhow::Result<()> {
     for entry in fs::read_dir(dir).context("spill directory")? {
         let entry = entry?;
-        let path = entry.path();
-        if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(&path).context("cannot wipe the spill directory")?;
-        } else {
-            fs::remove_file(&path).context("cannot wipe the spill directory")?;
+        if entry.file_name().to_str().is_some_and(|n| Uuid::parse_str(n).is_ok()) {
+            fs::remove_dir_all(entry.path()).context("cannot wipe the spill directory")?;
         }
     }
     Ok(())
@@ -125,13 +123,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clean_spill_removes_all_entries() {
-        let dir = std::env::temp_dir().join(format!("aqs-clean-spill-{}", Uuid::new_v4()));
-        fs::create_dir_all(dir.join(Uuid::new_v4().to_string())).unwrap();
-        fs::create_dir_all(dir.join("stray-dir")).unwrap();
-        fs::write(dir.join("stray-file"), b"x").unwrap();
-        clean_spill(&dir).unwrap();
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
-        fs::remove_dir(&dir).unwrap();
+    fn clean_spill_only_removes_what_the_guard_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join(Uuid::new_v4().to_string());
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("spilled"), b"x").unwrap();
+        fs::create_dir(dir.path().join("lost+found")).unwrap();
+        fs::write(dir.path().join("file"), b"x").unwrap();
+        clean_spill(dir.path()).unwrap();
+        assert!(!old.exists() && dir.path().join("lost+found").exists() && dir.path().join("file").exists());
     }
 }

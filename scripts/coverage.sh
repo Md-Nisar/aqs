@@ -20,12 +20,17 @@ export RUSTC_WORKSPACE_WRAPPER="$out/rustc" CARGO_TARGET_DIR="$out/build" CARGO_
 export CARGO_PROFILE_DEV_DEBUG=0 LLVM_PROFILE_FILE="$out/profiles/%p%c.profraw"
 scripts/test.sh >&2
 
+# A process killed while it starts leaves an unreadable profile.
 valid=""
+skipped=0
 for f in "$out"/profiles/*.profraw; do
   if [ -f "$f" ] && "$bin/llvm-profdata" show "$f" >/dev/null 2>&1; then
     valid="$valid $f"
+  else
+    skipped=$((skipped + 1))
   fi
 done
+echo "unreadable coverage profiles skipped: $skipped" >&2
 [ -n "$valid" ] || { echo "no valid coverage profiles found" >&2; exit 1; }
 # shellcheck disable=SC2086
 "$bin/llvm-profdata" merge -sparse $valid -o "$out/all.profdata"

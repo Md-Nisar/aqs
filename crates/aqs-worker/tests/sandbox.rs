@@ -34,6 +34,16 @@ fn a_confined_process_is_confined() {
         refused("prlimit64", libc::syscall(libc::SYS_prlimit64, 0, libc::RLIMIT_NOFILE, 0, 0));
         refused("prctl PR_SET_PDEATHSIG", libc::syscall(libc::SYS_prctl, libc::PR_SET_PDEATHSIG, 0, 0, 0, 0));
         refused("prctl PR_SET_DUMPABLE", libc::syscall(libc::SYS_prctl, libc::PR_SET_DUMPABLE, 1, 0, 0, 0));
+        refused("fsmount", libc::syscall(libc::SYS_fsmount, -1, 0, 0));
+        refused("fsconfig", libc::syscall(libc::SYS_fsconfig, -1, 0, 0, 0, 0));
+        refused("fspick", libc::syscall(libc::SYS_fspick, -1, 0, 0));
+        refused("mount_setattr", libc::syscall(libc::SYS_mount_setattr, -1, 0, 0, 0, 0));
+        #[cfg(target_arch = "x86_64")]
+        {
+            refused("symlink", libc::syscall(libc::SYS_symlink, c"a".as_ptr(), c"b".as_ptr()));
+            refused("link", libc::syscall(libc::SYS_link, c"a".as_ptr(), c"b".as_ptr()));
+            refused("mknod", libc::syscall(libc::SYS_mknod, c"b".as_ptr(), libc::S_IFIFO, 0));
+        }
         // The same calls through the x32 numbers. ENOSYS would mean that only the kernel
         // configuration stands in the way.
         #[cfg(target_arch = "x86_64")]

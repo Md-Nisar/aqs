@@ -1,6 +1,7 @@
 mod common;
 use aqs_core::ErrorCode::*;
 use aqs_protocol::Param;
+use aqs_worker::{WorkerConfig, engine::Engine};
 use common::*;
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,35 @@ fn parameters_are_bound() {
     assert_eq!(rows, [["6", "a' OR 1=1", "true", "true", "1.5"]]);
     assert_eq!(f.query_with("SELECT count(*) FROM sales WHERE id < ?", &[Param::Int(10)]).unwrap(), [["10"]]);
     assert_eq!(f.query("SELECT ?").unwrap_err().code, SqlError);
+}
+
+/// Row order carries meaning: sorted files are read faster, and pages of a result must not
+/// change between runs. DuckDB gives it up with `preserve_insertion_order = false`.
+#[test]
+fn rows_keep_the_order_of_their_file() {
+    let f = fixture_with(|c| {
+        c.threads = 4;
+        c.memory_mb = 1024;
+    });
+    let csv = f.path("a/sorted.csv");
+    let text: String = (0..2_000_000).map(|i| format!("{i},padding-padding-padding\n")).collect();
+    std::fs::write(&csv, format!("id,p\n{text}")).unwrap();
+    let cfg = WorkerConfig {
+        spill_dir: f.dir.path().join("spill"),
+        httpfs_extension: None,
+        threads: 4,
+        memory_mb: 1024,
+        ..Default::default()
+    };
+    let engine = Engine::bind(&cfg, &[], std::slice::from_ref(&csv)).unwrap();
+    let mut out = Rows::default();
+    let columns = engine.sniff_csv(std::slice::from_ref(&csv)).unwrap();
+    assert!(engine.read_csv(&csv, &columns, &mut out).is_ok());
+    assert_eq!(out.0.len(), 2_000_000);
+    assert!(out.0.iter().enumerate().all(|(i, r)| r[0] == i.to_string()), "the CSV file was reordered");
+    for _ in 0..5 {
+        assert_eq!(f.query("SELECT id FROM sales WHERE k = 3 LIMIT 3").unwrap(), [["3"], ["10"], ["17"]]);
+    }
 }
 
 #[test]

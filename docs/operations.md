@@ -96,7 +96,7 @@ Rolling back needs the previous image, and the backup if the schema changed. Ser
 
 One host means planned downtime and no failover. Say so in the service agreement.
 
-**Partition pruning for `queries`:** `query_results` references `queries (id, created_at) ON DELETE CASCADE` and is not partitioned. Before dropping an expired `queries_YYYYMM` partition during long-term retention, delete matching `query_results` rows for that month first (otherwise PostgreSQL blocks `DROP TABLE`).
+**Dropping old `queries` partitions:** nothing does this automatically. `query_results` refers to `queries` and is not partitioned, so PostgreSQL refuses a plain `DROP TABLE`. As the owner role, in this order: delete the `query_results` rows of that month, `ALTER TABLE queries DETACH PARTITION queries_YYYYMM`, then `DROP TABLE queries_YYYYMM`.
 
 ## Measured baseline
 

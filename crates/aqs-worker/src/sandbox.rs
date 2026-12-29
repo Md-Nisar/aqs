@@ -129,6 +129,10 @@ fn limit_syscalls() -> anyhow::Result<()> {
         libc::SYS_open_tree,
         libc::SYS_move_mount,
         libc::SYS_fsopen,
+        libc::SYS_fsconfig,
+        libc::SYS_fsmount,
+        libc::SYS_fspick,
+        libc::SYS_mount_setattr,
         libc::SYS_setrlimit,
         libc::SYS_prlimit64,
         libc::SYS_bind,
@@ -140,7 +144,8 @@ fn limit_syscalls() -> anyhow::Result<()> {
     .map(|nr| (nr, vec![]))
     .collect();
     #[cfg(target_arch = "x86_64")]
-    for nr in [libc::SYS_fork, libc::SYS_vfork] {
+    // The older forms of clone, mknodat, symlinkat and linkat, which only this architecture has.
+    for nr in [libc::SYS_fork, libc::SYS_vfork, libc::SYS_mknod, libc::SYS_symlink, libc::SYS_link] {
         rules.insert(nr, vec![]);
     }
 

@@ -21,8 +21,9 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Largest control frame: a bind with the URLs of many files.
 pub const MAX_FRAME: usize = 64 << 20;
 /// Largest control frame the server accepts from a worker. Short items take far more memory
-/// once decoded, so this bounds what a compromised worker can make the server allocate.
-pub const MAX_REPLY: usize = 512 << 10;
+/// once decoded, so this bounds what a compromised worker can make the server allocate. Still large enough to describe a table of
+/// 10,000 columns with long names.
+pub const MAX_REPLY: usize = 1 << 20;
 /// Largest data frame. Workers split their Arrow output into chunks of this size.
 pub const DATA_CHUNK: usize = 1 << 20;
 
