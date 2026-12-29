@@ -47,9 +47,10 @@ pub async fn watch_dependencies(app: App) {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        let (database, storage) = app.dependencies_up().await;
-        gauge!("aqs_database_up").set(f64::from(u8::from(database)));
-        gauge!("aqs_storage_up").set(f64::from(u8::from(storage)));
+        let state = app.dependencies_up().await;
+        app.set_dependencies_up(state);
+        gauge!("aqs_database_up").set(f64::from(u8::from(state.0)));
+        gauge!("aqs_storage_up").set(f64::from(u8::from(state.1)));
     }
 }
 
@@ -103,13 +104,12 @@ async fn fail_orphans(app: &App, known: &[Uuid]) -> StoreResult<()> {
 
 async fn delete_objects(app: &App) -> StoreResult<u64> {
     let due = app.db.due_deletions().await?;
-    let n = due.len() as u64;
     let results: Vec<StoreResult<()>> = futures_util::stream::iter(due)
         .map(|key| async move {
             match app.objects.delete(&key).await {
                 Ok(()) => app.db.deletion_done(&key).await,
                 Err(e) => {
-                    app.db.deletion_failed(&key).await?;
+                    let _ = app.db.deletion_failed(&key).await;
                     Err(e)
                 }
             }
@@ -117,6 +117,15 @@ async fn delete_objects(app: &App) -> StoreResult<u64> {
         .buffer_unordered(8)
         .collect()
         .await;
-    results.into_iter().collect::<StoreResult<()>>()?;
-    Ok(n)
+    let mut ok = 0u64;
+    for r in results {
+        match r {
+            Ok(()) => ok += 1,
+            Err(e) => {
+                counter!("aqs_housekeeping_failures_total", "step" => "objects").increment(1);
+                tracing::warn!(error = %e, "object deletion failed, continuing batch");
+            }
+        }
+    }
+    Ok(ok)
 }

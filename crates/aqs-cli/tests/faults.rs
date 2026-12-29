@@ -146,8 +146,15 @@ async fn database_outage() {
     let r = a.post("/v1/queries", json!({ "sql": "SELECT 1" })).await;
     assert!(r.headers.contains_key("retry-after"));
     r.fails(503, "SERVICE_UNAVAILABLE");
-    let ready = a.http.get(format!("{}/readyz", s.internal)).send().await.unwrap();
-    assert_eq!(ready.status(), 503);
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let ready = a.http.get(format!("{}/readyz", s.internal)).send().await.unwrap();
+        if ready.status() == 503 {
+            break;
+        }
+        assert!(Instant::now() < until, "readyz stayed {}", ready.status());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     tokio::time::sleep(Duration::from_secs(5)).await;
     s.db_link.restore();
     s.wait_ready().await;

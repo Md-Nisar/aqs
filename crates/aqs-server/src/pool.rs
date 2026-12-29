@@ -63,11 +63,13 @@ struct Worker {
 #[derive(Default)]
 struct State {
     workers: HashMap<Uuid, Worker>,
-    /// Halves of a worker whose other connection has not arrived yet.
-    guards: HashMap<Uuid, UnixStream>,
-    engines: HashMap<Uuid, UnixStream>,
+    /// Halves of a worker whose other connection has not arrived yet, with arrival time.
+    guards: HashMap<Uuid, (UnixStream, Instant)>,
+    engines: HashMap<Uuid, (UnixStream, Instant)>,
     reserved: usize,
 }
+
+const PAIR_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Inner {
     state: Mutex<State>,
@@ -103,8 +105,8 @@ impl Pool {
         }))
     }
 
-    /// Accepts workers until the process ends.
-    pub fn listen(&self, path: &Path) -> anyhow::Result<()> {
+    /// Accepts workers until `stop` is cancelled.
+    pub fn listen(&self, path: &Path, stop: CancellationToken) -> anyhow::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -116,20 +118,28 @@ impl Pool {
         // Workers run as another user of the same group.
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
         let pool = self.clone();
+        let accept_stop = stop.clone();
+        let sock_path = path.to_path_buf();
         tokio::spawn(async move {
             loop {
-                match listener.accept().await {
-                    Ok((stream, _)) => {
-                        let pool = pool.clone();
-                        tokio::spawn(async move {
-                            if let Err(e) = pool.register(stream).await {
-                                tracing::warn!(error = %format!("{e:#}"), "worker connection refused");
-                            }
-                        });
+                tokio::select! {
+                    () = accept_stop.cancelled() => {
+                        let _ = std::fs::remove_file(&sock_path);
+                        return;
                     }
-                    Err(e) => {
-                        tracing::error!(error = %e, "accept failed");
-                        sleep(Duration::from_millis(100)).await;
+                    accepted = listener.accept() => match accepted {
+                        Ok((stream, _)) => {
+                            let pool = pool.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) = pool.register(stream).await {
+                                    tracing::warn!(error = %format!("{e:#}"), "worker connection refused");
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, "accept failed");
+                            sleep(Duration::from_millis(100)).await;
+                        }
                     }
                 }
             }
@@ -138,8 +148,10 @@ impl Pool {
         let pool = self.clone();
         tokio::spawn(async move {
             loop {
-                sleep(Duration::from_secs(1)).await;
-                pool.recycle_stale();
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = sleep(Duration::from_secs(1)) => pool.recycle_stale(),
+                }
             }
         });
         Ok(())
@@ -153,22 +165,14 @@ impl Pool {
             let known = s.workers.len() + s.guards.len().max(s.engines.len());
             anyhow::ensure!(known < self.0.max_workers, "more than {} workers", self.0.max_workers);
             anyhow::ensure!(!s.workers.contains_key(&id), "worker ID is already in use");
-            let (mine, other) = match hello.channel {
-                Channel::Guard => (&mut s.guards, id),
-                Channel::Engine => (&mut s.engines, id),
+            let mine = match hello.channel {
+                Channel::Guard => &mut s.guards,
+                Channel::Engine => &mut s.engines,
             };
-            anyhow::ensure!(mine.insert(other, stream).is_none(), "duplicate connection");
+            anyhow::ensure!(mine.insert(id, (stream, Instant::now())).is_none(), "duplicate connection");
             if s.guards.contains_key(&id) && s.engines.contains_key(&id) {
-                (s.guards.remove(&id).unwrap(), s.engines.remove(&id).unwrap())
+                (s.guards.remove(&id).expect("checked").0, s.engines.remove(&id).expect("checked").0)
             } else {
-                drop(s);
-                let pool = self.clone();
-                tokio::spawn(async move {
-                    sleep(Duration::from_secs(10)).await;
-                    let mut s = lock_unpoisoned(&pool.0.state);
-                    s.guards.remove(&id);
-                    s.engines.remove(&id);
-                });
                 return Ok(());
             }
         };
@@ -337,7 +341,10 @@ impl Pool {
     fn recycle_stale(&self) {
         let now = Instant::now();
         let mut any = false;
-        for w in lock_unpoisoned(&self.0.state).workers.values_mut() {
+        let mut s = lock_unpoisoned(&self.0.state);
+        s.guards.retain(|_, (_, at)| now.duration_since(*at) < PAIR_TIMEOUT);
+        s.engines.retain(|_, (_, at)| now.duration_since(*at) < PAIR_TIMEOUT);
+        for w in s.workers.values_mut() {
             if let Phase::Idle { since, expires, .. } = &w.phase
                 && (now.duration_since(*since) > self.0.warm || *expires <= now)
             {
@@ -346,6 +353,7 @@ impl Pool {
                 any = true;
             }
         }
+        drop(s);
         if any {
             self.changed();
         }

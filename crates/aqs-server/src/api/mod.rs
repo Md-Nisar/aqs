@@ -336,7 +336,7 @@ pub fn router(app: App) -> Router {
 /// Metrics and probes, on the internal listener only.
 pub fn internal_router(app: App, metrics: metrics_exporter_prometheus::PrometheusHandle) -> Router {
     async fn ready(Extension(app): Extension<App>) -> (StatusCode, Json<serde_json::Value>) {
-        let (database, storage) = app.dependencies_up().await;
+        let (database, storage) = app.cached_dependencies_up();
         let workers = app.pool.worker_count();
         let ok = database && storage && workers > 0;
         let body = serde_json::json!({
