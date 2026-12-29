@@ -56,6 +56,17 @@ async fn results_errors_and_types() {
     a.post("/v1/queries", json!({ "sql": "SELECT ?", "params": [[1]] })).await.fails(400, "INVALID_REQUEST");
     Api::new(&s.base, "aqs_000000000000_x").get("/v1/queries").await.fails(401, "UNAUTHENTICATED");
     a.get("/v1/nope").await.fails(404, "NOT_FOUND");
+    a.delete("/v1/queries").await.fails(405, "INVALID_REQUEST");
+    let raw_405 = a.request(Method::DELETE, "/v1/queries").send().await.unwrap();
+    assert_eq!(raw_405.status(), 405);
+    assert!(
+        raw_405.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").contains("application/json")
+    );
+    Api::finish(
+        a.request(Method::POST, "/v1/queries").header("idempotency-key", "bad key").json(&json!({ "sql": "SELECT 1" })),
+    )
+    .await
+    .fails(400, "INVALID_REQUEST");
 
     // Stored text is only shown to its author and to admins, never listed.
     let id = v["id"].as_str().unwrap();

@@ -58,12 +58,16 @@ pub async fn dispatch_loop(app: App, stop: CancellationToken) {
             app.tasks.spawn(async move {
                 // Runs the job in its own task so that a panic cannot leak the slot.
                 let inner = task.clone();
-                let run = tokio::spawn(async move {
-                    match job {
-                        Job::Query(id) => run_query(&inner, project, id, slot).await,
-                        Job::Ingest(job) => crate::ingest::run(&inner, job, slot).await,
-                    }
-                });
+                let span = tracing::info_span!("job", job_id = %id, %project);
+                let run = tokio::spawn(tracing::Instrument::instrument(
+                    async move {
+                        match job {
+                            Job::Query(id) => run_query(&inner, project, id, slot).await,
+                            Job::Ingest(job) => crate::ingest::run(&inner, job, slot).await,
+                        }
+                    },
+                    span,
+                ));
                 if let Err(e) = run.await {
                     tracing::error!(error = %e, "a job task failed");
                 }
