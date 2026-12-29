@@ -199,7 +199,11 @@ async fn json_page(
 ) -> Result<PageView, AqsError> {
     let _pass = if r.inline_data.is_none() { Some(app.reads.enter(project).await?) } else { None };
     let page = app.results.page(q, r, cursor, limit).await?;
-    let (rows, count) = json::rows(&page.batches, app.cfg.results.page_bytes)?;
+    let max_bytes = app.cfg.results.page_bytes;
+    let batches = page.batches;
+    let (rows, count) = tokio::task::spawn_blocking(move || json::rows(&batches, max_bytes))
+        .await
+        .map_err(|_| AqsError::internal())??;
     let next_cursor = if count < page.rows { Some(app.results.cursor_after(q, cursor, count)?) } else { page.next };
     let rows = String::from_utf8(rows).ok().and_then(|s| RawValue::from_string(s).ok()).ok_or_else(|| {
         tracing::error!(query = %q, "encoder produced invalid JSON");
@@ -479,12 +483,14 @@ pub async fn results(
     if arrow {
         let pass = if r.inline_data.is_none() { Some(app.reads.enter(q.project_id).await?) } else { None };
         let page = app.results.page(id, &r, p.cursor.as_deref(), limit).await?;
-        let body = arrow_stream(&page)?;
+        let next_cursor = page.next.clone();
+        let body =
+            tokio::task::spawn_blocking(move || arrow_stream(&page)).await.map_err(|_| AqsError::internal())??;
         record_read(&app, &q, body.len()).await;
         // The place is taken until the client has received the page.
         let body = Bytes::from_owner(Held { body, _pass: pass });
         let mut res = ([(header::CONTENT_TYPE, ARROW)], body).into_response();
-        if let Some(c) = page.next.and_then(|c| c.parse().ok()) {
+        if let Some(c) = next_cursor.and_then(|c| c.parse().ok()) {
             res.headers_mut().insert("aqs-next-cursor", c);
         }
         return Ok(res);

@@ -51,14 +51,42 @@ fn encode_ipc(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Vec<u8>, Aq
     let write = || -> Result<Vec<u8>, arrow::error::ArrowError> {
         let options = IpcWriteOptions::default().try_with_compression(Some(CompressionType::ZSTD))?;
         let mut w = StreamWriter::try_new_with_options(Vec::new(), schema, options)?;
-        // DuckDB produces batches of 2,048 rows, too small to compress or store well.
-        let all = concat_batches(schema, batches)?;
-        let mut at = 0;
-        while at < all.num_rows() {
-            let n = ROWS_PER_BATCH.min(all.num_rows() - at);
-            w.write(&all.slice(at, n))?;
-            at += n;
+        // DuckDB produces batches of 2,048 rows; combine only small runs up to ROWS_PER_BATCH
+        // instead of concatenating the entire segment at once (which doubles peak memory).
+        let mut pending: Vec<RecordBatch> = Vec::new();
+        let mut pending_rows = 0usize;
+        let flush_pending = |w: &mut StreamWriter<Vec<u8>>, pending: &mut Vec<RecordBatch>, rows: &mut usize| {
+            if pending.is_empty() {
+                return Ok(());
+            }
+            if pending.len() == 1 {
+                w.write(&pending.pop().expect("len == 1"))?;
+            } else {
+                let chunk = concat_batches(schema, pending.iter())?;
+                pending.clear();
+                w.write(&chunk)?;
+            }
+            *rows = 0;
+            Ok::<_, arrow::error::ArrowError>(())
+        };
+        for batch in batches {
+            let mut at = 0;
+            while at < batch.num_rows() {
+                let space = ROWS_PER_BATCH.saturating_sub(pending_rows);
+                let n = space.min(batch.num_rows() - at);
+                if n == batch.num_rows() && at == 0 {
+                    pending.push(batch.clone());
+                } else {
+                    pending.push(batch.slice(at, n));
+                }
+                pending_rows += n;
+                at += n;
+                if pending_rows >= ROWS_PER_BATCH {
+                    flush_pending(&mut w, &mut pending, &mut pending_rows)?;
+                }
+            }
         }
+        flush_pending(&mut w, &mut pending, &mut pending_rows)?;
         w.into_inner()
     };
     write().map_err(encode_error)
@@ -139,6 +167,7 @@ impl ResultSink {
                 return Ok(Written { body: ResultBody::Inline(data), rows, segments: 0, bytes });
             }
             let key = format!("{}{:05}.arrow", self.prefix, 0);
+            self.wrote = true;
             let stored = self.objects.put(&key, data).await?;
             self.segments.push(Segment { key, rows, bytes: stored.size });
         } else if !self.pending.is_empty() {
@@ -146,6 +175,7 @@ impl ResultSink {
         }
         let manifest = Manifest { version: 1, query_id, columns: columns(schema), segments: self.segments };
         let key = format!("{}manifest.json", self.prefix);
+        self.wrote = true;
         self.objects.put(&key, serde_json::to_vec(&manifest).map_err(encode_error)?).await?;
         Ok(Written {
             body: ResultBody::Manifest(key),
@@ -276,8 +306,9 @@ impl ResultReader {
         if row.purged_at.is_some() || row.expires_at <= time::OffsetDateTime::now_utc() {
             return Err(gone());
         }
-        let (rows, segments) = if let Some(data) = &row.inline_data {
-            (rows_of(data)?, 1)
+        let (rows, segments) = if let Some(data) = row.inline_data.clone() {
+            let rows = tokio::task::spawn_blocking(move || rows_of(&data)).await.map_err(encode_error)??;
+            (rows, 1)
         } else {
             let manifest = self.manifest(row.manifest_key.as_deref().ok_or_else(gone)?).await?;
             let segment = manifest
@@ -342,4 +373,28 @@ pub fn arrow_stream(page: &Page) -> Result<Vec<u8>, AqsError> {
         w.into_inner()
     };
     write().map_err(encode_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::Int64Array;
+
+    #[test]
+    fn encode_ipc_chunks_without_losing_rows() {
+        let batch = |start: i64, len: usize| {
+            RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from_iter_values(start..start + len as i64)) as _)])
+                .unwrap()
+        };
+        let batches = vec![batch(0, 1000), batch(1000, 10_000), batch(11_000, 20_000), batch(31_000, 500)];
+        let schema = batches[0].schema();
+        let bytes = encode_ipc(&schema, &batches).unwrap();
+        let decoded = rows_of(&bytes).unwrap();
+        let total: usize = decoded.1.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total, 31_500);
+        let first = decoded.1[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(first.value(0), 0);
+        let last_batch = decoded.1.last().unwrap().column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(last_batch.value(last_batch.len() - 1), 31_499);
+    }
 }
