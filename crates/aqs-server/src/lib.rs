@@ -46,12 +46,16 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
 
     // Before anything can be submitted: settle what the previous run left behind.
     housekeeping::recover(&app).await?;
-    app.pool.listen(&app.cfg.worker_socket).context("worker socket")?;
+    let stop = CancellationToken::new();
+    app.pool.listen(&app.cfg.worker_socket, stop.clone()).context("worker socket")?;
+    let initial = app.dependencies_up().await;
+    app.set_dependencies_up(initial);
+    metrics::gauge!("aqs_database_up").set(f64::from(u8::from(initial.0)));
+    metrics::gauge!("aqs_storage_up").set(f64::from(u8::from(initial.1)));
     tokio::spawn(housekeeping::watch_dependencies(app.clone()));
     tokio::spawn(housekeeping::run(app.clone()));
     tracing::info!(api = %api.local_addr()?, internal = %internal.local_addr()?, "server started");
 
-    let stop = CancellationToken::new();
     let signal = stop.clone();
     tokio::spawn(scheduler::dispatch_loop(app.clone(), stop.clone()));
     tokio::spawn(async move {
@@ -63,11 +67,21 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
         signal.cancel();
     });
     let internal_router = api::internal_router(app.clone(), metrics.clone());
-    tokio::spawn(async move { axum::serve(internal, internal_router).await });
+    let internal_stop = stop.clone();
+    tokio::spawn(async move {
+        if let Err(e) =
+            axum::serve(internal, internal_router).with_graceful_shutdown(internal_stop.cancelled_owned()).await
+        {
+            tracing::error!(error = %e, "internal listener failed");
+        }
+    });
+    let upkeep_stop = stop.clone();
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            metrics.run_upkeep();
+            tokio::select! {
+                () = upkeep_stop.cancelled() => return,
+                () = tokio::time::sleep(Duration::from_secs(5)) => metrics.run_upkeep(),
+            }
         }
     });
     let serve = axum::serve(api, api::router(app.clone()).into_make_service_with_connect_info::<SocketAddr>())

@@ -46,6 +46,8 @@ fn lower_layers_refuse_other_tenants_files() {
         "SET threads = 64".into(),
         "RESET lock_configuration".into(),
         "SET lock_configuration = false".into(),
+        "SET preserve_insertion_order = true".into(),
+        "SET allow_unsigned_extensions = true".into(),
         "SELECT * FROM read_text('http://169.254.169.254/latest/meta-data/')".into(),
         "SELECT * FROM read_parquet('s3://bucket/x.parquet')".into(),
     ];
@@ -55,6 +57,14 @@ fn lower_layers_refuse_other_tenants_files() {
     assert!(!f.dir.path().join("b/out.csv").exists());
     // The instance still works and only shows tenant A.
     assert_eq!(f.query("SELECT DISTINCT tenant FROM sales").unwrap(), [["a"]]);
+    assert_eq!(
+        f.raw("SELECT value FROM duckdb_settings() WHERE name = 'preserve_insertion_order'", &[]).unwrap().0,
+        [["false"]]
+    );
+    assert_eq!(
+        f.raw("SELECT value FROM duckdb_settings() WHERE name = 'allow_unsigned_extensions'", &[]).unwrap().0,
+        [["false"]]
+    );
 }
 
 #[test]

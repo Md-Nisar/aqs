@@ -96,6 +96,8 @@ Rolling back needs the previous image, and the backup if the schema changed. Ser
 
 One host means planned downtime and no failover. Say so in the service agreement.
 
+**Partition pruning for `queries`:** `query_results` references `queries (id, created_at) ON DELETE CASCADE` and is not partitioned. Before dropping an expired `queries_YYYYMM` partition during long-term retention, delete matching `query_results` rows for that month first (otherwise PostgreSQL blocks `DROP TABLE`).
+
 ## Measured baseline
 
 `scripts/load_test.py` against the Compose deployment on one 4-core, 15 GB machine: 4 workers with 1 CPU and 2 GB each, 2 projects, 500,000 rows per project, a mix of point lookups, aggregations and top-100 sorts. The load generator ran on the same machine. No query failed.

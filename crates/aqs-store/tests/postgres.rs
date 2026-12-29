@@ -101,6 +101,18 @@ async fn row_level_security_hides_other_projects_even_without_a_filter() {
     assert!(r.unwrap_err().to_string().contains("row-level security"));
     drop(tx);
 
+    let mut tx = db.begin(Scope::Project(a.project_id.unwrap())).await.unwrap();
+    let dup = sqlx::query(
+        "INSERT INTO storage_connections (id, project_id, provider, prefix) VALUES ($1, $2, 'managed', $3)",
+    )
+    .bind(new_id())
+    .bind(a.project_id.unwrap())
+    .bind(format!("dup/{}", new_id()))
+    .execute(&mut *tx)
+    .await;
+    assert!(dup.unwrap_err().to_string().contains("unique"));
+    drop(tx);
+
     // Every table the service can use has policies that also bind its owner. Partitions
     // inherit none, so the service must not be able to open them.
     let mut tx = db.begin(Scope::System).await.unwrap();
