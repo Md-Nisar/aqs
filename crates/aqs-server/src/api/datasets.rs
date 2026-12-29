@@ -207,9 +207,9 @@ pub async fn upload(
         let project = caller.project()?;
         let d = app.db.dataset(&caller.principal, &name, Permission::Write).await?;
         let visible = filename.len() <= 200 && !filename.chars().any(|c| c.is_control() || matches!(c, '/' | '\\'));
-        let format = match filename.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()) {
-            Some(e) if visible && e == "parquet" => "parquet",
-            Some(e) if visible && e == "csv" => "csv",
+        let format = match filename.rsplit_once('.') {
+            Some((stem, ext)) if visible && !stem.is_empty() && ext.eq_ignore_ascii_case("parquet") => "parquet",
+            Some((stem, ext)) if visible && !stem.is_empty() && ext.eq_ignore_ascii_case("csv") => "csv",
             _ => return Err(AqsError::invalid("file names are up to 200 characters and end in .parquet or .csv")),
         };
         let _pass = app.uploads.enter(project).await?;

@@ -14,6 +14,8 @@ async fn versions_csv_and_bad_files() {
     a.post("/v1/datasets", json!({ "name": "t" })).await.fails(409, "CONFLICT");
     a.post("/v1/datasets/t/versions", json!({})).await.fails(409, "CONFLICT");
     a.upload("t", "x.txt", vec![1]).await.fails(400, "INVALID_REQUEST");
+    a.upload("t", ".parquet", vec![1]).await.fails(400, "INVALID_REQUEST");
+    a.upload("t", ".csv", vec![1]).await.fails(400, "INVALID_REQUEST");
     a.upload("t", "a%2Fb.csv", vec![1]).await.fails(400, "INVALID_REQUEST");
 
     // CSV becomes Parquet with inferred types.
