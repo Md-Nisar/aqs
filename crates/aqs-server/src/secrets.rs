@@ -119,7 +119,8 @@ impl Secrets {
             if !same(&mac(&self.cursor, body)[..TAG], tag) {
                 return None;
             }
-            postcard::from_bytes::<Cursor>(body).ok().filter(|c| c.query == query)
+            let (c, rest) = postcard::take_from_bytes::<Cursor>(body).ok()?;
+            (rest.is_empty() && c.query == query).then_some(c)
         };
         open().ok_or_else(|| AqsError::new(ErrorCode::InvalidRequest, "the cursor is not valid for this query"))
     }
@@ -166,5 +167,10 @@ mod tests {
             assert!(s.open_cursor(q, std::str::from_utf8(&t).unwrap()).is_err(), "byte {i}");
         }
         assert!(s.open_cursor(q, "").is_err());
+        let mut body = postcard::to_stdvec(&Cursor { query: q, segment: 2, row: 7 }).unwrap();
+        body.push(0);
+        let tag = mac(&s.cursor, &body);
+        body.extend_from_slice(&tag[..TAG]);
+        assert!(s.open_cursor(q, &URL_SAFE_NO_PAD.encode(body)).is_err());
     }
 }
