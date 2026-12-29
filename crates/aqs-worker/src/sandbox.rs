@@ -55,23 +55,38 @@ fn limit_files(cfg: &WorkerConfig) -> anyhow::Result<RulesetStatus> {
     Ok(status.ruleset)
 }
 
-/// Kernels with the x32 ABI accept every system call under a second number, which the
-/// filter below would not recognise. seccompiler has no rule for number ranges.
-#[cfg(target_arch = "x86_64")]
-fn refuse_x32() -> anyhow::Result<()> {
+/// Kernels with alternate ABIs (x32 on x86_64, or 32-bit compat via int 0x80 / OABI)
+/// accept every system call under a different number table. Reject any non-native
+/// `audit_arch` with `KILL_PROCESS` and, on x86_64, refuse the x32 range.
+fn enforce_native_arch() -> anyhow::Result<()> {
     let op = |code: u32, jt, jf, k| seccompiler::sock_filter { code: code as u16, jt, jf, k };
-    seccompiler::apply_filter(&[
-        op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0), // the system call number
+    #[cfg(target_arch = "x86_64")]
+    let native_arch = libc::AUDIT_ARCH_X86_64;
+    #[cfg(target_arch = "aarch64")]
+    let native_arch = libc::AUDIT_ARCH_AARCH64;
+
+    let mut prog = vec![
+        op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 4), // seccomp_data.arch
+        op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 1, 0, native_arch),
+        op(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_KILL_PROCESS),
+    ];
+    #[cfg(target_arch = "x86_64")]
+    prog.extend([
+        op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0), // seccomp_data.nr
         op(libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K, 0, 1, 0x4000_0000),
         op(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
-        op(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ALLOW),
-    ])?;
+    ]);
+    prog.push(op(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ALLOW));
+    seccompiler::apply_filter(&prog)?;
     Ok(())
 }
 
 /// Refuses starting programs, inspecting other processes, opening new Unix sockets
 /// (which could reach the server as a fresh worker) and rarely needed kernel
 /// interfaces with a history of vulnerabilities.
+///
+/// NOTE: `rust-vmm/seccompiler` is archived upstream; track replacing this denylist
+/// with an allowlist filter in a follow-up hardening item.
 fn limit_syscalls() -> anyhow::Result<()> {
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = [
         libc::SYS_execve,
@@ -97,6 +112,7 @@ fn limit_syscalls() -> anyhow::Result<()> {
         libc::SYS_unshare,
         libc::SYS_setns,
         libc::SYS_open_by_handle_at,
+        libc::SYS_name_to_handle_at,
         libc::SYS_init_module,
         libc::SYS_finit_module,
         libc::SYS_kexec_load,
@@ -104,6 +120,16 @@ fn limit_syscalls() -> anyhow::Result<()> {
         libc::SYS_add_key,
         libc::SYS_request_key,
         libc::SYS_personality,
+        libc::SYS_seccomp,
+        libc::SYS_memfd_create,
+        libc::SYS_mknodat,
+        libc::SYS_symlinkat,
+        libc::SYS_linkat,
+        libc::SYS_open_tree,
+        libc::SYS_move_mount,
+        libc::SYS_fsopen,
+        libc::SYS_setrlimit,
+        libc::SYS_prlimit64,
         libc::SYS_bind,
         libc::SYS_listen,
         libc::SYS_accept,
@@ -118,6 +144,14 @@ fn limit_syscalls() -> anyhow::Result<()> {
     }
 
     let cond = |arg, op, value| SeccompCondition::new(arg, SeccompCmpArgLen::Dword, op, value);
+    // Keep PR_SET_NAME/PR_GET_NAME for thread naming, but block disabling PDEATHSIG or re-enabling dumps.
+    rules.insert(
+        libc::SYS_prctl,
+        vec![
+            SeccompRule::new(vec![cond(0, SeccompCmpOp::Eq, libc::PR_SET_PDEATHSIG as u64)?])?,
+            SeccompRule::new(vec![cond(0, SeccompCmpOp::Eq, libc::PR_SET_DUMPABLE as u64)?])?,
+        ],
+    );
     // Threads are allowed, new processes are not.
     let thread = libc::CLONE_THREAD as u64;
     rules.insert(libc::SYS_clone, vec![SeccompRule::new(vec![cond(0, SeccompCmpOp::MaskedEq(thread), 0)?])?]);
@@ -139,8 +173,7 @@ fn limit_syscalls() -> anyhow::Result<()> {
         SeccompAction::Errno(libc::ENOSYS as u32),
         arch,
     )?;
-    #[cfg(target_arch = "x86_64")]
-    refuse_x32()?;
+    enforce_native_arch()?;
     for f in [filter, clone3] {
         let program: BpfProgram = f.try_into()?;
         seccompiler::apply_filter(&program)?;
