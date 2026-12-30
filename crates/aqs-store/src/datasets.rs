@@ -225,9 +225,18 @@ impl Db {
         let project = project_of(p)?;
         let mut tx = self.begin(Scope::Project(project)).await?;
         let d = authorize(&mut tx, p, name, Permission::Write).await?;
-        sqlx::query!("UPDATE datasets SET deleted_at = now() WHERE id = $1 AND project_id = $2", d.id, project)
-            .execute(&mut *tx)
-            .await?;
+        let deleted = sqlx::query!(
+            "UPDATE datasets SET deleted_at = now() WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL",
+            d.id,
+            project
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if deleted == 0 {
+            // Another request was faster. Only one of them is the deletion in the audit log.
+            return Err(AqsError::not_found("dataset").into());
+        }
         tx.commit().await?;
         Ok(())
     }
