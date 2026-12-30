@@ -35,7 +35,7 @@ Spill space is on the Docker data disk, up to `SPILL_MB` per worker.
 ## Deployment notes
 
 - Set `AQS_VERSION` in `.env` to a tag you build, not `local`, so that you can roll back.
-- Put a TLS proxy (Caddy, nginx, a load balancer) in front of `AQS_BIND`.
+- Put a TLS proxy (Caddy, nginx, a load balancer) in front of `AQS_BIND`. It must also limit how long clients may take to send their headers, and how many connections one address may open: the server itself waits without limit, so slow clients could use up its connections.
 - **Objects in AWS S3:** see [below](#aws-s3).
 - **Other object stores outside the host:** workers sit on an internal network. Adapt [`compose.aws.yaml`](../compose.aws.yaml) and [`deploy/s3-gateway.conf.template`](../deploy/s3-gateway.conf.template). A plain CONNECT proxy also works through `AQS_WORKER__HTTP_PROXY`, but it cannot tell buckets apart or refuse writes.
 - Give PostgreSQL its own host or a managed service if you can. Run `aqs migrate --service-role aqs_app` as the owner role, then point `AQS_DATABASE__URL` at the service role.

@@ -225,7 +225,10 @@ async fn register(
             }
             return Err(AqsError::new(ErrorCode::InvalidData, format!("{name}: the file has no rows")));
         };
-        writer.finish().await.map_err(write_error)?;
+        if let Err(e) = writer.finish().await {
+            let _ = writer.into_inner().abort().await;
+            return Err(write_error(e));
+        }
         let written = writer.bytes_written() as u64;
         check_output_size(written, max_output).map_err(|e| AqsError::new(e.code, format!("{name}: {}", e.message)))?;
         sizes[i] = (i64::try_from(written).unwrap_or(i64::MAX), None);
@@ -237,6 +240,9 @@ async fn register(
     let (schema, infos) = result?.inspected.ok_or_else(lost)?;
     if infos.len() != finals.len() {
         return Err(AqsError::new(ErrorCode::WorkerLost, "the worker sent an incomplete inspection"));
+    }
+    if schema.iter().any(|c| c.name.contains('\0') || c.data_type.contains('\0')) {
+        return Err(AqsError::new(ErrorCode::InvalidData, "column names must not contain NUL characters"));
     }
     let mut files: Vec<VersionFile> = job.version.kept.clone();
     for (i, (key, _)) in new.iter().enumerate() {

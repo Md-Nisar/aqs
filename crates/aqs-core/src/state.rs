@@ -166,4 +166,27 @@ mod tests {
         assert!(!r.request_cancel());
         assert!(r.apply(Transition { to: Succeeded, attempt: 1 }));
     }
+
+    #[test]
+    fn final_states_lead_nowhere_and_the_others_somewhere() {
+        for s in QueryState::ALL {
+            let leaves = QueryState::ALL.into_iter().any(|n| s.can_become(n));
+            assert_eq!(s.is_final(), !leaves, "{s:?}");
+        }
+        assert_eq!(Succeeded.sources(), [Finalizing]);
+        assert_eq!(Cancelled.sources(), [Queued, Running]);
+    }
+
+    #[test]
+    fn cancelling_ends_a_waiting_query_and_marks_a_running_one() {
+        let mut waiting = Record::new();
+        assert!(waiting.request_cancel());
+        assert_eq!(waiting.state, Cancelled);
+        let mut running = Record::new();
+        running.apply(Transition { to: Running, attempt: 1 });
+        assert!(running.request_cancel());
+        assert_eq!((running.state, running.cancel_requested), (Running, true));
+        assert!(!running.apply(Transition { to: Finalizing, attempt: 1 }));
+        assert!(running.apply(Transition { to: Cancelled, attempt: 1 }));
+    }
 }

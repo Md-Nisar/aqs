@@ -43,6 +43,7 @@ pub struct SubmitQuery {
     #[schema(value_type = Vec<serde_json::Value>, example = json!([2026]))]
     params: Vec<Box<RawValue>>,
     /// Time limit, counted from submission and including time in the queue.
+    #[schema(minimum = 1)]
     timeout_ms: Option<i64>,
     /// Wait up to this long (at most 30,000) for the query to finish.
     #[serde(default)]

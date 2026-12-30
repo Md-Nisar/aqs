@@ -13,6 +13,7 @@ uuid.workspace = true
 time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
 
 [dev-dependencies]
+serde_json.workspace = true
 proptest = "1"
 
 [lints]

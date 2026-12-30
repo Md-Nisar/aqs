@@ -15,6 +15,7 @@ use uuid::Uuid;
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateKey {
+    #[schema(min_length = 1, max_length = 100)]
     name: String,
     /// `admin`, `writer` or `reader`.
     role: Role,
@@ -36,6 +37,7 @@ pub struct KeyList {
 #[serde(deny_unknown_fields, default)]
 pub struct RotateKey {
     /// How long the old secret keeps working. 24 hours by default, 30 days at most.
+    #[schema(minimum = 0, maximum = 2_592_000)]
     overlap_secs: Option<i64>,
 }
 
@@ -51,6 +53,7 @@ pub struct KeyRotated {
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateProject {
+    #[schema(min_length = 1, max_length = 100)]
     name: String,
 }
 

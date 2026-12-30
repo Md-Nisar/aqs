@@ -180,3 +180,130 @@ async fn the_server_refuses_a_superuser() {
     assert_eq!(out.status.code(), Some(1), "{text}");
     assert!(text.contains("disables project isolation"), "{text}");
 }
+
+/// Every operation in the contract, with every kind of key. An operation that is missing
+/// here fails the test, so a new endpoint cannot skip this decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_operation_checks_the_role() {
+    // The roles whose requests pass the role check. A dataset needs a grant too, so writers
+    // and readers without one get 403 or 404 there: they are not listed.
+    const ANYONE: &[&str] = &["admin", "writer", "reader"];
+    let table: &[(&str, &str, &[&str])] = &[
+        ("GET", "/v1/queries", ANYONE),
+        ("POST", "/v1/queries", ANYONE),
+        ("GET", "/v1/queries/{id}", &["admin"]),
+        ("DELETE", "/v1/queries/{id}", &["admin"]),
+        ("POST", "/v1/queries/{id}/cancel", &["admin"]),
+        ("GET", "/v1/queries/{id}/results", &["admin"]),
+        ("GET", "/v1/datasets", ANYONE),
+        ("POST", "/v1/datasets", &["admin", "writer"]),
+        ("GET", "/v1/datasets/{name}", &["admin"]),
+        ("DELETE", "/v1/datasets/{name}", &["admin"]),
+        ("GET", "/v1/datasets/{name}/files", &["admin"]),
+        ("PUT", "/v1/datasets/{name}/files/{filename}", &["admin"]),
+        ("DELETE", "/v1/datasets/{name}/files/{filename}", &["admin"]),
+        ("GET", "/v1/datasets/{name}/versions", &["admin"]),
+        ("POST", "/v1/datasets/{name}/versions", &["admin"]),
+        ("GET", "/v1/datasets/{name}/versions/{version}", &["admin"]),
+        ("GET", "/v1/datasets/{name}/grants", &["admin"]),
+        ("PUT", "/v1/datasets/{name}/grants", &["admin"]),
+        ("DELETE", "/v1/datasets/{name}/grants/{grant_id}", &["admin"]),
+        ("GET", "/v1/keys", &["admin"]),
+        ("POST", "/v1/keys", &["admin"]),
+        ("DELETE", "/v1/keys/{id}", &["admin"]),
+        ("POST", "/v1/keys/{id}/rotate", &["admin"]),
+        ("GET", "/v1/limits", ANYONE),
+        ("GET", "/v1/usage", &["admin"]),
+        ("GET", "/v1/audit-logs", &["admin"]),
+        ("GET", "/v1/projects", &["org"]),
+        ("POST", "/v1/projects", &["org"]),
+        ("GET", "/v1/projects/{id}/limits", &["org"]),
+        ("PUT", "/v1/projects/{id}/limits", &["org"]),
+    ];
+    let spec: serde_json::Value = serde_json::from_str(include_str!("../../../docs/openapi.json")).unwrap();
+    let mut documented: Vec<_> = spec["paths"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .flat_map(|(p, ops)| ops.as_object().unwrap().keys().map(move |m| format!("{} {p}", m.to_uppercase())))
+        .collect();
+    let mut listed: Vec<_> = table.iter().map(|(m, p, _)| format!("{m} {p}")).collect();
+    documented.sort();
+    listed.sort();
+    assert_eq!(documented, listed);
+
+    let s = Stack::start(1).await;
+    let admin = s.project("a").await;
+    let (writer, _) = admin.new_key("writer").await;
+    let (reader, _) = admin.new_key("reader").await;
+    let stranger = s.project("b").await;
+    let nobody = Api::new(&s.base, "aqs_000000000000_not-a-key");
+    for p in [&admin, &stranger] {
+        s.set_limits(p, json!({ "requests_per_second": 1000, "request_burst": 5000 })).await;
+    }
+    let limits = admin.get("/v1/limits").await.ok(200);
+
+    for (method, path, allowed) in table {
+        let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+        for (who, key) in [
+            ("admin", &admin),
+            ("writer", &writer),
+            ("reader", &reader),
+            ("org", &s.org),
+            ("stranger", &stranger),
+            ("nobody", &nobody),
+        ] {
+            // Fresh things each time: some of the requests delete them.
+            let name = format!("d{}", Uuid::new_v4().simple());
+            if path.contains("{name}") {
+                admin.dataset(&name, "a.parquet", parquet("a", 0, 1)).await;
+                admin.upload(&name, "b.parquet", parquet("b", 0, 1)).await.ok(201);
+            }
+            let grant = json!({ "role": "reader", "permission": "read" });
+            let id = if path.contains("/queries/") {
+                admin.query("SELECT 1").await["id"].as_str().unwrap().to_owned()
+            } else if path.contains("/keys/") {
+                admin.new_key("reader").await.1
+            } else {
+                admin.project.to_string()
+            };
+            let mut grant_id = String::new();
+            if path.contains("{grant_id}") {
+                let g =
+                    admin.send(reqwest::Method::PUT, &format!("/v1/datasets/{name}/grants"), Some(grant.clone())).await;
+                grant_id = g.ok(200)["id"].as_str().unwrap().to_owned();
+            }
+            let url = path
+                .replace("{id}", &id)
+                .replace("{name}", &name)
+                .replace("{filename}", "b.parquet")
+                .replace("{version}", "1")
+                .replace("{grant_id}", &grant_id);
+            let fresh = format!("n{}", Uuid::new_v4().simple());
+            let body = match (method.as_str(), *path) {
+                ("POST", "/v1/queries") => Some(json!({ "sql": "SELECT 1" })),
+                ("POST", "/v1/datasets" | "/v1/projects") => Some(json!({ "name": fresh })),
+                ("POST", "/v1/keys") => Some(json!({ "name": fresh, "role": "reader" })),
+                ("PUT", "/v1/datasets/{name}/grants") => Some(grant),
+                ("PUT", "/v1/projects/{id}/limits") => Some(limits.clone()),
+                ("POST", _) => Some(json!({})),
+                _ => None,
+            };
+            let status = if path.ends_with("{filename}") && method == reqwest::Method::PUT {
+                key.upload(&name, "c.parquet", parquet("c", 0, 1)).await.status.as_u16()
+            } else {
+                key.send(method.clone(), &url, body).await.status.as_u16()
+            };
+            let on_a_thing = path.contains('{');
+            let ok = match who {
+                "nobody" => status == 401,
+                // A project admin elsewhere: own collections work, others' things do not exist.
+                "stranger" if on_a_thing => status == 404 || (status == 403 && path.contains("/projects/")),
+                "stranger" => allowed.contains(&"admin") == (status < 300),
+                who if allowed.contains(&who) => status < 300,
+                _ => status == 403 || (status == 404 && on_a_thing),
+            };
+            assert!(ok, "{method} {path} as {who}: {status}");
+        }
+    }
+}

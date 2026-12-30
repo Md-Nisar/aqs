@@ -50,3 +50,36 @@ impl ProjectLimits {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_limit_has_its_own_range() {
+        type Set = fn(&mut ProjectLimits, i64);
+        // Lowest and highest accepted value, with the other limits at their defaults.
+        let ranges: [(&str, Set, i64, Option<i64>); 8] = [
+            ("max_running", |l, v| l.max_running = v as i32, 1, Some(1000)),
+            ("max_queued", |l, v| l.max_queued = v as i32, 0, Some(100_000)),
+            ("weight", |l, v| l.weight = v as i32, 1, Some(1000)),
+            ("default_timeout_ms", |l, v| l.default_timeout_ms = v, 100, Some(600_000)),
+            ("max_timeout_ms", |l, v| l.max_timeout_ms = v, 60_000, Some(3_600_000)),
+            ("max_result_bytes", |l, v| l.max_result_bytes = v, 1024, None),
+            ("requests_per_second", |l, v| l.requests_per_second = v as i32, 1, None),
+            ("request_burst", |l, v| l.request_burst = v as i32, 1, None),
+        ];
+        assert!(ProjectLimits::default().validate().is_ok());
+        for (name, set, low, high) in ranges {
+            let accepts = |v: i64| {
+                let mut l = ProjectLimits::default();
+                set(&mut l, v);
+                l.validate().is_ok()
+            };
+            assert!(accepts(low) && !accepts(low - 1), "{name}: lowest");
+            if let Some(high) = high {
+                assert!(accepts(high) && !accepts(high + 1), "{name}: highest");
+            }
+        }
+    }
+}

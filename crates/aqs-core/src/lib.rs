@@ -85,7 +85,8 @@ const MAX_ENGINE_MESSAGE: usize = 4000;
 
 /// Removes URLs from an engine message. Worker file locations are presigned, so a
 /// URL in an error message would hand out a temporary credential. Queries can produce
-/// messages of any size, so they are also cut.
+/// messages of any size, so they are also cut. PostgreSQL cannot store NUL characters, so
+/// they are replaced: a query whose error cannot be saved would never end.
 #[must_use]
 pub fn redact_urls(message: &str) -> String {
     let (message, cut) = match message.char_indices().map(|(i, _)| i).find(|i| *i >= MAX_ENGINE_MESSAGE) {
@@ -103,6 +104,7 @@ pub fn redact_urls(message: &str) -> String {
         rest = &tail[end..];
     }
     out.push_str(rest);
+    let mut out = out.replace('\0', "\u{fffd}");
     if cut {
         out.push_str("...");
     }
@@ -123,6 +125,24 @@ fn find_url_scheme(s: &str) -> Option<usize> {
 mod tests {
     use super::*;
 
+    /// The database checks these words and the API uses them, so they must agree.
+    #[test]
+    fn stored_words_are_the_words_of_the_api() {
+        let word = |v: serde_json::Value| v.as_str().unwrap().to_owned();
+        for r in [Role::OrgAdmin, Role::Admin, Role::Writer, Role::Reader] {
+            assert_eq!(r.as_str(), word(serde_json::json!(r)));
+            assert_eq!(Role::parse(r.as_str()), Some(r));
+        }
+        for p in [Permission::Read, Permission::Write] {
+            assert_eq!(p.as_str(), word(serde_json::json!(p)));
+        }
+        for s in QueryState::ALL {
+            assert_eq!(s.as_str(), word(serde_json::json!(s)));
+            assert_eq!(QueryState::parse(s.as_str()), Some(s));
+        }
+        assert_eq!((Role::parse("root"), QueryState::parse("queued")), (None, None));
+    }
+
     #[test]
     fn dataset_names() {
         for ok in ["a", "sales_2026", &"x".repeat(63)] {
@@ -140,6 +160,7 @@ mod tests {
         let upper = "GET HTTPS://s3/a?sig=secret and S3://bucket/key and Http://x/y";
         assert_eq!(redact_urls(upper), "GET <dataset file> and <dataset file> and <dataset file>");
         assert_eq!(redact_urls("no url"), "no url");
+        assert_eq!(redact_urls("no\0url"), "no\u{fffd}url");
         assert!(redact_urls(&"é s3://a ".repeat(1_000_000)).len() < 20_000);
     }
 }

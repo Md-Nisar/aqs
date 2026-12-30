@@ -86,6 +86,8 @@ async fn results_errors_and_types() {
     // Usage and audit saw it all; metrics carry no customer identifiers.
     let days = a.get("/v1/usage").await.ok(200);
     assert!(!days["days"].as_array().unwrap().is_empty(), "{days}");
+    let day = days["days"][0]["day"].as_str().expect("a date, as the contract says");
+    assert!(day.len() == 10 && day.starts_with("20") && day.as_bytes()[4] == b'-', "{day}");
     let audit = a.get("/v1/audit-logs?limit=500").await.ok(200);
     let actions: Vec<_> = audit["entries"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
     for want in ["dataset.create", "dataset.upload", "dataset.commit", "query.submit", "query.delete"] {
@@ -512,4 +514,70 @@ async fn pages_cut_short_continue_where_they_ended() {
             }
         }
     }
+}
+
+/// PostgreSQL cannot store NUL characters, and messages can quote text of any length. Each of
+/// these once left a query open, lost an audit entry, killed a worker or answered 500.
+#[tokio::test(flavor = "multi_thread")]
+async fn nul_characters_and_huge_names() {
+    let s = Stack::start(1).await;
+    let a = s.project("a").await;
+    a.dataset("sales", "a.parquet", parquet("a", 0, 3)).await;
+
+    let q = a.query("SELECT * FROM \"no\0pe\"").await;
+    assert_eq!((&q["state"], &q["error"]["code"]), (&json!("FAILED"), &json!("SQL_NOT_ALLOWED")), "{q}");
+    let huge = "n".repeat(1_500_000);
+    let q = a.query(&format!("SELECT * FROM \"{huge}\"")).await;
+    assert_eq!(q["error"]["code"], "SQL_NOT_ALLOWED");
+    assert!(q["error"]["message"].as_str().unwrap().len() < 5_000);
+    // The values themselves may hold NUL.
+    let r = a.post("/v1/queries", json!({ "sql": "SELECT ?", "params": ["a\0b"], "wait_ms": 20_000 })).await.ok(200);
+    assert_eq!(Api::rows_of(&r), json!([["a\0b"]]));
+
+    for path in ["/v1/datasets/a%00b", "/v1/datasets/sales/files/a%00.csv"] {
+        a.delete(path).await.fails(400, "INVALID_REQUEST");
+    }
+    a.get("/v1/datasets/a%00b").await.fails(400, "INVALID_REQUEST");
+    a.post("/v1/datasets", json!({ "name": "x", "description": "a\0b" })).await.fails(400, "INVALID_REQUEST");
+    a.post("/v1/datasets", json!({ "name": "a\0b" })).await.fails(400, "INVALID_REQUEST");
+    a.post("/v1/keys", json!({ "name": huge, "role": "reader" })).await.fails(400, "INVALID_REQUEST");
+
+    // A file whose column name has a NUL is the file's fault.
+    let odd = parquet_named("i\0d", 3);
+    a.post("/v1/datasets", json!({ "name": "odd" })).await.ok(201);
+    a.upload("odd", "x.parquet", odd).await.ok(201);
+    let v = a.post("/v1/datasets/odd/versions", json!({ "wait_ms": 20_000 })).await.ok(200);
+    assert_eq!((&v["state"], &v["error_code"]), (&json!("FAILED"), &json!("INVALID_DATA")), "{v}");
+
+    let audit = a.get("/v1/audit-logs?limit=500").await.ok(200);
+    let entries = audit["entries"].as_array().unwrap();
+    let count = |action: &str, outcome: &str| {
+        entries.iter().filter(|e| e["action"] == action && e["outcome"] == outcome).count()
+    };
+    assert_eq!(
+        (count("query.policy", "denied"), count("dataset.create", "error"), count("key.create", "error")),
+        (2, 2, 1)
+    );
+    assert!(entries.iter().all(|e| e["target"].as_str().unwrap().len() <= 900));
+}
+
+/// Handlers that change something run in their own task. Their messages must still say which
+/// request they belong to, at any log level: here only warnings are logged.
+#[tokio::test(flavor = "multi_thread")]
+async fn log_messages_name_the_request() {
+    let mut s = Stack::start(0).await;
+    let a = s.project("a").await;
+    s.server.take().unwrap().stop();
+    let log = tempfile::NamedTempFile::new().unwrap();
+    s.start_server_with_log(log.reopen().unwrap().into());
+    while a.request(reqwest::Method::GET, "/v1/limits").send().await.is_err() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    s.execute("ALTER TABLE audit_logs RENAME TO gone").await;
+    let create = a.request(reqwest::Method::POST, "/v1/datasets").json(&json!({ "name": "sales" }));
+    Api::finish(create.header("x-request-id", "req-42")).await.ok(201);
+    let text = std::fs::read_to_string(log.path()).unwrap();
+    let line = text.lines().find(|l| l.contains("audit entry could not be saved")).expect("the message");
+    let line: serde_json::Value = serde_json::from_str(line).unwrap();
+    assert_eq!(line["span"]["request_id"], "req-42", "{line}");
 }

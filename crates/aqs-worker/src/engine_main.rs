@@ -7,7 +7,7 @@ use crate::{
     sandbox,
 };
 use anyhow::{Context, bail};
-use aqs_core::{AqsError, ErrorCode};
+use aqs_core::{AqsError, ErrorCode, redact_urls};
 use aqs_protocol::{DATA_CHUNK, Frame, FromEngine, RunStats, ToEngine, read_frame, write_control, write_data};
 use arrow::{datatypes::SchemaRef, ipc::writer::StreamWriter, record_batch::RecordBatch};
 use std::{
@@ -104,7 +104,7 @@ pub fn run(cfg: WorkerConfig) -> anyhow::Result<()> {
     let engine = match Engine::bind(&cfg, &datasets, &extra_files) {
         Ok(e) => e,
         Err(e) => {
-            write_control(&mut socket, &FromEngine::BindFailed { code: e.code, message: e.message })?;
+            write_control(&mut socket, &FromEngine::BindFailed { code: e.code, message: redact_urls(&e.message) })?;
             return Ok(());
         }
     };
@@ -173,7 +173,8 @@ fn execute(engine: &Engine, socket: &mut UnixStream, p: &Progress, seq: u64, job
     *p.completed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = seq;
     let reply = match result {
         Ok(reply) => reply,
-        Err(RunError::Job(e)) => FromEngine::Failed { code: e.code, message: e.message },
+        // Any message can quote the query, so it is cut to fit in a frame.
+        Err(RunError::Job(e)) => FromEngine::Failed { code: e.code, message: redact_urls(&e.message) },
         Err(RunError::Sink(e)) => return Err(e),
     };
     write_control(socket, &reply)?;

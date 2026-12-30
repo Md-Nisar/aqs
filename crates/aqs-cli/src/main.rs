@@ -168,39 +168,3 @@ fn healthcheck(addr: SocketAddr) -> anyhow::Result<()> {
     anyhow::ensure!(reply.split_whitespace().nth(1) == Some("200"), "not ready: {reply}");
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use std::sync::{Arc, Mutex};
-    use tracing::Instrument;
-
-    #[derive(Clone, Default)]
-    struct Buf(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Buf {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn spawned_handler_keeps_http_request_span() {
-        let buf = Buf::default();
-        let make = {
-            let buf = buf.clone();
-            move || buf.clone()
-        };
-        let sub = tracing_subscriber::fmt().json().with_writer(make).finish();
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        tracing::subscriber::with_default(sub, || {
-            let span = tracing::info_span!("http_request", request_id = "req-42");
-            let fut = span.in_scope(|| async { tracing::info!("mutating") }.in_current_span());
-            rt.block_on(async move { tokio::spawn(fut).await.unwrap() });
-        });
-        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        assert!(out.contains("\"request_id\":\"req-42\""), "missing request_id span in {out}");
-    }
-}

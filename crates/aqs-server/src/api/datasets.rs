@@ -21,7 +21,9 @@ pub struct CreateDataset {
     /// A lower-case letter, then lower-case letters, digits or underscores.
     #[schema(example = "sales")]
     name: String,
+    /// At most 4,000 bytes.
     #[serde(default)]
+    #[schema(max_length = 4000)]
     description: String,
 }
 
@@ -154,6 +156,9 @@ pub async fn create(
         validate_dataset_name(&req.name)?;
         if req.description.len() > 4000 {
             return Err(AqsError::invalid("the description is limited to 4000 bytes"));
+        }
+        if req.description.contains('\0') {
+            return Err(AqsError::invalid("the description must not contain NUL characters"));
         }
         Ok(app.db.create_dataset(&caller.principal, &req.name, &req.description).await?)
     })

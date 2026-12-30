@@ -43,6 +43,7 @@ pub struct Usage {
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct UsageDay {
+    #[serde(with = "iso_date")]
     pub day: time::Date,
     pub kind: String,
     pub events: i64,
@@ -51,10 +52,18 @@ pub struct UsageDay {
     pub bytes_returned: i64,
 }
 
+time::serde::format_description!(iso_date, Date, "[year]-[month]-[day]");
+
+/// The target of an audit entry can be text from a refused request: of any length, and with
+/// NUL characters, which PostgreSQL cannot store.
+const MAX_TARGET: usize = 300;
+
 impl Db {
     pub async fn write_audit(&self, e: &AuditEntry) -> StoreResult<()> {
         let mut tx = self.begin(Scope::System).await?;
         let p = e.principal.as_ref();
+        let target: String =
+            e.target.chars().take(MAX_TARGET).map(|c| if c == '\0' { '\u{fffd}' } else { c }).collect();
         sqlx::query!(
             "INSERT INTO audit_logs (id, org_id, project_id, api_key_id, action, target, outcome, source_addr, request_id, detail)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
@@ -63,7 +72,7 @@ impl Db {
             p.and_then(|p| p.project_id),
             p.map(|p| p.key_id),
             e.action,
-            e.target,
+            target,
             e.outcome,
             e.source_addr,
             e.request_id,

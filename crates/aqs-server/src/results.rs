@@ -14,7 +14,7 @@ use aqs_store::{
 use arrow::{
     array::RecordBatch,
     compute::concat_batches,
-    datatypes::{DataType, SchemaRef, TimeUnit},
+    datatypes::{DataType, Field, SchemaRef, TimeUnit},
     ipc::{
         CompressionType,
         reader::StreamReader,
@@ -201,7 +201,10 @@ impl BatchSink for ResultSink {
 
 /// Published column types, in DuckDB's spelling.
 pub fn columns(schema: &SchemaRef) -> Vec<ColumnInfo> {
-    schema.fields().iter().map(|f| ColumnInfo { name: f.name().clone(), data_type: type_name(f.data_type()) }).collect()
+    // The database cannot store NUL characters, and nested types name their fields.
+    let clean = |s: &str| s.replace('\0', "\u{fffd}");
+    let column = |f: &Arc<Field>| ColumnInfo { name: clean(f.name()), data_type: clean(&type_name(f.data_type())) };
+    schema.fields().iter().map(column).collect()
 }
 
 fn type_name(t: &DataType) -> String {

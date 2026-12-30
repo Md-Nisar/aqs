@@ -308,10 +308,15 @@ impl Stack {
     }
 
     pub fn start_server(&mut self) {
+        self.start_server_with_log(Stdio::inherit());
+    }
+
+    pub fn start_server_with_log(&mut self, log: Stdio) {
         let child = Command::new(env!("CARGO_BIN_EXE_aqs"))
             .arg("server")
             .env_remove("AQS_HTTPFS_EXTENSION")
             .envs(self.envs.clone())
+            .stderr(log)
             .spawn()
             .unwrap();
         self.server = Some(Process(child));
@@ -376,6 +381,13 @@ impl Stack {
             l[k] = v.clone();
         }
         self.org.send(Method::PUT, &path, Some(l)).await.ok(200);
+    }
+
+    /// Runs a statement as the superuser.
+    #[allow(dead_code, reason = "not every test binary uses it")]
+    pub async fn execute(&self, statement: &str) {
+        let mut c = PgConnection::connect(&self.admin_db).await.unwrap();
+        c.execute(sqlx::AssertSqlSafe(statement.to_owned())).await.unwrap();
     }
 
     pub async fn sql<T>(&self, query: &str) -> Vec<T>
@@ -521,6 +533,18 @@ pub fn parquet(tag: &str, from: i64, rows: i64) -> Vec<u8> {
     let labels: ArrayRef = Arc::new(StringArray::from_iter_values((from..from + rows).map(|i| format!("{tag}{i}"))));
     let schema = Schema::new(vec![Field::new("id", DataType::Int64, true), Field::new("label", DataType::Utf8, true)]);
     let batch = RecordBatch::try_new(Arc::new(schema), vec![ids, labels]).unwrap();
+    let mut out = vec![];
+    let mut w = parquet::arrow::ArrowWriter::try_new(&mut out, batch.schema(), None).unwrap();
+    w.write(&batch).unwrap();
+    w.close().unwrap();
+    out
+}
+
+/// One integer column with the given name.
+#[allow(dead_code, reason = "not every test binary uses it")]
+pub fn parquet_named(column: &str, rows: i64) -> Vec<u8> {
+    let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows));
+    let batch = RecordBatch::try_from_iter([(column, ids)]).unwrap();
     let mut out = vec![];
     let mut w = parquet::arrow::ArrowWriter::try_new(&mut out, batch.schema(), None).unwrap();
     w.write(&batch).unwrap();

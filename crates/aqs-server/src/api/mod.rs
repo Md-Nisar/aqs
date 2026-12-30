@@ -194,6 +194,9 @@ async fn authenticate(State(app): State<App>, mut req: Request, next: Next) -> A
     if let Some(project) = principal.project_id {
         app.check_rate(project).await?;
     }
+    if req.uri().path().contains("%00") {
+        return Err(AqsError::invalid("the path must not contain NUL characters").into());
+    }
     let ids = req.extensions().get::<RequestInfo>().cloned().unwrap_or_default();
     req.extensions_mut().insert(Caller { principal, request_id: ids.id, source_addr: ids.addr });
     if req.method().is_safe() {
@@ -236,7 +239,8 @@ async fn observe(State(app): State<App>, mut req: Request, next: Next) -> Respon
         .filter(|v| v.len() <= 64 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
         .map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
     req.extensions_mut().insert(RequestInfo { id: id.clone(), addr });
-    let span = tracing::info_span!("http_request", request_id = %id, %method, %route);
+    // At the level of errors, so that no log filter takes the request ID out of a message.
+    let span = tracing::error_span!("http_request", request_id = %id, %method, %route);
     let mut res = next.run(req).instrument(span).await;
     if let Ok(v) = HeaderValue::from_str(&id) {
         res.headers_mut().insert("x-request-id", v);
@@ -280,8 +284,37 @@ impl Modify for BearerAuth {
 )]
 struct Doc;
 
+/// Adds the errors that every operation can answer, so that handlers list only their own.
+fn document_common_errors(api: &mut utoipa::openapi::OpenApi) {
+    use utoipa::openapi::{Content, Ref, RefOr, ResponseBuilder};
+    for (path, item) in &mut api.paths.paths {
+        let operations = [&mut item.get, &mut item.put, &mut item.post, &mut item.delete];
+        for op in operations.into_iter().flatten() {
+            let mut errors = vec![
+                ("401", "The API key is missing or not valid"),
+                ("403", "The key may not do this"),
+                ("429", "Too many requests; see Retry-After"),
+                ("500", "Internal error"),
+                ("503", "A dependency is down; try again"),
+            ];
+            if op.parameters.is_some() || op.request_body.is_some() {
+                errors.push(("400", "The request is not valid"));
+            }
+            if path.contains('{') {
+                errors.push(("404", "Not found, or not visible to this key"));
+            }
+            for (status, text) in errors {
+                op.responses.responses.entry(status.into()).or_insert_with(|| {
+                    let body = Content::new(Some(Ref::from_schema_name("ErrorBody")));
+                    RefOr::T(ResponseBuilder::new().description(text).content("application/json", body).build())
+                });
+            }
+        }
+    }
+}
+
 fn routes_v1() -> (Router<App>, utoipa::openapi::OpenApi) {
-    OpenApiRouter::with_openapi(Doc::openapi())
+    let (router, mut api) = OpenApiRouter::with_openapi(Doc::openapi())
         .routes(routes!(queries::submit, queries::list))
         .routes(routes!(queries::get, queries::delete))
         .routes(routes!(queries::cancel))
@@ -305,7 +338,9 @@ fn routes_v1() -> (Router<App>, utoipa::openapi::OpenApi) {
         .layer(DefaultBodyLimit::max(MAX_JSON_BODY))
         // Uploads are streamed to storage and have their own limit.
         .merge(OpenApiRouter::new().routes(routes!(datasets::upload)).layer(DefaultBodyLimit::disable()))
-        .split_for_parts()
+        .split_for_parts();
+    document_common_errors(&mut api);
+    (router, api)
 }
 
 pub fn openapi() -> utoipa::openapi::OpenApi {
