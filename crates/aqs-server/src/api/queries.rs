@@ -372,7 +372,8 @@ pub struct ListParams {
 }
 
 /// List queries, newest first
-#[utoipa::path(get, path = "/v1/queries", tag = "queries", params(ListParams), responses((status = 200, body = QueryList)))]
+#[utoipa::path(get, path = "/v1/queries", tag = "queries", params(ListParams),
+    responses((status = 200, body = QueryList), (status = 404, description = "`before` is not the ID of a query", body = ErrorBody)))]
 pub async fn list(State(app): State<App>, caller: Caller, Params(p): Params<ListParams>) -> ApiResult<Json<QueryList>> {
     let limit = p.limit.unwrap_or(50).clamp(1, 200);
     let key = (!caller.is_admin()).then_some(caller.principal.key_id);

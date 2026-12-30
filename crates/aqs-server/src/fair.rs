@@ -1,12 +1,18 @@
 //! Admission and fairness, in the shape of Trino's resource groups: each project has a
-//! running limit, a queue limit and a weight.
+//! running limit, a queue limit and a weight. Projects take turns. A turn is one job, or as
+//! many short ones as fit in [`TURN`]: a worker serves one project only, so with strict
+//! alternation nearly every short query would pay for a new worker.
 
 use aqs_core::ProjectLimits;
 use std::{
-    collections::{HashMap, VecDeque},
-    time::Instant,
+    collections::{HashMap, HashSet, VecDeque},
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
+
+/// Twice the time it takes to replace a worker, or more. It also bounds how much longer
+/// others wait because of it: a turn that is over starts no more jobs.
+const TURN: Duration = Duration::from_millis(500);
 
 struct Entry<T> {
     id: Uuid,
@@ -19,6 +25,7 @@ struct Group<T> {
     weight: i64,
     /// Smooth weighted round robin, as used by nginx.
     credit: i64,
+    turn_ends: Option<Instant>,
     running: usize,
     /// Admitted but still being saved.
     reserved: usize,
@@ -66,6 +73,7 @@ impl<T> FairQueue<T> {
             max_running: 1,
             weight: 1,
             credit: 0,
+            turn_ends: None,
             running: 0,
             reserved: 0,
             queue: VecDeque::new(),
@@ -79,6 +87,7 @@ impl<T> FairQueue<T> {
             max_running: 0,
             weight: 1,
             credit: 0,
+            turn_ends: None,
             running: 0,
             reserved: 0,
             queue: VecDeque::new(),
@@ -89,9 +98,20 @@ impl<T> FairQueue<T> {
     }
 
     /// Next job to run: weighted round robin between projects, first in first out inside
-    /// one. The job counts as running until [`finish`](Self::finish).
-    pub fn next(&mut self) -> Option<(Uuid, T)> {
+    /// one. A project with a worker waiting for it (`warm`) goes on until its turn ends. The
+    /// job counts as running until [`finish`](Self::finish).
+    pub fn next(&mut self, now: Instant, warm: &HashSet<Uuid>) -> Option<(Uuid, T)> {
         let ready = |g: &Group<T>| !g.queue.is_empty() && g.running < g.max_running;
+        let going_on = self
+            .groups
+            .iter_mut()
+            .filter(|(id, g)| ready(g) && warm.contains(id))
+            .filter_map(|(id, g)| g.turn_ends.filter(|end| *end > now).map(|end| (end, *id, g)))
+            .min_by_key(|(end, id, _)| (*end, *id));
+        if let Some((_, project, g)) = going_on {
+            g.running += 1;
+            return Some((project, g.queue.pop_front()?.item));
+        }
         let total: i64 = self.groups.values().filter(|g| ready(g)).map(|g| g.weight).sum();
         let mut best: Option<(i64, Uuid)> = None;
         for (id, g) in self.groups.iter_mut().filter(|(_, g)| ready(g)) {
@@ -103,6 +123,7 @@ impl<T> FairQueue<T> {
         let (_, project) = best?;
         let g = self.groups.get_mut(&project)?;
         g.credit -= total;
+        g.turn_ends = Some(now + TURN);
         g.running += 1;
         Some((project, g.queue.pop_front()?.item))
     }
@@ -159,7 +180,6 @@ impl<T> FairQueue<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn limits(running: i32, queued: i32, weight: i32) -> ProjectLimits {
         ProjectLimits { max_running: running, max_queued: queued, weight, ..Default::default() }
@@ -173,16 +193,61 @@ mod tests {
         true
     }
 
+    /// Without a warm worker.
+    fn cold(q: &mut FairQueue<u32>) -> Option<(Uuid, u32)> {
+        q.next(Instant::now(), &HashSet::new())
+    }
+
+    #[test]
+    fn a_turn_lasts_while_a_worker_is_warm_and_time_is_left() {
+        let mut q = FairQueue::default();
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        for i in 0..20 {
+            add(&mut q, a, &limits(1000, 1000, 1), i);
+            add(&mut q, b, &limits(1000, 1000, 1), i);
+        }
+        let (start, both) = (Instant::now(), HashSet::from([a, b]));
+        let at = |ms| start + Duration::from_millis(ms);
+        let (first, _) = q.next(at(0), &both).unwrap();
+        let other = if first == a { b } else { a };
+        for ms in [1, 100, 499] {
+            assert_eq!(q.next(at(ms), &both).unwrap().0, first, "short jobs share a turn");
+        }
+        // One long job ends the turn, and the other project does not have to catch up on
+        // the number of jobs.
+        assert_eq!(q.next(at(500), &both).unwrap().0, other);
+        assert_eq!(q.next(at(2_000), &both).unwrap().0, first);
+        assert_eq!(q.next(at(4_000), &both).unwrap().0, other);
+        // A turn is worth nothing without the worker.
+        assert_eq!(q.next(at(4_001), &HashSet::new()).unwrap().0, first);
+    }
+
+    #[test]
+    fn places_and_changed_limits_count_at_once() {
+        let (mut q, p, l) = (FairQueue::<u32>::default(), Uuid::from_u128(1), limits(1, 1, 1));
+        assert!(q.reserve(p, &l) && q.reserve(p, &l) && !q.reserve(p, &l));
+        q.unreserve(p);
+        assert!(q.reserve(p, &l), "the place is free again");
+        q.push(p, Uuid::from_u128(1), Instant::now() + Duration::from_secs(9), 1);
+        q.push(p, Uuid::from_u128(2), Instant::now() + Duration::from_secs(9), 2);
+        assert!(cold(&mut q).is_some() && cold(&mut q).is_none());
+        q.set_limits(p, &limits(2, 1, 1));
+        assert!(cold(&mut q).is_some(), "the new running limit applies to waiting jobs");
+        q.finish(p);
+        q.finish(p);
+        assert!(q.groups.is_empty());
+    }
+
     #[test]
     fn limits_hold_and_order_is_kept() {
         let (mut q, p, l) = (FairQueue::default(), Uuid::from_u128(1), limits(1, 2, 1));
         assert!(add(&mut q, p, &l, 1) && add(&mut q, p, &l, 2) && add(&mut q, p, &l, 3));
         assert!(!add(&mut q, p, &l, 4), "queue is full");
-        assert_eq!(q.next(), Some((p, 1)));
-        assert_eq!(q.next(), None, "running limit");
+        assert_eq!(cold(&mut q), Some((p, 1)));
+        assert_eq!(cold(&mut q), None, "running limit");
         q.finish(p);
         assert_eq!(q.remove(p, Uuid::from_u128(2)), Some(2));
-        assert_eq!(q.next(), Some((p, 3)));
+        assert_eq!(cold(&mut q), Some((p, 3)));
         q.finish(p);
         assert!(q.groups.is_empty(), "idle projects are forgotten");
     }
@@ -195,7 +260,7 @@ mod tests {
             add(&mut q, a, &limits(1000, 1000, 3), i);
             add(&mut q, b, &limits(1000, 1000, 1), i);
         }
-        let first: Vec<Uuid> = (0..40).map(|_| q.next().unwrap().0).collect();
+        let first: Vec<Uuid> = (0..40).map(|_| cold(&mut q).unwrap().0).collect();
         assert_eq!(first.iter().filter(|p| **p == a).count(), 30);
         assert!(first.windows(5).all(|w| w.contains(&b)));
     }

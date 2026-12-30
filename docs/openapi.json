@@ -2334,6 +2334,16 @@
               }
             }
           },
+          "404": {
+            "description": "`before` is not the ID of a query",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "429": {
             "description": "Too many requests; see Retry-After",
             "content": {

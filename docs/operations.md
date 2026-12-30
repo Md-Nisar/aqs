@@ -148,6 +148,16 @@ One host means planned downtime and no failover. Say so in the service agreement
 | 8 | 109.1 | 72 | 92 | 102 |
 | 16 | 106.4 | 150 | 175 | 186 |
 
+With more busy projects than workers, workers have to be replaced to change projects, which takes about 250 ms. Projects therefore take turns of up to half a second. Four projects on three workers of 1 CPU and 768 MB, small aggregations, before and after turns were introduced:
+
+| Clients | Queries/s before | after | p50 ms before | after |
+| --- | --- | --- | --- | --- |
+| 4 | 11.4 | 11.0 | 321 | 364 |
+| 16 | 12.8 | 52.9 | 1,186 | 136 |
+| 64 | 16.2 | 69.5 | 3,512 | 755 |
+
+One client per project, as in the first row, gains nothing: each has only one query at a time. **Run at least as many workers as projects that are busy at the same time.**
+
 Past one client per worker, more clients only wait longer. The data is small and warm, so this shows overhead and queueing, not scan speed. Measure with your own data before you promise numbers.
 
 ## Soak test

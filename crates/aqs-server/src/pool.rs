@@ -11,7 +11,7 @@ use aqs_protocol::{
 };
 use metrics::{counter, gauge, histogram};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     os::unix::fs::PermissionsExt,
     path::Path,
     sync::{Arc, Mutex},
@@ -69,6 +69,8 @@ struct State {
     /// Paired workers awaiting their initial `Ready` message.
     pending_ready: usize,
     reserved: usize,
+    /// Slots by the project whose job holds them.
+    claimed: HashMap<Uuid, usize>,
 }
 
 const PAIR_TIMEOUT: Duration = Duration::from_secs(10);
@@ -85,14 +87,34 @@ struct Inner {
 pub struct Pool(Arc<Inner>);
 
 /// A promise that a worker is, or will soon be, free for the holder.
-pub struct Slot(Pool);
+pub struct Slot {
+    pool: Pool,
+    project: Option<Uuid>,
+}
+
+impl Slot {
+    /// Says whose job will use it, so that [`Pool::warm_projects`] does not count on the same
+    /// worker twice.
+    pub fn claim(&mut self, project: Uuid) {
+        self.project = Some(project);
+        *lock_unpoisoned(&self.pool.0.state).claimed.entry(project).or_default() += 1;
+    }
+}
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut s = lock_unpoisoned(&self.0.0.state);
+        let mut s = lock_unpoisoned(&self.pool.0.state);
         s.reserved = s.reserved.saturating_sub(1);
+        if let Some(p) = self.project
+            && let Some(n) = s.claimed.get_mut(&p)
+        {
+            *n -= 1;
+            if *n == 0 {
+                s.claimed.remove(&p);
+            }
+        }
         drop(s);
-        self.0.0.changed.notify_waiters();
+        self.pool.0.changed.notify_waiters();
     }
 }
 
@@ -273,7 +295,20 @@ impl Pool {
         }
         s.reserved += 1;
         drop(s);
-        Some(Slot(self.clone()))
+        Some(Slot { pool: self.clone(), project: None })
+    }
+
+    /// Projects with an idle worker that no job has claimed yet.
+    pub fn warm_projects(&self) -> HashSet<Uuid> {
+        let s = lock_unpoisoned(&self.0.state);
+        let mut idle: HashMap<Uuid, usize> = HashMap::new();
+        for w in s.workers.values() {
+            if let Phase::Idle { binding, .. } = &w.phase {
+                *idle.entry(binding.project).or_default() += 1;
+            }
+        }
+        idle.retain(|p, n| *n > s.claimed.get(p).copied().unwrap_or(0));
+        idle.into_keys().collect()
     }
 
     /// Returns a worker with exactly this binding: a warm one if possible, else a spare,

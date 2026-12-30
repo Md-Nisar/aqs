@@ -50,8 +50,10 @@ pub async fn dispatch_loop(app: App, stop: CancellationToken) {
             let app = app.clone();
             app.clone().tasks.spawn(async move { expire(&app, job).await });
         }
-        while let Some(slot) = app.pool.reserve() {
-            let Some((project, job)) = lock_unpoisoned(&app.queue).next() else { break };
+        while let Some(mut slot) = app.pool.reserve() {
+            let warm = app.pool.warm_projects();
+            let Some((project, job)) = lock_unpoisoned(&app.queue).next(Instant::now(), &warm) else { break };
+            slot.claim(project);
             app.queue_gauge();
             let task = app.clone();
             let id = job.id();
