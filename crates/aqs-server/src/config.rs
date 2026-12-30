@@ -1,6 +1,6 @@
 use aqs_store::objects::ObjectConfig;
 use serde::Deserialize;
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{collections::HashMap, net::SocketAddr, path::PathBuf, time::Duration};
 
 /// Server settings: defaults, then an optional TOML file, then `AQS_` environment
 /// variables with `__` between levels, for example `AQS_STORAGE__BUCKET`.
@@ -188,6 +188,10 @@ impl std::fmt::Debug for SecretConfig {
 
 impl ServerConfig {
     pub fn load(file: Option<&str>) -> anyhow::Result<Self> {
+        Self::from_sources(file, std::env::vars().collect())
+    }
+
+    fn from_sources(file: Option<&str>, vars: HashMap<String, String>) -> anyhow::Result<Self> {
         let mut b = config::Config::builder();
         if let Some(f) = file {
             b = b.add_source(config::File::with_name(f));
@@ -195,11 +199,10 @@ impl ServerConfig {
         let env = config::Environment::with_prefix("AQS")
             .prefix_separator("_")
             .separator("__")
-            .try_parsing(true)
             .ignore_empty(true)
             // Variables that other subcommands read.
             .source(Some(
-                std::env::vars()
+                vars.into_iter()
                     .filter(|(k, _)| !["AQS_CONFIG", "AQS_OWNER_DATABASE_URL", "AQS_LOG"].contains(&k.as_str()))
                     .filter(|(k, _)| !k.starts_with("AQS_WORKER__") && !k.starts_with("AQS_TEST"))
                     .collect(),
@@ -214,5 +217,52 @@ impl ServerConfig {
 
     pub fn cancel_grace(&self) -> Duration {
         Duration::from_millis(self.execution.cancel_grace_ms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(vars: &[(&str, &str)]) -> anyhow::Result<ServerConfig> {
+        let base = [("AQS_DATABASE__URL", "postgres://x"), ("AQS_STORAGE__BUCKET", "b")];
+        let all = base.iter().chain(vars).map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));
+        ServerConfig::from_sources(None, all.collect())
+    }
+
+    #[test]
+    fn text_that_looks_like_a_number_stays_as_it_is() {
+        let c = load(&[
+            ("AQS_STORAGE__ACCESS_KEY_ID", "000123"),
+            ("AQS_STORAGE__SECRET_ACCESS_KEY", "1e5"),
+            ("AQS_STORAGE__BUCKET", "0042"),
+            ("AQS_SECRETS__MASTER_KEY", &"12".repeat(32)),
+        ])
+        .unwrap();
+        assert_eq!(c.storage.access_key_id, "000123");
+        assert_eq!(c.storage.secret_access_key, "1e5");
+        assert_eq!((c.storage.bucket, c.secrets.master_key), ("0042".into(), "12".repeat(32)));
+    }
+
+    #[test]
+    fn numbers_and_flags_are_read_and_mistakes_are_refused() {
+        let c = load(&[
+            ("AQS_EXECUTION__WARM_SECS", "7"),
+            ("AQS_TRUST_FORWARDED_FOR", "true"),
+            ("AQS_STORAGE__ALLOW_HTTP", "true"),
+            ("AQS_LISTEN", "127.0.0.1:1"),
+            ("AQS_STORAGE__ENDPOINT", ""),
+        ])
+        .unwrap();
+        assert!(c.execution.warm_secs == 7 && c.trust_forwarded_for && c.storage.allow_http);
+        assert_eq!((c.listen.port(), c.storage.endpoint.as_str()), (1, ""));
+        for (k, v) in [
+            ("AQS_EXECUTION__WARM_SECS", "soon"),
+            ("AQS_EXECUTION__WARN_SECS", "7"),
+            ("AQS_EXECUTION__URL_TTL_SECS", "60"),
+            ("AQS_DATABASE__URL", ""),
+        ] {
+            assert!(load(&[(k, v)]).is_err(), "{k}={v}");
+        }
     }
 }

@@ -238,6 +238,36 @@ mod tests {
         assert!(q.groups.is_empty());
     }
 
+    /// A project is remembered while anything of it is waiting, being saved or running:
+    /// forgetting it early would lose its limits and let too many jobs in.
+    #[test]
+    fn projects_with_work_are_not_forgotten() {
+        let (mut q, p, l) = (FairQueue::<u32>::default(), Uuid::from_u128(1), limits(2, 2, 1));
+        assert!(add(&mut q, p, &l, 1) && add(&mut q, p, &l, 2) && add(&mut q, p, &l, 3));
+        assert_eq!(q.waiting(), 3);
+        assert!(cold(&mut q).is_some() && cold(&mut q).is_some());
+        assert!(q.reserve(p, &l) && !q.reserve(p, &l), "two run, one waits, one is being saved");
+        q.finish(p);
+        assert_eq!(q.remove(p, Uuid::from_u128(3)), Some(3));
+        assert_eq!((q.groups[&p].running, q.groups[&p].reserved), (1, 1));
+        assert!(q.expired(Instant::now()).is_empty());
+        assert_eq!((q.groups[&p].running, q.groups[&p].reserved), (1, 1));
+        q.finish(p);
+        assert_eq!(q.groups[&p].reserved, 1);
+        q.unreserve(p);
+        assert!(q.groups.is_empty());
+    }
+
+    #[test]
+    fn the_next_deadline_is_the_earliest_of_all() {
+        let (mut q, now) = (FairQueue::<u32>::default(), Instant::now());
+        assert_eq!(q.next_deadline(), None);
+        for (p, secs) in [(1, 9), (2, 3), (2, 5)] {
+            q.push(Uuid::from_u128(p), Uuid::nil(), now + Duration::from_secs(secs), 0);
+        }
+        assert_eq!(q.next_deadline(), Some(now + Duration::from_secs(3)));
+    }
+
     #[test]
     fn limits_hold_and_order_is_kept() {
         let (mut q, p, l) = (FairQueue::default(), Uuid::from_u128(1), limits(1, 2, 1));

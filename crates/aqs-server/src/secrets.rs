@@ -173,4 +173,13 @@ mod tests {
         body.extend_from_slice(&tag[..TAG]);
         assert!(s.open_cursor(q, &URL_SAFE_NO_PAD.encode(body)).is_err());
     }
+
+    /// Digests are stored, so a change would lock every key out.
+    #[test]
+    fn key_digests_are_sha256() {
+        assert_eq!(hex(&digest("abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let k = new_key();
+        assert_eq!((k.digest.as_slice(), key_prefix(&k.token)), (digest(&k.token).as_slice(), Some(k.prefix.as_str())));
+        assert!(same(&k.digest, &digest(&k.token)) && !same(&k.digest, &digest("aqs_other")));
+    }
 }
