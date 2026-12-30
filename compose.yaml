@@ -78,6 +78,8 @@ services:
     command: [server]
     environment:
       <<: *storage
+      # Otherwise glibc spreads freed memory over a dozen heaps and keeps twice as much.
+      MALLOC_ARENA_MAX: "2"
       AQS_DATABASE__URL: postgres://aqs_app:${AQS_APP_PASSWORD}@postgres/aqs
       AQS_SECRETS__MASTER_KEY: ${AQS_MASTER_KEY:?set it in .env}
     ports: ["${AQS_BIND:-127.0.0.1:8080}:8080"]

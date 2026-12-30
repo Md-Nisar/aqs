@@ -164,6 +164,32 @@ Past one client per worker, more clients only wait longer. The data is small and
 
 `scripts/soak_test.py` runs the Compose deployment under mixed load for hours, checks every answer, looks for stored objects that the database has forgotten, and compares memory, open files and storage between the second and the last quarter of the run. `--chaos-minutes` also kills, freezes and restarts services.
 
+Six hours without injected failures, on 30 December 2026: 5 projects with a mix of work, one more that always has four long queries running or waiting, 3 workers of 768 MB, 4 cores. All 61,015 steps were right, the logs had no errors, no query was stuck, no deletion was late, and the database knew all 126 stored objects at the end. The projects with mixed work waited equally long for a worker: 1.5 s at the median, 4.4 to 4.8 s at the 95th percentile, 13.2 s at most.
+
+The run still counted as failed, because server memory grew from 727 to 975 MB. This was not a leak: of 958 MB, 285 MB were in use, 256 MB of them by the cache of results (`AQS_RESULTS__CACHE_BYTES`). The rest was freed memory that glibc kept in 13 heaps. Compose now sets `MALLOC_ARENA_MAX=2` for the server; set it in other deployments too. In 8-minute runs of the same load this lowered memory from 649 to 435 MB, without a measurable effect on waiting times. The six hours have not been repeated with it.
+
+### Where queries wait
+
+Measured by recording every change of a worker in 3-minute runs of that load. Each waiting second is divided among what the workers were doing in it.
+
+| Typical query of a mixed project, 1.6 s | Share |
+| --- | --- |
+| Workers run the long queries of the other project | 54% |
+| Workers are being replaced, because they serve one project only | 38% |
+| Workers run short queries of other projects | 6% |
+| Other, including the project's own queries | 2% |
+
+| Changed | Median wait |
+| --- | --- |
+| Nothing | 1.61 s |
+| No long queries | 0.69 s |
+| 6 workers on the same 4 cores | 0.97 s |
+| No bursts | 1.56 s |
+
+Projects take turns by the number of queries, not by the time they take, so the project with long queries got 54% of all worker time. Lower its `max_running` or `weight` if that is too much. Replacing a worker takes about 0.3 s, of which 0.2 s are for opening the datasets.
+
+### Earlier runs
+
 Six hours without injected failures, on 28 December 2026: 4 clients, 3 workers of 768 MB, 4 cores. All 192,330 steps were right, the logs had no errors, no query was stuck and no deletion was late.
 
 | Median | Second quarter | Last quarter |
