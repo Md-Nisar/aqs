@@ -75,7 +75,7 @@ pub async fn dispatch_loop(app: App, stop: CancellationToken) {
                 }
                 // After a panic too: the reconciler only repairs jobs that nobody works on.
                 task.ended(id);
-                lock_unpoisoned(&task.queue).finish(project);
+                lock_unpoisoned(&task.queue).finish(project, id, Instant::now());
                 task.queue_changed.notify_one();
             });
         }

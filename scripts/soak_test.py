@@ -172,7 +172,12 @@ class Client(threading.Thread):
         expect(found == [[[i]] for i in ids], f"burst {ids}: {found}", WrongAnswer)
 
     def long(self):
-        rows = self.rows("SELECT max(md5(range::VARCHAR)) FROM range(25000000)")
+        v = self.query("SELECT max(md5(range::VARCHAR)) FROM range(25000000)")
+        while v["state"] in ("QUEUED", "RUNNING", "FINALIZING"):  # until its time limit of a minute
+            time.sleep(0.5)
+            v = api(self.key, "GET", f"/v1/queries/{v['id']}")[1]
+        expect(v["state"] == "SUCCEEDED", v)
+        rows = api(self.key, "GET", f"/v1/queries/{v['id']}/results")[1]["rows"]
         expect(rows == LONG_ANSWER.setdefault("rows", rows), rows, WrongAnswer)
 
     def out_of_memory(self):

@@ -1,7 +1,10 @@
 //! Admission and fairness, in the shape of Trino's resource groups: each project has a
-//! running limit, a queue limit and a weight. Projects take turns. A turn is one job, or as
-//! many short ones as fit in [`TURN`]: a worker serves one project only, so with strict
-//! alternation nearly every short query would pay for a new worker.
+//! running limit, a queue limit and a weight. Projects share the time of the workers, not the
+//! number of jobs: each is charged for the time its jobs take, divided by its weight, and the
+//! one with the smallest charge is next (start-time fair queueing, Goyal et al. 1996).
+//!
+//! A turn is one job, or as many short ones as fit in [`TURN`]: a worker serves one project
+//! only, so with strict alternation nearly every short query would pay for a new worker.
 
 use aqs_core::ProjectLimits;
 use std::{
@@ -14,31 +17,81 @@ use uuid::Uuid;
 /// others wait because of it: a turn that is over starts no more jobs.
 const TURN: Duration = Duration::from_millis(500);
 
+/// Charged when a job starts, so that jobs that start together are shared out as well.
+const START_COST: Duration = Duration::from_millis(10);
+
+/// How far a project can fall behind the others. The time in the queue counts towards the
+/// time limit of a query, so a project with long queries must not wait for as long as its
+/// queries took. Such a project gets more than its share for this. The measurements behind
+/// the value are in docs/operations.md.
+const MAX_DEBT: Duration = Duration::from_secs(3);
+
 struct Entry<T> {
     id: Uuid,
+    /// Order of arrival, over all projects.
+    number: u64,
     deadline: Instant,
     item: T,
 }
 
 struct Group<T> {
     max_running: usize,
-    weight: i64,
-    /// Smooth weighted round robin, as used by nginx.
-    credit: i64,
+    weight: f64,
+    /// Seconds of worker time for each unit of weight, without the running jobs.
+    charged: f64,
     turn_ends: Option<Instant>,
-    running: usize,
+    /// With the time each one started.
+    running: Vec<(Uuid, Instant)>,
     /// Admitted but still being saved.
     reserved: usize,
     queue: VecDeque<Entry<T>>,
 }
 
+impl<T> Group<T> {
+    fn new() -> Self {
+        Self {
+            max_running: 1,
+            weight: 1.0,
+            charged: 0.0,
+            turn_ends: None,
+            running: vec![],
+            reserved: 0,
+            queue: VecDeque::new(),
+        }
+    }
+
+    fn idle(&self) -> bool {
+        self.running.is_empty() && self.reserved == 0 && self.queue.is_empty()
+    }
+
+    fn charge(&mut self, time: Duration) {
+        self.charged += time.as_secs_f64() / self.weight;
+    }
+
+    fn charged_until(&self, now: Instant) -> f64 {
+        let running: f64 = self.running.iter().map(|(_, at)| now.duration_since(*at).as_secs_f64()).sum();
+        self.charged + running / self.weight
+    }
+
+    fn start(&mut self, now: Instant) -> Option<T> {
+        let job = self.queue.pop_front()?;
+        self.running.push((job.id, now));
+        self.charge(START_COST);
+        Some(job.item)
+    }
+}
+
 pub struct FairQueue<T> {
     groups: HashMap<Uuid, Group<T>>,
+    /// The charge of the project whose turn it was last. Who comes back starts from here:
+    /// time without work earns nothing.
+    clock: f64,
+    arrivals: u64,
 }
 
 impl<T> Default for FairQueue<T> {
     fn default() -> Self {
-        Self { groups: HashMap::new() }
+        Self { groups: HashMap::new(), clock: 0.0, arrivals: 0 }
     }
 }
 
@@ -47,7 +100,7 @@ impl<T> FairQueue<T> {
     /// their limits. Follow with [`push`](Self::push) or [`unreserve`](Self::unreserve).
     pub fn reserve(&mut self, project: Uuid, l: &ProjectLimits) -> bool {
         let g = self.group(project, l);
-        if g.running + g.reserved + g.queue.len() >= (l.max_running + l.max_queued) as usize {
+        if g.running.len() + g.reserved + g.queue.len() >= (l.max_running + l.max_queued) as usize {
             return false;
         }
         g.reserved += 1;
@@ -65,43 +118,31 @@ impl<T> FairQueue<T> {
         if let Some(g) = self.groups.get_mut(&project) {
             g.reserved = g.reserved.saturating_sub(1);
         }
-        self.forget_idle(project);
+        self.forget_idle();
     }
 
     pub fn push(&mut self, project: Uuid, id: Uuid, deadline: Instant, item: T) {
-        let g = self.groups.entry(project).or_insert_with(|| Group {
-            max_running: 1,
-            weight: 1,
-            credit: 0,
-            turn_ends: None,
-            running: 0,
-            reserved: 0,
-            queue: VecDeque::new(),
-        });
+        self.arrivals += 1;
+        let g = self.groups.entry(project).or_insert_with(Group::new);
+        if g.running.is_empty() && g.queue.is_empty() {
+            g.charged = g.charged.max(self.clock);
+        }
         g.reserved = g.reserved.saturating_sub(1);
-        g.queue.push_back(Entry { id, deadline, item });
+        g.queue.push_back(Entry { id, number: self.arrivals, deadline, item });
     }
 
     fn group(&mut self, project: Uuid, l: &ProjectLimits) -> &mut Group<T> {
-        let g = self.groups.entry(project).or_insert_with(|| Group {
-            max_running: 0,
-            weight: 1,
-            credit: 0,
-            turn_ends: None,
-            running: 0,
-            reserved: 0,
-            queue: VecDeque::new(),
-        });
+        let g = self.groups.entry(project).or_insert_with(Group::new);
         g.max_running = l.max_running as usize;
-        g.weight = i64::from(l.weight);
+        g.weight = f64::from(l.weight.max(1));
         g
     }
 
-    /// Next job to run: weighted round robin between projects, first in first out inside
-    /// one. A project with a worker waiting for it (`warm`) goes on until its turn ends. The
+    /// Next job to run: of the project that is charged least, first in first out inside one
+    /// and between equals. A project with a worker waiting for it (`warm`) goes on until its turn ends. The
     /// job counts as running until [`finish`](Self::finish).
     pub fn next(&mut self, now: Instant, warm: &HashSet<Uuid>) -> Option<(Uuid, T)> {
-        let ready = |g: &Group<T>| !g.queue.is_empty() && g.running < g.max_running;
+        let ready = |g: &Group<T>| !g.queue.is_empty() && g.running.len() < g.max_running;
         let going_on = self
             .groups
             .iter_mut()
@@ -109,30 +150,29 @@ impl<T> FairQueue<T> {
             .filter_map(|(id, g)| g.turn_ends.filter(|end| *end > now).map(|end| (end, *id, g)))
             .min_by_key(|(end, id, _)| (*end, *id));
         if let Some((_, project, g)) = going_on {
-            g.running += 1;
-            return Some((project, g.queue.pop_front()?.item));
+            return Some((project, g.start(now)?));
         }
-        let total: i64 = self.groups.values().filter(|g| ready(g)).map(|g| g.weight).sum();
-        let mut best: Option<(i64, Uuid)> = None;
-        for (id, g) in self.groups.iter_mut().filter(|(_, g)| ready(g)) {
-            g.credit += g.weight;
-            if best.is_none_or(|b| (g.credit, *id) > b) {
-                best = Some((g.credit, *id));
-            }
-        }
-        let (_, project) = best?;
+        let (charged, _, project) = self
+            .groups
+            .iter()
+            .filter(|(_, g)| ready(g))
+            .filter_map(|(id, g)| Some((g.charged_until(now), g.queue.front()?.number, *id)))
+            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))?;
+        self.clock = self.clock.max(charged);
         let g = self.groups.get_mut(&project)?;
-        g.credit -= total;
         g.turn_ends = Some(now + TURN);
-        g.running += 1;
-        Some((project, g.queue.pop_front()?.item))
+        Some((project, g.start(now)?))
     }
 
-    pub fn finish(&mut self, project: Uuid) {
-        if let Some(g) = self.groups.get_mut(&project) {
-            g.running = g.running.saturating_sub(1);
+    pub fn finish(&mut self, project: Uuid, id: Uuid, now: Instant) {
+        if let Some(g) = self.groups.get_mut(&project)
+            && let Some(at) = g.running.iter().position(|(job, _)| *job == id)
+        {
+            let (_, started) = g.running.swap_remove(at);
+            g.charge(now.duration_since(started));
+            g.charged = g.charged.min(self.clock + MAX_DEBT.as_secs_f64() / g.weight);
         }
-        self.forget_idle(project);
+        self.forget_idle();
     }
 
     /// Takes a waiting job out, for a cancel.
@@ -140,25 +180,19 @@ impl<T> FairQueue<T> {
         let g = self.groups.get_mut(&project)?;
         let at = g.queue.iter().position(|e| e.id == id)?;
         let entry = g.queue.remove(at);
-        self.forget_idle(project);
+        self.forget_idle();
         entry.map(|e| e.item)
     }
 
     /// Takes out waiting jobs whose deadline has passed, so abandoned work never runs.
     pub fn expired(&mut self, now: Instant) -> Vec<T> {
         let mut out = vec![];
-        let mut empty = vec![];
-        for (project, g) in self.groups.iter_mut() {
+        for g in self.groups.values_mut() {
             let (late, keep): (VecDeque<_>, VecDeque<_>) = g.queue.drain(..).partition(|e| e.deadline <= now);
             g.queue = keep;
             out.extend(late.into_iter().map(|e| e.item));
-            if g.running + g.reserved == 0 && g.queue.is_empty() {
-                empty.push(*project);
-            }
         }
-        for project in empty {
-            self.groups.remove(&project);
-        }
+        self.forget_idle();
         out
     }
 
@@ -170,10 +204,14 @@ impl<T> FairQueue<T> {
         self.groups.values().map(|g| g.queue.len()).sum()
     }
 
-    fn forget_idle(&mut self, project: Uuid) {
-        if self.groups.get(&project).is_some_and(|g| g.running + g.reserved == 0 && g.queue.is_empty()) {
-            self.groups.remove(&project);
+    /// Forgets projects without work, except those that are still charged more than the
+    /// others: they would start afresh by pausing for a moment.
+    fn forget_idle(&mut self) {
+        if self.groups.values().all(Group::idle) {
+            self.groups.clear();
+            self.clock = 0.0;
         }
+        self.groups.retain(|_, g| !g.idle() || g.charged > self.clock);
     }
 }
 
@@ -213,13 +251,14 @@ mod tests {
         for ms in [1, 100, 499] {
             assert_eq!(q.next(at(ms), &both).unwrap().0, first, "short jobs share a turn");
         }
-        // One long job ends the turn, and the other project does not have to catch up on
-        // the number of jobs.
-        assert_eq!(q.next(at(500), &both).unwrap().0, other);
-        assert_eq!(q.next(at(2_000), &both).unwrap().0, first);
-        assert_eq!(q.next(at(4_000), &both).unwrap().0, other);
+        assert_eq!(q.next(at(500), &both).unwrap().0, other, "the turn is over");
         // A turn is worth nothing without the worker.
-        assert_eq!(q.next(at(4_001), &HashSet::new()).unwrap().0, first);
+        assert_eq!(q.next(at(501), &both).unwrap().0, other);
+        let without = HashSet::from([first]);
+        for i in 0..4 {
+            q.finish(first, Uuid::from_u128(i), at(502));
+        }
+        assert_eq!(q.next(at(20_000), &without).unwrap().0, first);
     }
 
     #[test]
@@ -233,8 +272,8 @@ mod tests {
         assert!(cold(&mut q).is_some() && cold(&mut q).is_none());
         q.set_limits(p, &limits(2, 1, 1));
         assert!(cold(&mut q).is_some(), "the new running limit applies to waiting jobs");
-        q.finish(p);
-        q.finish(p);
+        q.finish(p, Uuid::from_u128(1), Instant::now());
+        q.finish(p, Uuid::from_u128(2), Instant::now());
         assert!(q.groups.is_empty());
     }
 
@@ -247,12 +286,12 @@ mod tests {
         assert_eq!(q.waiting(), 3);
         assert!(cold(&mut q).is_some() && cold(&mut q).is_some());
         assert!(q.reserve(p, &l) && !q.reserve(p, &l), "two run, one waits, one is being saved");
-        q.finish(p);
+        q.finish(p, Uuid::from_u128(1), Instant::now());
         assert_eq!(q.remove(p, Uuid::from_u128(3)), Some(3));
-        assert_eq!((q.groups[&p].running, q.groups[&p].reserved), (1, 1));
+        assert_eq!((q.groups[&p].running.len(), q.groups[&p].reserved), (1, 1));
         assert!(q.expired(Instant::now()).is_empty());
-        assert_eq!((q.groups[&p].running, q.groups[&p].reserved), (1, 1));
-        q.finish(p);
+        assert_eq!((q.groups[&p].running.len(), q.groups[&p].reserved), (1, 1));
+        q.finish(p, Uuid::from_u128(2), Instant::now());
         assert_eq!(q.groups[&p].reserved, 1);
         q.unreserve(p);
         assert!(q.groups.is_empty());
@@ -275,10 +314,10 @@ mod tests {
         assert!(!add(&mut q, p, &l, 4), "queue is full");
         assert_eq!(cold(&mut q), Some((p, 1)));
         assert_eq!(cold(&mut q), None, "running limit");
-        q.finish(p);
+        q.finish(p, Uuid::from_u128(1), Instant::now());
         assert_eq!(q.remove(p, Uuid::from_u128(2)), Some(2));
         assert_eq!(cold(&mut q), Some((p, 3)));
-        q.finish(p);
+        q.finish(p, Uuid::from_u128(3), Instant::now());
         assert!(q.groups.is_empty(), "idle projects are forgotten");
     }
 
@@ -305,5 +344,78 @@ mod tests {
         assert_eq!(q.waiting(), 1);
         assert_eq!(q.expired(Instant::now() + Duration::from_secs(120)), [8]);
         assert!(q.groups.is_empty(), "empty groups are pruned after expiry");
+    }
+
+    /// Jobs of the given length, always more waiting, on some workers. Returns the worker
+    /// time and the longest wait between two starts of each project, in milliseconds.
+    fn simulate(jobs: &[(u64, i32)], workers: usize, total_ms: u64) -> Vec<(u64, u64)> {
+        let (mut q, start) = (FairQueue::default(), Instant::now());
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut out = vec![(0, 0); jobs.len()];
+        let (mut last, mut busy, mut next_id) = (vec![0; jobs.len()], Vec::<(u64, usize, Uuid)>::new(), 0u32);
+        for ms in 0..total_ms {
+            for (_, p, id) in busy.extract_if(.., |b| b.0 == ms) {
+                q.finish(Uuid::from_u128(p as u128), id, at(ms));
+            }
+            for (p, (_, weight)) in jobs.iter().enumerate() {
+                while q.groups.get(&Uuid::from_u128(p as u128)).is_none_or(|g| g.queue.len() < 2) {
+                    next_id += 1;
+                    assert!(add(&mut q, Uuid::from_u128(p as u128), &limits(2, 9, *weight), next_id));
+                }
+            }
+            while busy.len() < workers
+                && let Some((project, item)) = q.next(at(ms), &HashSet::new())
+            {
+                let p = project.as_u128() as usize;
+                busy.push((ms + jobs[p].0, p, Uuid::from_u128(item.into())));
+                out[p] = (out[p].0 + jobs[p].0, out[p].1.max(ms - last[p]));
+                last[p] = ms;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn projects_share_time_and_not_the_number_of_jobs() {
+        // Counting jobs, the first would get 77% of the time.
+        let r = simulate(&[(1_000, 1), (100, 1), (100, 1), (100, 1)], 2, 200_000);
+        for (time, _) in &r {
+            assert!((80_000..=120_000).contains(time), "a quarter each: {r:?}");
+        }
+        let r = simulate(&[(1_000, 3), (100, 1)], 1, 100_000);
+        assert!((70_000..=80_000).contains(&r[0].0), "three quarters by weight: {r:?}");
+    }
+
+    /// Time in the queue counts towards the time limit of a query.
+    #[test]
+    fn long_jobs_do_not_wait_as_long_as_they_took() {
+        let r = simulate(&[(60_000, 1), (100, 1), (100, 1), (100, 1)], 2, 600_000);
+        assert!(r[0].1 <= 60_000 + 8_000, "MAX_DEBT times projects by workers, and a little: {r:?}");
+    }
+
+    #[test]
+    fn a_pause_neither_earns_nor_forgives() {
+        let mut q = FairQueue::default();
+        let (a, b, c, l) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3), limits(9, 9, 1));
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let none = HashSet::new();
+        add(&mut q, a, &l, 1);
+        assert_eq!(q.next(at(0), &none), Some((a, 1)));
+        add(&mut q, b, &l, 2);
+        assert_eq!(q.next(at(0), &none), Some((b, 2)));
+        q.finish(a, Uuid::from_u128(1), at(5_000));
+        add(&mut q, b, &l, 3);
+        q.finish(b, Uuid::from_u128(2), at(1_000));
+        // It had nothing to do for a moment, but its five seconds still count.
+        add(&mut q, a, &l, 4);
+        assert_eq!(q.next(at(5_000), &none), Some((b, 3)));
+        q.finish(b, Uuid::from_u128(3), at(6_000));
+        // A newcomer starts level with the others: it is not owed the time before.
+        add(&mut q, b, &l, 5);
+        assert_eq!(q.next(at(6_000), &none), Some((b, 5)));
+        add(&mut q, c, &l, 6);
+        assert_eq!(q.groups[&c].charged, q.clock);
+        assert!(q.clock > 0.9);
     }
 }

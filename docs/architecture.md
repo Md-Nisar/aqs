@@ -16,7 +16,7 @@ The server is trusted; SQL is not. Everything that touches customer SQL or custo
 ## Life of a query
 
 1. The API authenticates the key, reserves a place in the project's queue and saves the query as `QUEUED` with its deadline.
-2. The scheduler picks the next project by smooth weighted round robin, first in, first out inside it.
+2. The scheduler picks the project that has used the least worker time for its weight, first in, first out inside it.
 3. The server resolves which dataset versions the key may read *now*. The pool returns a warm worker with exactly that set, or binds a clean one.
 4. The worker checks the SQL with DuckDB's own parser, then streams Arrow batches over the socket. Nothing reads ahead further than a few batches, so a slow writer slows the worker, not memory.
 5. The server counts bytes, keeps up to 1 MB inline, and otherwise writes 16 MB segments and then a manifest.
@@ -69,7 +69,7 @@ The rule was to build only what no maintained component does.
 | Running limit, queue limit, weight | Trino resource groups | Flat, one per project |
 | Result segments in object storage | Trino spooling protocol | A durable query ID instead of polling `nextUri` |
 | One engine per tenant | MotherDuck, ClickHouse Cloud | Bound per project and grant set, thrown away afterwards |
-| Smooth weighted round robin | nginx | About 100 lines in `fair.rs`, with property checks |
+| Fair sharing of worker time | Start-time fair queueing (Goyal et al. 1996) | About 200 lines in `fair.rs`, with simulations as tests |
 | `Idempotency-Key` | Stripe | Unique per project, compared by request hash |
 
 ### Built here, and why

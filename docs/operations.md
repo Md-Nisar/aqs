@@ -186,7 +186,18 @@ Measured by recording every change of a worker in 3-minute runs of that load. Ea
 | 6 workers on the same 4 cores | 0.97 s |
 | No bursts | 1.56 s |
 
-Projects take turns by the number of queries, not by the time they take, so the project with long queries got 54% of all worker time. Lower its `max_running` or `weight` if that is too much. Replacing a worker takes about 0.3 s, of which 0.2 s are for opening the datasets.
+Replacing a worker takes about 0.3 s, of which 0.2 s are for opening the datasets.
+
+In those runs, and in the six hours above, projects took turns by the number of queries, so the project with long queries got 54% of all worker time. Now they share the time itself. A project can fall behind by 3 s of work at most (`MAX_DEBT` in `fair.rs`), because the time in the queue counts towards the time limit of a query. The same load for 3 minutes, on the same day:
+
+| | Median wait, mixed projects | Median wait, long queries | Longest wait |
+| --- | --- | --- | --- |
+| Turns by number of queries | 1.2 to 1.7 s | 7.9 s | 10.4 s |
+| Shared time, at most 1 s behind | 0.9 to 1.2 s | 25 s | 35 s |
+| **Shared time, at most 3 s behind**, two runs | 0.5 to 0.8 s | 22 and 30 s | 32 and 46 s |
+| Shared time, at most 10 s behind | 0.8 to 1.0 s | 46 s | 60 s, the time limit |
+
+The price is paid by projects that keep more long queries waiting than their share can serve: this one finished 30 instead of 54. Raise the `weight` of a project to give it more, or its `default_timeout_ms` to let its queries wait longer.
 
 ### Earlier runs
 
