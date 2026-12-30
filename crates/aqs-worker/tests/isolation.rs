@@ -74,6 +74,8 @@ fn policy_refuses_everything_but_selects_on_granted_datasets() {
     assert_eq!(f.code(&format!("SELECT * FROM '{a}'")), SqlNotAllowed);
     assert_eq!(f.code(&format!("SELECT * FROM read_parquet('{a}')")), SqlNotAllowed);
     assert_eq!(f.code("SELECT pg_catalog.abs(-1)"), SqlNotAllowed);
+    // The default schema may be named; no other may.
+    assert!(f.engine.check("SELECT main.abs(-1)").unwrap().is_empty());
     assert_eq!(f.code("SELECT system.main.abs(-1)"), SqlNotAllowed);
     assert_eq!(f.code("SELECT * FROM system.main.range(2)"), SqlNotAllowed);
     assert_eq!(f.code("SELEC 1"), SqlError);

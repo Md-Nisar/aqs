@@ -182,4 +182,13 @@ mod tests {
         assert_eq!((k.digest.as_slice(), key_prefix(&k.token)), (digest(&k.token).as_slice(), Some(k.prefix.as_str())));
         assert!(same(&k.digest, &digest(&k.token)) && !same(&k.digest, &digest("aqs_other")));
     }
+
+    #[test]
+    fn fingerprints_need_the_key() {
+        let (s, other) = (secrets(), Secrets::new(&"cd".repeat(32)).unwrap());
+        assert_eq!(s.fingerprint(b"SELECT 1"), s.fingerprint(b"SELECT 1"));
+        assert_ne!(s.fingerprint(b"SELECT 1"), s.fingerprint(b"SELECT 2"));
+        assert_ne!(s.fingerprint(b"SELECT 1"), other.fingerprint(b"SELECT 1"));
+        assert_ne!(s.fingerprint(b"SELECT 1"), digest("SELECT 1"));
+    }
 }
