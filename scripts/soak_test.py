@@ -7,18 +7,21 @@ tests cannot show: memory, open files and storage that keep growing, and stuck w
 
 Runs in its own Compose project (aqs-soak) and removes it afterwards. Retention is set to
 minutes, so that clean-up has to keep pace. Every answer is checked, and at the end that no
-stored object was forgotten. Growth is judged from 45 minutes on. Run it as root to see open
+stored object was forgotten. With --long-projects, some projects do nothing but keep long
+queries running and waiting, and the others must still get their turn. Growth is judged from 45 minutes on. Run it as root to see open
 files and exact memory. Prints a sample a minute, also to --samples, and exits with 1 if
 something is wrong. Memory is judged only without chaos, because a restarted process starts
 from nothing.
 """
-import argparse, collections, json, os, pathlib, random, statistics, subprocess, sys, tempfile, threading, time
+import argparse, collections, concurrent.futures, json, os, pathlib, random, statistics, subprocess, sys, tempfile, threading, time
 import urllib.error, urllib.request
 
 p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 p.add_argument("--hours", type=float, default=6)
 p.add_argument("--clients", type=int, default=4)
 p.add_argument("--workers", type=int, default=3)
+p.add_argument("--long-projects", type=int, default=0, help="more projects, which send only long queries, four at a time")
+p.add_argument("--max-wait-seconds", type=float, default=30, help="longest time a query of --clients may wait for a worker")
 p.add_argument("--chaos-minutes", type=float, default=0, help="time between injected failures; 0 for none")
 p.add_argument("--sample-seconds", type=float, default=60)
 p.add_argument("--samples", default="soak-samples.csv")
@@ -29,6 +32,7 @@ args = p.parse_args()
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 URL = f"http://127.0.0.1:{args.port}"
 ROWS = 50_000
+LONG_ANSWER = {}
 tmp = tempfile.TemporaryDirectory()
 env_file, override = pathlib.Path(tmp.name, "env"), pathlib.Path(tmp.name, "soak.json")
 subprocess.run([ROOT / "deploy/make-env.sh", env_file], check=True)
@@ -42,6 +46,7 @@ opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 stop = threading.Event()
 lock = threading.Lock()
 problems, outcomes, disturbed_until = [], collections.Counter(), 0.0
+disturbances = []  # start and end of each injected failure
 
 
 def sh(*cmd, check=True):
@@ -159,6 +164,17 @@ class Client(threading.Thread):
             v = api(self.key, "GET", f"/v1/queries/{v['id']}")[1]
         expect(v["state"] == "CANCELLED", v)
 
+    def burst(self):
+        """More queries at once than may run, so that the project has to wait for its turns."""
+        ids = [self.r.randrange(ROWS) for _ in range(12)]
+        with concurrent.futures.ThreadPoolExecutor(len(ids)) as pool:
+            found = list(pool.map(lambda i: self.rows(f"SELECT id::INTEGER FROM t WHERE id = {i}"), ids))
+        expect(found == [[[i]] for i in ids], f"burst {ids}: {found}", WrongAnswer)
+
+    def long(self):
+        rows = self.rows("SELECT max(md5(range::VARCHAR)) FROM range(25000000)")
+        expect(rows == LONG_ANSWER.setdefault("rows", rows), rows, WrongAnswer)
+
     def out_of_memory(self):
         v = self.query("SELECT max(length(repeat(range::VARCHAR, 900000000))) FROM range(3)")
         expect(v["state"] == "FAILED" and v["error"]["code"] == "QUERY_OUT_OF_MEMORY", v)
@@ -186,8 +202,15 @@ class Client(threading.Thread):
         expect(api(self.key, "DELETE", f"/v1/keys/{v['id']}")[0] == 204, "revoke")
 
     def run(self):
-        mix = [(self.point, 30), (self.aggregate, 30), (self.pages, 8), (self.refused, 6), (self.cancel, 5), (self.load, 3),
-               (self.datasets, 3), (self.keys, 3), (self.spill, 2), (self.out_of_memory, 1)]
+        if self.n >= args.clients:
+            more = [threading.Thread(target=self.work, args=([(self.long, 1)],), daemon=True) for _ in range(3)]
+            [t.start() for t in more]
+            self.work([(self.long, 1)])
+            return [t.join() for t in more]
+        self.work([(self.point, 30), (self.aggregate, 30), (self.burst, 10), (self.pages, 8), (self.refused, 6), (self.cancel, 5), (self.load, 3),
+                   (self.datasets, 3), (self.keys, 3), (self.spill, 2), (self.out_of_memory, 1)])
+
+    def work(self, mix):
         while not stop.is_set():
             step = self.r.choices([m[0] for m in mix], [m[1] for m in mix])[0]
             started = time.time()
@@ -229,10 +252,11 @@ def chaos():
         todo = todo or r.sample(actions, len(actions))  # each once before any comes again
         name, action = todo.pop()
         print(f"{time.strftime('%H:%M:%S')} chaos: {name}", flush=True)
-        disturbed_until = float("inf")
+        disturbed_until, began = float("inf"), time.time()
         action()
         dc("up", "-d", "--no-build", "--wait", check=False)  # `docker kill` counts as a manual stop
         disturbed_until = time.time() + 45
+        disturbances.append((began, disturbed_until))
 
 
 def sample():
@@ -255,11 +279,35 @@ def sample():
         row[f"{c['Service']} files"] = row.get(f"{c['Service']} files", 0) + files
     # du complains about files that are deleted while it counts, but still prints the total.
     row["objects MB"] = int(dc("exec", "-T", "storage", "du", "-sk", "/data", check=False).split()[0]) / 1024
-    size, queries, late, opened = sql("SELECT pg_database_size('aqs') / 1048576.0, (SELECT count(*) FROM queries),"
+    size, queries, late, opened, wait = sql("SELECT pg_database_size('aqs') / 1048576.0, (SELECT count(*) FROM queries),"
                              " (SELECT count(*) FROM query_results WHERE purged_at IS NULL AND expires_at < now() - interval '2 minutes')"
                              " + (SELECT count(*) FROM object_deletions WHERE delete_after < now() - interval '2 minutes'),"
-                             " (SELECT count(*) FROM queries WHERE finished_at IS NULL AND deadline < now() - interval '1 minute')").split("|")
-    return row | {"database MB": float(size), "queries": int(queries), "late": int(late), "stuck": int(opened)}
+                             " (SELECT count(*) FROM queries WHERE finished_at IS NULL AND deadline < now() - interval '1 minute'),"
+                             " (SELECT coalesce(max(extract(epoch FROM coalesce(started_at, finished_at, now()) - created_at)), 0) FROM queries"
+                             "  WHERE created_at > now() - interval '2 minutes')").split("|")
+    return row | {"database MB": float(size), "queries": int(queries), "late": int(late), "stuck": int(opened), "longest wait s": float(wait)}
+
+
+def waits():
+    """How long each project's queries waited for a worker, over the whole run. Queries that
+    never got one count with the time until they were given up."""
+    calm = " AND ".join(["true"] + [f"NOT created_at BETWEEN to_timestamp({a - 60}) AND to_timestamp({b})" for a, b in disturbances])
+    rows = sql("SELECT p.name, count(*), percentile_cont(ARRAY[0.5, 0.95, 0.99]) WITHIN GROUP (ORDER BY w), max(w) FROM"
+               " (SELECT project_id, extract(epoch FROM coalesce(started_at, finished_at, now()) - created_at)::float8 w"
+               f" FROM queries WHERE {calm}) q JOIN projects p ON p.id = q.project_id GROUP BY p.name ORDER BY p.name")
+    print("\n| Project | Queries | Median wait s | p95 | p99 | Longest |\n| --- | --- | --- | --- | --- | --- |")
+    worst = {}
+    for name, n, quantiles, longest in (line.split("|") for line in rows.splitlines()):
+        p50, p95, p99 = map(float, quantiles.strip("{}").split(","))
+        kind = "long queries" if int(name.removeprefix("soak")) >= args.clients else "mixed"
+        print(f"| {name}, {kind} | {n} | {p50:.2f} | {p95:.2f} | {p99:.2f} | {float(longest):.1f} |")
+        if kind == "mixed":
+            worst[name] = p95
+            if float(longest) > args.max_wait_seconds:
+                problems.append(f"a query of {name} waited {float(longest):.1f} s for a worker")
+    # They all send the same mix, so none may wait much longer than the others.
+    usual = statistics.median(worst.values())
+    problems.extend(f"{k} waits longer than the others: p95 {v:.2f} s, usually {usual:.2f} s" for k, v in worst.items() if v > 2 * usual + 1)
 
 
 def strays():
@@ -293,7 +341,7 @@ def judge(samples):
 try:
     dc("up", "-d", "--no-build", "--wait", "--quiet-pull")
     org = dc("exec", "-T", "server", "/usr/local/bin/aqs", "bootstrap", "--organization", "soak").splitlines()[-1]
-    clients = [Client(org, n) for n in range(args.clients)]
+    clients = [Client(org, n) for n in range(args.clients + args.long_projects)]
     end = time.time() + args.hours * 3600
     [c.start() for c in clients]
     if args.chaos_minutes:
@@ -328,6 +376,7 @@ try:
     if unknown:
         problems.append(f"{len(unknown)} stray objects, such as {unknown[:3]}")
     judge(samples)
+    waits()
     print("\n| Step | ok | disturbed | failed |\n| --- | --- | --- | --- |")
     for step in sorted({k[0] for k in outcomes}):
         print(f"| {step} | " + " | ".join(str(outcomes[step, o]) for o in ("ok", "disturbed", "failed")) + " |")
