@@ -2,7 +2,7 @@
 """Tests AQS on AWS S3: needs Docker, curl 7.86 or later, and .env.aws.
 
     cp deploy/aws-test.env.example .env.aws     # then fill it in
-    docker compose build                        # builds aqs:local
+    docker build -t aqs:local .
     python3 scripts/aws_test.py
 
 Runs compose.yaml with compose.aws.yaml in its own Compose project (aqs-awstest) and removes

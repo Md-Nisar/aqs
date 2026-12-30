@@ -104,5 +104,6 @@ After changing SQL in `aqs-store`: `cargo sqlx prepare` in that crate, with `DAT
 
 - [Architecture and decisions](docs/architecture.md): how it works, what was reused and why, assumptions
 - [Operations](docs/operations.md): settings, sizing, monitoring, backup, upgrades, incidents
+- [Test on AWS S3](dev/aws-s3-test.md) from your machine
 - [Requirements](docs/requirements.md): validation against the review, and known limitations
 - [Backlog](docs/BACKLOG.md), also as [GitHub issues](https://github.com/md-nisar/aqs/issues)

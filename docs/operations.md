@@ -70,11 +70,11 @@ Spill space is on the Docker data disk, up to `SPILL_MB` per worker.
 
 Regions under `amazonaws.com.cn` and access points are not supported by this file.
 
-**Test it with your account** before you rely on it. This needs a second, empty bucket; it uploads about 20 MB, runs queries, checks what workers can reach, and empties the bucket again:
+**[Test it with your account](../dev/aws-s3-test.md)** before you rely on it. This needs a second, empty bucket; it uploads about 20 MB, runs queries, checks what workers can reach, and empties the bucket again:
 
 ```sh
 cp deploy/aws-test.env.example .env.aws      # fill it in; git ignores it
-docker compose build
+docker build -t aqs:local .
 python3 scripts/aws_test.py
 ```
 
