@@ -36,10 +36,49 @@ Spill space is on the Docker data disk, up to `SPILL_MB` per worker.
 
 - Set `AQS_VERSION` in `.env` to a tag you build, not `local`, so that you can roll back.
 - Put a TLS proxy (Caddy, nginx, a load balancer) in front of `AQS_BIND`.
-- **Object stores outside the host:** workers sit on an internal network. Run an outbound proxy on that network that allows only the store's host name, and set `AQS_WORKER__HTTP_PROXY=proxy:3128`.
+- **Objects in AWS S3:** see [below](#aws-s3).
+- **Other object stores outside the host:** workers sit on an internal network. Adapt [`compose.aws.yaml`](../compose.aws.yaml) and [`deploy/s3-gateway.conf.template`](../deploy/s3-gateway.conf.template). A plain CONNECT proxy also works through `AQS_WORKER__HTTP_PROXY`, but it cannot tell buckets apart or refuse writes.
 - Give PostgreSQL its own host or a managed service if you can. Run `aqs migrate --service-role aqs_app` as the owner role, then point `AQS_DATABASE__URL` at the service role.
 - Images are pinned by digest. Update the digests when you want their security fixes.
 - Add bucket lifecycle rules. **Abort incomplete multipart uploads after 1 day:** after a crash, nothing else removes them. As a safety net, also expire `*/q/*` after a few days if the store can match it.
+
+## AWS S3
+
+`compose.aws.yaml` replaces the bundled store with a bucket in AWS. Choose the store before the first start: this does not move objects from one to the other.
+
+1. Create the bucket, with public access blocked and [lifecycle rules](#deployment-notes). AQS does not create it.
+2. Create a key that may do only this:
+
+   ```json
+   {"Version": "2012-10-17", "Statement": [
+     {"Effect": "Allow", "Action": ["s3:ListBucket", "s3:ListBucketMultipartUploads"], "Resource": "arn:aws:s3:::BUCKET"},
+     {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload"], "Resource": "arn:aws:s3:::BUCKET/*"}
+   ]}
+   ```
+
+3. Run `deploy/make-env.sh`. In `.env`, replace `S3_ACCESS_KEY` and `S3_SECRET_KEY` with that key and add:
+
+   ```sh
+   AQS_BUCKET=BUCKET
+   S3_REGION=eu-west-1
+   COMPOSE_FILE=compose.yaml:compose.aws.yaml   # every docker compose command then uses both
+   ```
+
+4. Start as usual. It needs Docker Compose 2.24.4 or later.
+
+**Workers still have no route to the internet.** They reach S3 through `s3-gateway`, an nginx that passes on only reads of objects in this one bucket. Even with a stolen AWS key, a compromised worker cannot write anywhere or reach another bucket. Traffic between worker and gateway is plain HTTP on the internal network; from the gateway on it is TLS with a verified certificate. The gateway's log has paths, not signatures.
+
+Regions under `amazonaws.com.cn` and access points are not supported by this file.
+
+**Test it with your account** before you rely on it. This needs a second, empty bucket; it uploads about 20 MB, runs queries, checks what workers can reach, and empties the bucket again:
+
+```sh
+cp deploy/aws-test.env.example .env.aws      # fill it in; git ignores it
+docker compose build
+python3 scripts/aws_test.py
+```
+
+`python3 scripts/aws_test.py --local` runs the same against RustFS under the AWS host name. CI does this.
 
 ## Monitoring
 

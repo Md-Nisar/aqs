@@ -25,6 +25,8 @@ docker compose up -d --build --wait
 docker compose exec server /usr/local/bin/aqs bootstrap --organization acme   # prints the organization key once
 ```
 
+Objects go into a bundled store. To use AWS S3 instead, see [docs/operations.md](docs/operations.md#aws-s3) before the first start.
+
 ```sh
 export AQS=http://127.0.0.1:8080 ORG_KEY=aqs_...
 

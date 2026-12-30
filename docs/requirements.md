@@ -64,8 +64,7 @@ Left out, as the review says: result cache, JSON as a source format, exports, ex
 
 - **Not for open sign-up yet.** A kernel exploit could leave the container. The review requires gVisor or microVMs and a penetration test first.
 - **One server.** Upgrades and host failures mean downtime.
-- **Not tested on AWS S3.** All tests use RustFS. Only settings should differ.
-- **Object stores outside the host need an outbound proxy** for the worker network. It is described in the operations guide, not shipped.
+- **Not yet run against AWS S3 itself.** The AWS setup is tested against RustFS under the AWS host name, with TLS. `scripts/aws_test.py` runs the same test with an AWS account.
 - **No soak test longer than 6 hours.** A very slow leak would not show in the [measured run](operations.md#soak-test). Random SQL, damaged files and damaged messages are tested in CI, nightly with a new seed.
 - **Each commit of a dataset checks all its files again,** so appending to a version with thousands of files gets slower.
 - **Replaced dataset versions are kept** until the dataset is deleted, so storage grows with every `replace`.

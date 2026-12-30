@@ -60,6 +60,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - run: python3 scripts/deployment_test.py
+      - run: python3 scripts/aws_test.py --local
 
   # Another random run every night. To repeat one: FUZZ_SEED=<seed from the log>.
   fuzz:
