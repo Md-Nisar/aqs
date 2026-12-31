@@ -1,5 +1,17 @@
 # Architecture and decisions
 
+## Overview
+
+```mermaid
+flowchart TD
+    C["Client with API key"] -->|HTTPS| P["HTTPS proxy<br/>encryption, limits per address"]
+    P --> S["AQS server<br/>access, limits, queue, results"]
+    S <--> DB[("PostgreSQL<br/>keys, datasets, queries, audit log")]
+    S <-->|"data files, large results"| O[("Object storage<br/>S3 or built-in")]
+    S <-->|local socket| W["Workers<br/>sandboxed DuckDB"]
+    O -->|"read-only, temporary links"| W
+```
+
 ## The boundary
 
 The server is trusted; SQL is not. Everything that touches customer SQL or customer files happens in a worker process that can be lost at any time. Only `aqs-worker` links DuckDB, and `scripts/check-boundary.sh` fails the build if that changes.
@@ -15,6 +27,24 @@ The server is trusted; SQL is not. Everything that touches customer SQL or custo
 
 ## Life of a query
 
+```mermaid
+flowchart TD
+    A["Client sends SQL"] --> B{"Key valid and<br/>within limits?"}
+    B -->|No| X["Error 401 or 429"]
+    B -->|Yes| C["Fair queue<br/>projects share worker time"]
+    C --> D["Look up the datasets this key may read"]
+    D --> E{"Worker already set up for<br/>this project and data?"}
+    E -->|Yes| F["Reuse it"]
+    E -->|No| G["Start a fresh DuckDB process<br/>about 0.1 s"]
+    F --> H{"SQL allowed?"}
+    G --> H
+    H -->|No| Y["Query FAILED<br/>refusal in audit log"]
+    H -->|Yes| I["Run the query"]
+    I -->|"Too slow, cancelled or out of memory"| Z["Stopped, reason saved"]
+    I -->|Finished| J["Server saves the result for 24 hours"]
+    J --> K["Client gets JSON or Arrow"]
+```
+
 1. The API authenticates the key, reserves a place in the project's queue and saves the query as `QUEUED` with its deadline.
 2. The scheduler picks the project that has used the least worker time for its weight, first in, first out inside it.
 3. The server resolves which dataset versions the key may read *now*. The pool returns a warm worker with exactly that set, or binds a clean one.
@@ -27,6 +57,20 @@ Every change of state is one conditional update on the current state and attempt
 **Clean-up knows every object before it is written.** The key of a dataset file is first saved as due for deletion, and the metadata that refers to it cancels that. Result objects share a prefix per query, which is deleted unless the query succeeds. Unfinished objects are deleted a minute late (`write_grace_secs`), because the store may still complete a write whose sender is gone.
 
 **Stopping** is one path for cancels, deadlines and size limits: interrupt every 50 ms, then after 2 seconds the guard kills the engine.
+
+## Life of a dataset version
+
+```mermaid
+flowchart TD
+    A["Upload Parquet or CSV"] --> B["Server saves the file in storage"]
+    B --> C["Client commits"]
+    C --> D["Worker checks the new files<br/>it reads CSV, the server saves it as Parquet"]
+    D --> E{"All files good?"}
+    E -->|No| F["Version FAILED<br/>current data stays"]
+    E -->|Yes| G["Version READY<br/>new queries use it"]
+    G --> H["Replaced version can be restored for 7 days"]
+    H --> I["Its files are deleted<br/>unless another version uses them"]
+```
 
 ## Isolation layers
 
