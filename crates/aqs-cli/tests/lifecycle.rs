@@ -581,3 +581,106 @@ async fn log_messages_name_the_request() {
     let line: serde_json::Value = serde_json::from_str(line).unwrap();
     assert_eq!(line["span"]["request_id"], "req-42", "{line}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn storage_quota_holds_and_keeps_data_readable() {
+    let s = Stack::start(2).await;
+    let (a, b) = (s.project("a").await, s.project("b").await);
+    let quotas = async || a.get("/v1/quotas").await.ok(200);
+    let q = quotas().await;
+    assert!(q["max_stored_bytes"].is_null() && q["max_compute_ms_per_month"].is_null(), "{q}");
+    assert_eq!(q["stored_bytes_total"], 0);
+    a.post("/v1/datasets", json!({ "name": "t" })).await.ok(201);
+    let csv = |bytes: usize| ("a\n".to_owned() + &"1\n".repeat(bytes / 2 - 1)).into_bytes();
+
+    s.set_limits(&a, json!({ "max_stored_bytes": 100_000 })).await;
+    a.upload("t", "1.csv", csv(60_000)).await.ok(201);
+    assert_eq!(quotas().await["stored_bytes"]["uploads"], 60_000);
+    // Each of these fits alone, but not both.
+    let (x, y) = tokio::join!(a.upload("t", "2.csv", csv(30_000)), a.upload("t", "3.csv", csv(30_000)));
+    let refused = if x.status == 201 { y } else { x };
+    refused.fails(403, "QUOTA_EXCEEDED");
+    // This one is too large from the start and is cut off.
+    a.upload("t", "4.csv", csv(20_000)).await.fails(403, "QUOTA_EXCEEDED");
+    assert_eq!(quotas().await["stored_bytes_total"], 90_000);
+    b.dataset("t", "1.csv", csv(200_000)).await;
+
+    // Space comes back when files go. A commit replaces CSV by smaller Parquet.
+    a.delete("/v1/datasets/t/files/1.csv").await.ok(204);
+    a.upload("t", "1.csv", csv(60_000)).await.ok(201);
+    a.commit("t", "replace").await;
+    a.upload("t", "5.csv", csv(1000)).await.ok(201);
+    a.commit("t", "replace").await;
+    let sizes = s
+        .sql::<i64>(&format!(
+            "SELECT sum(byte_count)::bigint FROM dataset_versions WHERE project_id = '{}' GROUP BY version ORDER BY version",
+            a.project
+        ))
+        .await;
+    let q = quotas().await;
+    assert_eq!(q["stored_bytes"], json!({ "current": sizes[1], "replaced": sizes[0], "uploads": 0, "results": 0 }));
+
+    // A full project can still read, but not store a large result.
+    s.set_limits(&a, json!({ "max_stored_bytes": 1 })).await;
+    a.upload("t", "6.csv", csv(1000)).await.fails(403, "QUOTA_EXCEEDED");
+    assert_eq!(a.rows("SELECT count(*)::INTEGER FROM t").await, json!([[499]]));
+    let large = "SELECT range, md5(range::VARCHAR) FROM range(200000)";
+    assert_eq!(a.error(large).await, "QUOTA_EXCEEDED");
+    s.set_limits(&a, json!({ "max_stored_bytes": null })).await;
+    assert_eq!(a.query(large).await["state"], "SUCCEEDED");
+    assert!(quotas().await["stored_bytes"]["results"].as_i64().unwrap() > 1_000_000);
+    s.assert_no_stray_objects(&a).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compute_quota_stops_new_and_waiting_work() {
+    let s = Stack::start(1).await;
+    let (a, b) = (s.project("a").await, s.project("b").await);
+    a.dataset("t", "1.csv", b"a\n1\n".to_vec()).await;
+    assert_eq!(a.query("SELECT count(*) FROM range(50000000)").await["state"], "SUCCEEDED");
+    let used = async || {
+        let q = a.get("/v1/quotas").await.ok(200);
+        q["compute_ms_this_month"].as_i64().unwrap()
+    };
+    // Usage is recorded just after the answer.
+    let until = Instant::now() + Duration::from_secs(5);
+    let events =
+        format!("SELECT coalesce(sum(compute_ms), 0)::bigint FROM usage_events WHERE project_id = '{}'", a.project);
+    loop {
+        let n = used().await;
+        if n > 0
+            && s.sql::<i64>(&events).await == [n]
+            && s.sql::<i64>("SELECT count(*) FROM usage_events WHERE kind IN ('query', 'ingest')").await == [2]
+        {
+            break;
+        }
+        assert!(Instant::now() < until, "{n}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // One query runs, one waits. The running one may finish; the waiting one may not start.
+    let running = a.submit(SLOW).await;
+    a.wait_state(&running, "RUNNING").await;
+    let waiting = a.submit("SELECT 1").await;
+    a.upload("t", "2.csv", b"a\n2\n".to_vec()).await.ok(201);
+    s.set_limits(&a, json!({ "max_compute_ms_per_month": 1 })).await;
+    a.post("/v1/queries", json!({ "sql": "SELECT 1" })).await.fails(403, "QUOTA_EXCEEDED");
+    a.post("/v1/datasets/t/versions", json!({})).await.fails(403, "QUOTA_EXCEEDED");
+    assert_eq!(a.get(&format!("/v1/queries/{running}")).await.ok(200)["state"], "RUNNING");
+    a.post(&format!("/v1/queries/{running}/cancel"), json!({})).await;
+    let v = a.wait_final(&waiting).await;
+    assert_eq!((&v["state"], &v["error"]["code"]), (&json!("FAILED"), &json!("QUOTA_EXCEEDED")), "{v}");
+    assert_eq!(b.rows("SELECT 1").await, json!([[1]]), "other projects do not notice");
+
+    // Another month, or a higher limit, and it works again. The upload is still there.
+    s.execute("UPDATE project_compute SET month = month - 31").await;
+    assert_eq!(used().await, 0);
+    assert_eq!(a.rows("SELECT 1").await, json!([[1]]));
+    s.set_limits(&a, json!({ "max_compute_ms_per_month": 3_600_000 })).await;
+    a.commit("t", "append").await;
+    let bad = json!({ "max_compute_ms_per_month": -1 });
+    let path = format!("/v1/projects/{}/limits", a.project);
+    let mut l = s.org.get(&path).await.ok(200);
+    l["max_compute_ms_per_month"] = bad["max_compute_ms_per_month"].clone();
+    s.org.send(reqwest::Method::PUT, &path, Some(l)).await.fails(400, "INVALID_REQUEST");
+}

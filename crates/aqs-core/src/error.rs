@@ -31,6 +31,7 @@ codes! {
     ResultNotReady = "RESULT_NOT_READY", 409, true;
     PayloadTooLarge = "PAYLOAD_TOO_LARGE", 413, false;
     RateLimited = "RATE_LIMITED", 429, true;
+    QuotaExceeded = "QUOTA_EXCEEDED", 403, false;
     QueueFull = "QUEUE_FULL", 429, true;
     Unavailable = "SERVICE_UNAVAILABLE", 503, true;
     Internal = "INTERNAL", 500, false;

@@ -3,6 +3,7 @@ use crate::{app::App, secrets::new_key};
 use aqs_core::{AqsError, ProjectLimits, Role};
 use aqs_store::{
     identity::{ApiKey, NewSecret, Project},
+    quotas::Stored,
     records::{AuditRow, UsageDay},
 };
 use axum::{Json, extract::State, http::StatusCode};
@@ -165,6 +166,35 @@ pub async fn revoke_key(State(app): State<App>, caller: Caller, Path(id): Path<U
 #[utoipa::path(get, path = "/v1/limits", tag = "project", responses((status = 200, body = ProjectLimits)))]
 pub async fn project_limits(State(app): State<App>, caller: Caller) -> ApiResult<Json<ProjectLimits>> {
     Ok(Json((*app.limits(caller.project()?).await?).clone()))
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct QuotaView {
+    stored_bytes: Stored,
+    stored_bytes_total: i64,
+    max_stored_bytes: Option<i64>,
+    /// Since the first of this month in UTC. Counted when a query or commit ends.
+    compute_ms_this_month: i64,
+    max_compute_ms_per_month: Option<i64>,
+}
+
+/// What this project has used of its quotas (any role)
+///
+/// Data in replaced versions counts until its files are deleted. When storage is full, uploads
+/// and large results are refused with `QUOTA_EXCEEDED`. When the compute time is used up, new
+/// queries and commits are refused until the next month.
+#[utoipa::path(get, path = "/v1/quotas", tag = "project", responses((status = 200, body = QuotaView)))]
+pub async fn quotas(State(app): State<App>, caller: Caller) -> ApiResult<Json<QuotaView>> {
+    let project = caller.project()?;
+    let limits = app.limits(project).await?;
+    let stored = app.db.stored(project).await?;
+    Ok(Json(QuotaView {
+        stored_bytes: stored,
+        stored_bytes_total: stored.total(),
+        max_stored_bytes: limits.max_stored_bytes,
+        compute_ms_this_month: app.db.compute_this_month(project).await?,
+        max_compute_ms_per_month: limits.max_compute_ms_per_month,
+    }))
 }
 
 #[derive(Deserialize, IntoParams)]

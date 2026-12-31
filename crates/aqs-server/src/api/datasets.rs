@@ -1,6 +1,6 @@
 use super::{ApiResult, Body, Caller, ErrorBody, Path, audited};
 use crate::{app::App, ingest::IngestJob};
-use aqs_core::{AqsError, ColumnInfo, Permission, Role, id::new_id, validate_dataset_name};
+use aqs_core::{AqsError, ColumnInfo, ErrorCode, Permission, Role, id::new_id, validate_dataset_name};
 use aqs_store::datasets::{Dataset, Grant, Upload, Version};
 use axum::{
     Json,
@@ -231,6 +231,7 @@ pub async fn upload(
             _ => return Err(AqsError::invalid("file names are up to 200 characters and end in .parquet or .csv")),
         };
         let _pass = app.uploads.enter(project).await?;
+        let room = app.room_for_upload(project).await?;
         let id = new_id();
         // Every upload gets a new key, so files of a published version are never overwritten.
         let key = format!("{}/{}.{format}", app.db.dataset_prefix(project, d.id).await?, Uuid::new_v4());
@@ -238,11 +239,22 @@ pub async fn upload(
         let cfg = &app.cfg.uploads;
         app.db.plan_objects(std::slice::from_ref(&key), time::Duration::seconds(cfg.pending_ttl_secs as i64)).await?;
         let idle = Duration::from_secs(cfg.idle_timeout_secs);
-        let stored = match app.objects.put_stream(&key, body, cfg.max_file_bytes, idle).await {
+        let max_bytes = room.map_or(cfg.max_file_bytes, |r| r.min(cfg.max_file_bytes));
+        let abandon = async |e: aqs_store::StoreError| {
+            let _ = app.db.abandon_objects(std::slice::from_ref(&key), app.cfg.retention.write_grace()).await;
+            AqsError::from(e)
+        };
+        let stored = match app.objects.put_stream(&key, body, max_bytes, idle).await {
             Ok(s) => s,
             Err(e) => {
-                let _ = app.db.abandon_objects(std::slice::from_ref(&key), app.cfg.retention.write_grace()).await;
-                return Err(e.into());
+                let e = abandon(e).await;
+                let limit = app.limits(project).await?.max_stored_bytes;
+                return Err(match limit {
+                    Some(l) if e.code == ErrorCode::PayloadTooLarge && max_bytes < cfg.max_file_bytes => {
+                        app.storage_full(l)
+                    }
+                    _ => e,
+                });
             }
         };
         let upload = Upload {
@@ -254,7 +266,9 @@ pub async fn upload(
             etag: stored.etag,
             created_at: OffsetDateTime::now_utc(),
         };
-        app.db.record_upload(project, d.id, &upload).await?;
+        if let Err(e) = app.db.record_upload(project, d.id, &upload).await {
+            return Err(abandon(e).await);
+        }
         Ok(upload)
     })
     .await?;
@@ -313,6 +327,7 @@ pub async fn commit(
         let detail = json!({ "mode": if append { "append" } else { "replace" } });
         async move {
             audited(&app, &caller, "dataset.commit", name, detail, async {
+                app.check_compute(project).await?;
                 let reservation = app.admit(project, &limits)?;
                 let dataset_prefix = app.db.dataset_prefix(project, d.id).await?;
                 let version = app.db.begin_version(&caller.principal, d.id, append).await?;

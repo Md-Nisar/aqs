@@ -332,6 +332,7 @@ fn routes_v1() -> (Router<App>, utoipa::openapi::OpenApi) {
         .routes(routes!(admin::revoke_key))
         .routes(routes!(admin::rotate_key))
         .routes(routes!(admin::project_limits))
+        .routes(routes!(admin::quotas))
         .routes(routes!(admin::usage))
         .routes(routes!(admin::audit_logs))
         .routes(routes!(admin::create_project, admin::list_projects))

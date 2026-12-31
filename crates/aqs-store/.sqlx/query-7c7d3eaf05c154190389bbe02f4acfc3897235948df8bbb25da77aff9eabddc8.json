@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT max_running, max_queued, weight, default_timeout_ms, max_timeout_ms, max_result_bytes,\n               requests_per_second, request_burst\n             FROM project_limits WHERE project_id = $1",
+  "query": "SELECT max_running, max_queued, weight, default_timeout_ms, max_timeout_ms, max_result_bytes,\n               requests_per_second, request_burst, max_stored_bytes, max_compute_ms_per_month\n             FROM project_limits WHERE project_id = $1",
   "describe": {
     "columns": [
       {
@@ -90,6 +90,28 @@
             "name": "request_burst"
           }
         }
+      },
+      {
+        "ordinal": 8,
+        "name": "max_stored_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "project_limits",
+            "name": "max_stored_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "max_compute_ms_per_month",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "project_limits",
+            "name": "max_compute_ms_per_month"
+          }
+        }
       }
     ],
     "parameters": {
@@ -105,8 +127,10 @@
       false,
       false,
       false,
-      false
+      false,
+      true,
+      true
     ]
   },
-  "hash": "6947c4210cbee8c56d58e0e10b8fc16d2f6951de016d508cc9b73a2db5798407"
+  "hash": "7c7d3eaf05c154190389bbe02f4acfc3897235948df8bbb25da77aff9eabddc8"
 }

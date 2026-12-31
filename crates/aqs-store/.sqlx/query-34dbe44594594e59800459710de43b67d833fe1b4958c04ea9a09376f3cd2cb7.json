@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT compute_ms FROM project_compute\n             WHERE project_id = $1 AND month = date_trunc('month', now() AT TIME ZONE 'UTC')::date",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "compute_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "project_compute",
+            "name": "compute_ms"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "34dbe44594594e59800459710de43b67d833fe1b4958c04ea9a09376f3cd2cb7"
+}

@@ -3081,6 +3081,77 @@
         }
       }
     },
+    "/v1/quotas": {
+      "get": {
+        "tags": [
+          "project"
+        ],
+        "summary": "What this project has used of its quotas (any role)",
+        "description": "Data in replaced versions counts until its files are deleted. When storage is full, uploads\nand large results are refused with `QUOTA_EXCEEDED`. When the compute time is used up, new\nqueries and commits are refused until the next month.",
+        "operationId": "quotas",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The API key is missing or not valid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key may not do this",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests; see Retry-After",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is down; try again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/usage": {
       "get": {
         "tags": [
@@ -3716,6 +3787,14 @@
             "type": "integer",
             "format": "int64"
           },
+          "max_compute_ms_per_month": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Time of queries and commits in a calendar month in UTC. No limit when missing or `null`."
+          },
           "max_queued": {
             "type": "integer",
             "format": "int32"
@@ -3727,6 +3806,14 @@
           "max_running": {
             "type": "integer",
             "format": "int32"
+          },
+          "max_stored_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Data, replaced versions, uploads and results together. No limit when missing or `null`."
           },
           "max_timeout_ms": {
             "type": "integer",
@@ -3938,6 +4025,42 @@
           }
         }
       },
+      "QuotaView": {
+        "type": "object",
+        "required": [
+          "stored_bytes",
+          "stored_bytes_total",
+          "compute_ms_this_month"
+        ],
+        "properties": {
+          "compute_ms_this_month": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Since the first of this month in UTC. Counted when a query or commit ends."
+          },
+          "max_compute_ms_per_month": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "max_stored_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "stored_bytes": {
+            "$ref": "#/components/schemas/Stored"
+          },
+          "stored_bytes_total": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "ResultView": {
         "type": "object",
         "required": [
@@ -3998,6 +4121,38 @@
           }
         },
         "additionalProperties": false
+      },
+      "Stored": {
+        "type": "object",
+        "description": "Everything a project occupies, in bytes.",
+        "required": [
+          "current",
+          "replaced",
+          "uploads",
+          "results"
+        ],
+        "properties": {
+          "current": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Files of the current dataset versions."
+          },
+          "replaced": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Files of replaced versions and deleted datasets that are still kept."
+          },
+          "results": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Results of queries, until they expire."
+          },
+          "uploads": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Uploads that no version uses yet."
+          }
+        }
       },
       "SubmitQuery": {
         "type": "object",

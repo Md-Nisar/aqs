@@ -124,10 +124,26 @@ The internal listener is on the loopback address of the server's container. To s
 | Do they stop when told? | `aqs_interrupt_to_stop_seconds`, `aqs_worker_kills_total` |
 | Is expired data deleted? | `aqs_retention_backlog`, `aqs_housekeeping_failures_total{step}` |
 | Do clients open too much at once? | `aqs_busy_rejections_total{what}` |
+| Do projects reach their quotas? | `aqs_quota_rejections_total{what}` |
 | Is memory close to the limit? | `aqs_worker_peak_rss_bytes` next to `aqs_worker_engine_memory_bytes` |
 | Is someone probing? | `aqs_policy_refusals_total`; then `query.policy` in the project's audit log |
 
 Metrics carry no project or query IDs. Logs do: search for `request_id` or `query`.
+
+## Quotas
+
+Both are off until you set them per project with `PUT /v1/projects/{id}/limits`. That call replaces all limits, so read them first and send them back changed. `null` turns a quota off.
+
+| Limit | Counts | When it is reached |
+| --- | --- | --- |
+| `max_stored_bytes` | Everything the project occupies: current data, replaced versions, deleted datasets, uploads and results, until the files are deleted | Uploads get `403 QUOTA_EXCEEDED`. Queries still run, but results above 1 MB fail |
+| `max_compute_ms_per_month` | Time of queries and commits in the calendar month, in UTC | New queries and commits get `403 QUOTA_EXCEEDED`, waiting ones fail with it. Results and uploads still work |
+
+`GET /v1/quotas` shows every role of the project what it has used, and what occupies the storage.
+
+- **Space comes back late:** 2 hours after a dataset is deleted, 7 days after a version is replaced. Unused uploads count until they are deleted or expire.
+- **Work that is running may pass a limit.** Compute time counts when a query ends, and results that are written at the same time do not see each other. Uploads cannot pass the storage limit together.
+- Converting CSV to Parquet is not checked. The Parquet files are nearly always smaller.
 
 ## Backup and restore
 
@@ -169,6 +185,7 @@ GitHub mails a failed nightly run to whoever last changed the schedule in `ci.ym
 | Queries fail with `STORAGE_UNAVAILABLE` | Check the store and `/readyz`. Clients can retry |
 | `aqs_workers` is 0 | `docker compose logs worker`. "cannot connect" means the socket volume; "sandbox" means the kernel refuses seccomp or `no_new_privs` |
 | One project fills its queue | Lower `max_running` or `weight` with `PUT /v1/projects/{id}/limits`. It works at once |
+| A project gets `QUOTA_EXCEEDED` | See [Quotas](#quotas). A higher limit works at once |
 | A leaked API key | `DELETE /v1/keys/{id}` works at once. Read `/v1/audit-logs` for its use |
 | A leaked master key | Set a new one and restart. Open cursors and stored SQL text become unreadable |
 | Many `QUERY_OUT_OF_MEMORY` | Give workers more memory and run fewer of them |

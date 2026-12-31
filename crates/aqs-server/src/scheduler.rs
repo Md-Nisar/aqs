@@ -208,6 +208,15 @@ async fn run_query(app: &App, project: Uuid, id: Uuid, slot: Slot) {
         Err(e) => return end(app, &q, q.attempt, &e).await,
     };
 
+    // Queries that waited since before the quota was used up must not run either.
+    if let Err(e) = app.check_compute(project).await {
+        return end(app, &q, q.attempt, &e).await;
+    }
+    let room = match app.room_for_result(project).await {
+        Ok(r) => r.filter(|r| *r < q.max_result_bytes as u64),
+        Err(e) => return end(app, &q, q.attempt, &e).await,
+    };
+
     let leased = tokio::select! {
         biased;
         // The cancel request has already saved the final state.
@@ -239,7 +248,7 @@ async fn run_query(app: &App, project: Uuid, id: Uuid, slot: Slot) {
         deadline,
         cancel: live.cancel.clone(),
         grace: app.cfg.cancel_grace(),
-        max_bytes: q.max_result_bytes as u64,
+        max_bytes: room.unwrap_or(q.max_result_bytes as u64),
     };
     let job = ToEngine::Query { query_id: id, attempt, sql: request.sql, params: request.params };
     let outcome = async {
@@ -250,6 +259,13 @@ async fn run_query(app: &App, project: Uuid, id: Uuid, slot: Slot) {
             // The worker is free while the result is being saved.
             l.release();
         }
+        let result = match (result, room) {
+            (Err(e), Some(room)) if e.code == ErrorCode::ResultTooLarge => Err(AqsError::new(
+                ErrorCode::QuotaExceeded,
+                format!("the project may store only {room} more bytes, and the result is larger"),
+            )),
+            (r, _) => r,
+        };
         let saved = match result {
             Ok(out) => finish(app, &q, attempt, &datasets, out, sink).await,
             Err(e) => Err((e, sink.wrote_objects())),

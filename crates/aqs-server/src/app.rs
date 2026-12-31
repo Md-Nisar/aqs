@@ -131,6 +131,8 @@ pub struct AppState {
     keys: moka::future::Cache<String, Arc<SecretRow>>,
     limits: moka::future::Cache<Uuid, Arc<ProjectLimits>>,
     prefixes: moka::future::Cache<Uuid, Arc<str>>,
+    /// Adding this up for every query would take too long.
+    stored: moka::future::Cache<Uuid, i64>,
     rates: moka::sync::Cache<Uuid, Rate>,
 }
 
@@ -158,6 +160,7 @@ impl AppState {
             revocations: AtomicU64::new(0),
             keys: moka::future::Cache::builder().max_capacity(10_000).time_to_live(cached).build(),
             limits: moka::future::Cache::builder().max_capacity(10_000).time_to_live(cached).build(),
+            stored: moka::future::Cache::builder().max_capacity(10_000).time_to_live(cached).build(),
             prefixes: moka::future::Cache::builder()
                 .max_capacity(10_000)
                 .time_to_idle(Duration::from_secs(3600))
@@ -219,6 +222,48 @@ impl AppState {
         lock_unpoisoned(&self.queue).set_limits(project, l);
         self.queue_changed.notify_one();
         Ok(())
+    }
+
+    /// Fails when the project has used up its compute time for this month.
+    pub async fn check_compute(&self, project: Uuid) -> Result<(), AqsError> {
+        let Some(limit) = self.limits(project).await?.max_compute_ms_per_month else { return Ok(()) };
+        if self.db.compute_this_month(project).await? < limit {
+            return Ok(());
+        }
+        Err(quota_exceeded(
+            "compute",
+            AqsError::new(
+                ErrorCode::QuotaExceeded,
+                format!("this project has used its {limit} ms of compute time for this month (UTC)"),
+            ),
+        ))
+    }
+
+    /// How many bytes the project may still add to its uploads. `None` without a limit.
+    pub async fn room_for_upload(&self, project: Uuid) -> Result<Option<u64>, AqsError> {
+        let Some(limit) = self.limits(project).await?.max_stored_bytes else { return Ok(None) };
+        let left = limit.saturating_sub(self.db.stored(project).await?.total());
+        if left > 0 { Ok(Some(left as u64)) } else { Err(self.storage_full(limit)) }
+    }
+
+    /// The same for results, up to 10 seconds old. Small results always fit, so that a full
+    /// project can still read its data.
+    pub async fn room_for_result(&self, project: Uuid) -> Result<Option<u64>, AqsError> {
+        let Some(limit) = self.limits(project).await?.max_stored_bytes else { return Ok(None) };
+        let total = match self.stored.get(&project).await {
+            Some(t) => t,
+            None => {
+                let t = self.db.stored(project).await?.total();
+                self.stored.insert(project, t).await;
+                t
+            }
+        };
+        let left = u64::try_from(limit.saturating_sub(total)).unwrap_or(0);
+        Ok(Some(left.max(self.cfg.results.inline_bytes as u64)))
+    }
+
+    pub fn storage_full(&self, limit: i64) -> AqsError {
+        quota_exceeded("storage", aqs_store::quotas::storage_full(limit))
     }
 
     /// Per-project request rate. Keyed by project, not by address.
@@ -291,6 +336,11 @@ impl AppState {
             tracing::error!(error = %e, project = %u.project, subject = %u.subject, "usage event lost");
         }
     }
+}
+
+fn quota_exceeded(what: &'static str, e: AqsError) -> AqsError {
+    counter!("aqs_quota_rejections_total", "what" => what).increment(1);
+    e
 }
 
 fn new_limiter(per_second: i32, burst: i32) -> Arc<DefaultDirectRateLimiter> {

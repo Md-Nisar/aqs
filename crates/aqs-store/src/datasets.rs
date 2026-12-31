@@ -276,7 +276,8 @@ impl Db {
         .await?)
     }
 
-    /// Records a finished upload, whose object must have been planned. A second upload with the same name replaces the first.
+    /// Records a finished upload, whose object must have been planned. A second upload with the
+    /// same name replaces the first. Fails when the project then stores more than it may.
     pub async fn record_upload(&self, project: Uuid, dataset: Uuid, u: &Upload) -> StoreResult<()> {
         let mut tx = self.begin(Scope::Project(project)).await?;
         let old = sqlx::query_scalar!(
@@ -307,6 +308,7 @@ impl Db {
         if let Some(key) = old {
             discard_object(&mut tx, &key, time::Duration::ZERO).await?;
         }
+        crate::quotas::check_stored(&mut tx, project).await?;
         tx.commit().await?;
         Ok(())
     }

@@ -6,6 +6,7 @@ pub mod housekeeping;
 pub mod identity;
 pub mod objects;
 pub mod queries;
+pub mod quotas;
 pub mod records;
 
 pub use db::{Db, Scope, StoreError, StoreResult};

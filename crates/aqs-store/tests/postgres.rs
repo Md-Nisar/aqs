@@ -1,6 +1,8 @@
 //! Needs PostgreSQL. `AQS_TEST_PG` is a superuser URL without a database name.
 
-use aqs_core::{AqsError, ErrorCode, Permission, QueryState, Role, Transition, id::new_id, state::Record};
+use aqs_core::{
+    AqsError, ErrorCode, Permission, ProjectLimits, QueryState, Role, Transition, id::new_id, state::Record,
+};
 use aqs_store::{
     Db, Principal, Scope,
     datasets::{FinishedVersion, Upload, VersionFile},
@@ -391,6 +393,43 @@ async fn clean_up_races_with_commits_and_restores() {
     let (purged, restored, committed, ()) = tokio::join!(purge, restore, commit, check);
     println!("purged {purged}, restored {restored}, committed {committed}");
     assert!(purged > 20 && restored > 5 && committed > 20, "{purged} {restored} {committed}");
+}
+
+/// Five uploads end together, and there is room for three.
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_cannot_pass_the_storage_quota_together() {
+    let db = database().await;
+    let a = project(&db, "a").await;
+    let p = a.project_id.unwrap();
+    db.set_limits(p, &ProjectLimits { max_stored_bytes: Some(100), ..Default::default() }).await.unwrap();
+    let d = db.create_dataset(&a, "d", "").await.unwrap().id;
+    for round in 0..20 {
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..5 {
+            let (db, key) = (db.clone(), format!("{round}/{i}"));
+            tasks.spawn(async move {
+                db.plan_objects(std::slice::from_ref(&key), Duration::hours(1)).await.unwrap();
+                let u = Upload {
+                    id: new_id(),
+                    filename: key.clone(),
+                    format: "csv".into(),
+                    object_key: key,
+                    size_bytes: 30,
+                    etag: None,
+                    created_at: OffsetDateTime::now_utc(),
+                };
+                db.record_upload(p, d, &u).await.map(|()| u.filename)
+            });
+        }
+        let (saved, refused): (Vec<_>, Vec<_>) = tasks.join_all().await.into_iter().partition(Result::is_ok);
+        assert_eq!((saved.len(), db.stored(p).await.unwrap().total()), (3, 90), "round {round}");
+        for r in refused {
+            assert_eq!(code(r), ErrorCode::QuotaExceeded);
+        }
+        for f in saved {
+            db.delete_upload(p, d, &f.unwrap()).await.unwrap();
+        }
+    }
 }
 
 #[tokio::test]

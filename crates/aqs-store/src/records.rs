@@ -136,6 +136,17 @@ impl Db {
         )
         .execute(&mut *tx)
         .await?;
+        if u.compute_ms > 0 {
+            sqlx::query!(
+                "INSERT INTO project_compute (project_id, month, compute_ms)
+                 VALUES ($1, date_trunc('month', now() AT TIME ZONE 'UTC')::date, $2)
+                 ON CONFLICT (project_id, month) DO UPDATE SET compute_ms = project_compute.compute_ms + $2",
+                u.project,
+                u.compute_ms
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         Ok(())
     }

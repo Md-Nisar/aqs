@@ -72,6 +72,6 @@ Left out, as the review says: result cache, JSON as a source format, exports, ex
 - **No soak test longer than 6 hours.** A very slow leak would not show in the [measured run](operations.md#soak-test). Random SQL, damaged files and damaged messages are tested in CI, nightly with a new seed.
 - **Appending trusts files that were checked before.** If one is damaged or deleted in the store later, queries notice, not the next commit.
 - **`UHUGEINT` and `TIMETZ` results are refused** unless cast to `VARCHAR`, because Arrow cannot hold them exactly.
-- **Quotas are not enforced.** Usage is recorded for them.
+- **The compute quota can be passed by the work that is running** when it is used up. It is checked before a query or commit starts, and counted when it ends.
 - **Signed URLs last 2 hours.** A revoked grant stops new queries at once, but a query that is already running finishes.
 - **ARM64 images are prepared but not tested.**

@@ -214,6 +214,7 @@ async fn every_operation_checks_the_role() {
         ("DELETE", "/v1/keys/{id}", &["admin"]),
         ("POST", "/v1/keys/{id}/rotate", &["admin"]),
         ("GET", "/v1/limits", ANYONE),
+        ("GET", "/v1/quotas", ANYONE),
         ("GET", "/v1/usage", &["admin"]),
         ("GET", "/v1/audit-logs", &["admin"]),
         ("GET", "/v1/projects", &["org"]),

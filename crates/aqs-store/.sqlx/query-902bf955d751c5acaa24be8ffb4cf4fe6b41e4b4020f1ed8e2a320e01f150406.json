@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT max_stored_bytes FROM project_limits WHERE project_id = $1 AND max_stored_bytes IS NOT NULL FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "max_stored_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "project_limits",
+            "name": "max_stored_bytes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "902bf955d751c5acaa24be8ffb4cf4fe6b41e4b4020f1ed8e2a320e01f150406"
+}

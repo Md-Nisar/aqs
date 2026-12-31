@@ -196,7 +196,7 @@ Running limit, queue limit and weight per project.
 #### Acceptance criteria
 
 - [x] Full queue gives 429 with `Retry-After`
-- [x] Worker time shared by weight across projects, FIFO inside one
+- [x] Weighted round robin across projects, FIFO inside one
 - [x] Queue time counts against the deadline
 
 #### Dependencies
@@ -420,7 +420,7 @@ Open sign-up requirements. Not part of the MVP.
 - [ ] **Customer buckets and secret management.** Per-customer role assumption and storage connections.
 - [ ] **Ingestion, compaction and DuckLake.** Inserts, updates and snapshots; one catalog per project.
 - [ ] **Versioned result cache.** Key on project, grants, dataset versions, exact SQL, parameters, time zone and engine version. Only for provably deterministic queries.
-- [ ] **Usage quotas and cost controls.** Build on the usage events recorded by the MVP.
+- [x] **Usage quotas and cost controls.** Build on the usage events recorded by the MVP.
 - [ ] **OIDC, custom roles and audit export.** Single sign-on and organization administration.
 - [ ] **OpenTelemetry tracing and service targets.** Distributed traces and on-call runbooks.
 - [ ] **Second server and upgrades without downtime.** Failover and point-in-time recovery.

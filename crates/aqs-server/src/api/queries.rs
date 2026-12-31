@@ -284,6 +284,7 @@ pub async fn submit(
             {
                 return Ok::<_, AqsError>(old);
             }
+            app.check_compute(project).await?;
             let reservation = app.admit(project, &limits)?;
             let detail = serde_json::json!({ "timeout_ms": timeout_ms });
             match app.db.submit_query(&q, idem()).await? {

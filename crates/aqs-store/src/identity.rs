@@ -103,10 +103,11 @@ async fn insert_project(tx: &mut Tx, org: Uuid, name: &str) -> StoreResult<Uuid>
 
 async fn write_limits(tx: &mut Tx, project: Uuid, l: &ProjectLimits) -> StoreResult<()> {
     sqlx::query!(
-        "INSERT INTO project_limits VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        "INSERT INTO project_limits VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
          ON CONFLICT (project_id) DO UPDATE SET max_running = $2, max_queued = $3, weight = $4,
            default_timeout_ms = $5, max_timeout_ms = $6, max_result_bytes = $7,
-           requests_per_second = $8, request_burst = $9",
+           requests_per_second = $8, request_burst = $9,
+           max_stored_bytes = $10, max_compute_ms_per_month = $11",
         project,
         l.max_running,
         l.max_queued,
@@ -115,7 +116,9 @@ async fn write_limits(tx: &mut Tx, project: Uuid, l: &ProjectLimits) -> StoreRes
         l.max_timeout_ms,
         l.max_result_bytes,
         l.requests_per_second,
-        l.request_burst
+        l.request_burst,
+        l.max_stored_bytes,
+        l.max_compute_ms_per_month
     )
     .execute(&mut **tx)
     .await?;
@@ -163,7 +166,7 @@ impl Db {
         sqlx::query_as!(
             ProjectLimits,
             "SELECT max_running, max_queued, weight, default_timeout_ms, max_timeout_ms, max_result_bytes,
-               requests_per_second, request_burst
+               requests_per_second, request_burst, max_stored_bytes, max_compute_ms_per_month
              FROM project_limits WHERE project_id = $1",
             project
         )

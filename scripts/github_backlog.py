@@ -11,7 +11,7 @@ import json, os, subprocess, sys, time
 R = os.environ.get('AQS_REPO', 'repos/md-nisar/aqs')
 DRY = '--create' not in sys.argv
 DONE = set('ws proto engine policy sandbox iso schema auth objstore sup results api sched states cancel recover datasets '
-           'ingest grants admin audit retain obs openapi fault load deploy docs'.split()) | {'Continuous fuzzing, chaos and soak tests'}
+           'ingest grants admin audit retain obs openapi fault load deploy docs'.split()) | {'Continuous fuzzing, chaos and soak tests', 'Usage quotas and cost controls'}
 
 def call(path, body=None, method=None):
     cmd = ['gh', 'api', f'{R}/{path}'] + (['-X', method] if method else []) + (['--input', '-'] if body is not None else [])
