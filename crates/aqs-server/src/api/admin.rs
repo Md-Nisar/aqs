@@ -1,5 +1,8 @@
 use super::{ApiResult, Body, Caller, ErrorBody, Params, Path, audited};
-use crate::{app::App, secrets::new_key};
+use crate::{
+    app::{App, next_month},
+    secrets::new_key,
+};
 use aqs_core::{AqsError, ProjectLimits, Role};
 use aqs_store::{
     identity::{ApiKey, NewSecret, Project},
@@ -176,6 +179,22 @@ pub struct QuotaView {
     /// Since the first of this month in UTC. Counted when a query or commit ends.
     compute_ms_this_month: i64,
     max_compute_ms_per_month: Option<i64>,
+    /// When the next month starts.
+    #[serde(with = "time::serde::rfc3339")]
+    compute_resets_at: OffsetDateTime,
+}
+
+async fn quota_view(app: &App, project: Uuid) -> Result<QuotaView, AqsError> {
+    let limits = app.limits(project).await?;
+    let stored = app.db.stored(project).await?;
+    Ok(QuotaView {
+        stored_bytes: stored,
+        stored_bytes_total: stored.total(),
+        max_stored_bytes: limits.max_stored_bytes,
+        compute_ms_this_month: app.db.compute_this_month(project).await?,
+        max_compute_ms_per_month: limits.max_compute_ms_per_month,
+        compute_resets_at: next_month(OffsetDateTime::now_utc()),
+    })
 }
 
 /// What this project has used of its quotas (any role)
@@ -185,16 +204,20 @@ pub struct QuotaView {
 /// queries and commits are refused until the next month.
 #[utoipa::path(get, path = "/v1/quotas", tag = "project", responses((status = 200, body = QuotaView)))]
 pub async fn quotas(State(app): State<App>, caller: Caller) -> ApiResult<Json<QuotaView>> {
-    let project = caller.project()?;
-    let limits = app.limits(project).await?;
-    let stored = app.db.stored(project).await?;
-    Ok(Json(QuotaView {
-        stored_bytes: stored,
-        stored_bytes_total: stored.total(),
-        max_stored_bytes: limits.max_stored_bytes,
-        compute_ms_this_month: app.db.compute_this_month(project).await?,
-        max_compute_ms_per_month: limits.max_compute_ms_per_month,
-    }))
+    Ok(Json(quota_view(&app, caller.project()?).await?))
+}
+
+/// What a project has used of its quotas
+#[utoipa::path(get, path = "/v1/projects/{id}/quotas", tag = "organization", params(("id" = Uuid, Path)),
+    responses((status = 200, body = QuotaView), (status = 404, body = ErrorBody)))]
+pub async fn project_quotas(
+    State(app): State<App>,
+    caller: Caller,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<QuotaView>> {
+    caller.require(&[Role::OrgAdmin])?;
+    app.db.require_project_in_org(caller.principal.org_id, id).await?;
+    Ok(Json(quota_view(&app, id).await?))
 }
 
 #[derive(Deserialize, IntoParams)]

@@ -157,6 +157,7 @@ async fn roles_and_grants() {
     admin.get(&format!("/v1/projects/{}/limits", admin.project)).await.fails(403, "PERMISSION_DENIED");
     admin.post("/v1/keys", json!({ "name": "x", "role": "org_admin" })).await.fails(403, "PERMISSION_DENIED");
     s.org.get(&format!("/v1/projects/{}/limits", Uuid::new_v4())).await.fails(404, "NOT_FOUND");
+    s.org.get(&format!("/v1/projects/{}/quotas", Uuid::new_v4())).await.fails(404, "NOT_FOUND");
 
     // Rotation keeps the old secret for a while; revocation works at once.
     let r = admin.post(&format!("/v1/keys/{reader_id}/rotate"), json!({ "overlap_secs": 2 })).await.ok(200);
@@ -215,6 +216,7 @@ async fn every_operation_checks_the_role() {
         ("POST", "/v1/keys/{id}/rotate", &["admin"]),
         ("GET", "/v1/limits", ANYONE),
         ("GET", "/v1/quotas", ANYONE),
+        ("GET", "/v1/projects/{id}/quotas", &["org"]),
         ("GET", "/v1/usage", &["admin"]),
         ("GET", "/v1/audit-logs", &["admin"]),
         ("GET", "/v1/projects", &["org"]),

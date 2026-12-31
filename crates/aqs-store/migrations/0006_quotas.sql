@@ -14,8 +14,25 @@ ALTER TABLE project_compute ENABLE ROW LEVEL SECURITY;
 ALTER TABLE project_compute FORCE ROW LEVEL SECURITY;
 CREATE POLICY project_isolation ON project_compute USING (aqs_visible(project_id)) WITH CHECK (aqs_visible(project_id));
 
+-- Bytes of all files that versions of the dataset still use, each counted once. Versions share
+-- files, so adding them up takes too long when there are many.
+ALTER TABLE datasets ADD COLUMN stored_bytes bigint NOT NULL DEFAULT 0 CHECK (stored_bytes >= 0);
+
+-- Files that only this version uses. That is what it adds, and what deleting it frees.
+CREATE FUNCTION aqs_own_bytes(version uuid) RETURNS bigint LANGUAGE sql STABLE AS $$
+  SELECT coalesce(sum(f.size_bytes), 0)::bigint FROM dataset_files f
+  WHERE f.version_id = version
+    AND NOT EXISTS (SELECT 1 FROM dataset_files o WHERE o.object_key = f.object_key AND o.version_id <> version)
+$$;
+
 -- The owner is subject to row-level security too.
 SELECT set_config('aqs.scope', 'system', true);
+UPDATE datasets d SET stored_bytes = f.bytes FROM (
+  SELECT dataset_id, sum(size_bytes)::bigint AS bytes FROM (
+    SELECT DISTINCT v.dataset_id, f.object_key, f.size_bytes
+    FROM dataset_versions v JOIN dataset_files f ON f.version_id = v.id) one
+  GROUP BY dataset_id) f
+WHERE f.dataset_id = d.id;
 INSERT INTO project_compute
   SELECT project_id, date_trunc('month', now() AT TIME ZONE 'UTC')::date, sum(compute_ms)::bigint FROM usage_events
   WHERE created_at >= date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'

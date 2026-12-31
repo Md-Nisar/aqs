@@ -53,6 +53,14 @@ groups:
         for: 30m
         labels: { severity: ticket }
         annotations: { summary: "Workers use far more memory than DuckDB accounts for" }
+      - alert: AqsQuotaReached
+        expr: sum by (quota) (aqs_quota_projects{level="reached"}) > 0
+        labels: { severity: ticket }
+        annotations: { summary: "Projects have used up their {{ $labels.quota }} quota; the server log names them" }
+      - alert: AqsQuotaNearlyReached
+        expr: sum by (quota) (aqs_quota_projects{level="warning"}) > 0
+        labels: { severity: ticket }
+        annotations: { summary: "Projects have used 80% of their {{ $labels.quota }} quota; the server log names them" }
       - alert: AqsHousekeepingFails
         expr: increase(aqs_housekeeping_failures_total[30m]) > 10
         labels: { severity: ticket }

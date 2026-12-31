@@ -57,7 +57,37 @@ pub async fn watch_dependencies(app: App, stop: tokio_util::sync::CancellationTo
     }
 }
 
+const WATCH_QUOTAS_EVERY: Duration = Duration::from_secs(60);
+
+/// How much of its quota a project has used: 0, 1 from 80%, 2 from 100%.
+fn quota_level(used: i64, limit: i64) -> usize {
+    let (used, limit) = (i128::from(used), i128::from(limit));
+    if used >= limit { 2 } else { usize::from(used * 100 >= limit * 80) }
+}
+
+/// Counts the projects that are close to a quota, and logs each one when it gets there.
+async fn watch_quotas(app: &App, before: &mut HashMap<(Uuid, &'static str), usize>) -> StoreResult<()> {
+    let mut now = HashMap::new();
+    for u in app.db.quota_use().await? {
+        let key = (u.project, u.quota);
+        let level = quota_level(u.used, u.limit);
+        if level > before.get(&key).copied().unwrap_or(0) {
+            tracing::warn!(project = %u.project, quota = u.quota, used = u.used, limit = u.limit, "a project is close to its quota or has reached it");
+        }
+        now.insert(key, level);
+    }
+    for quota in ["storage", "compute"] {
+        for (level, name) in [(1, "warning"), (2, "reached")] {
+            let n = now.iter().filter(|((_, q), l)| *q == quota && **l == level).count();
+            gauge!("aqs_quota_projects", "quota" => quota, "level" => name).set(n as f64);
+        }
+    }
+    *before = now;
+    Ok(())
+}
+
 pub async fn run(app: App, stop: tokio_util::sync::CancellationToken) {
+    let (mut watched, mut levels) = (None, HashMap::new());
     let mut tick = tokio::time::interval(Duration::from_secs(app.cfg.retention.sweep_every_secs.max(1)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -66,6 +96,10 @@ pub async fn run(app: App, stop: tokio_util::sync::CancellationToken) {
             _ = tick.tick() => {}
         }
         sweep(&app).await;
+        if watched.is_none_or(|t: Instant| t.elapsed() >= WATCH_QUOTAS_EVERY) {
+            watched = Some(Instant::now());
+            report("quotas", watch_quotas(&app, &mut levels).await);
+        }
     }
 }
 
@@ -77,17 +111,19 @@ async fn drain<F: Future<Output = StoreResult<u64>>>(mut step: impl FnMut() -> F
     Ok(())
 }
 
+fn report(step: &'static str, r: StoreResult<()>) {
+    if let Err(e) = r {
+        counter!("aqs_housekeeping_failures_total", "step" => step).increment(1);
+        tracing::warn!(step, error = %e, "housekeeping failed, trying again later");
+    }
+}
+
 /// Runs every step, whatever happens to the others.
 async fn sweep(app: &App) {
     let seconds = |s: u64| time::Duration::seconds(s as i64);
     let keep = &app.cfg.retention;
     let known: Vec<_> = app.live_ids().into_iter().collect();
-    let done = |step: &'static str, r: StoreResult<()>| {
-        if let Err(e) = r {
-            counter!("aqs_housekeeping_failures_total", "step" => step).increment(1);
-            tracing::warn!(step, error = %e, "housekeeping failed, trying again later");
-        }
-    };
+    let done = report;
     done("partitions", app.db.ensure_partitions(3).await.map(drop));
     done("queries", fail_orphans(app, &known).await);
     done("versions", app.db.recover_versions(&known, seconds(15)).await.map(drop));
@@ -135,4 +171,17 @@ async fn delete_objects(app: &App) -> StoreResult<u64> {
         }
     }
     Ok(ok)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn quota_levels_and_months() {
+        use super::quota_level;
+        assert_eq!([79, 80, 99, 100, 101].map(|u| quota_level(u, 100)), [0, 1, 1, 2, 2]);
+        assert_eq!((quota_level(0, 1), quota_level(i64::MAX - 1, i64::MAX)), (0, 1));
+        let next = |t: time::OffsetDateTime| crate::app::next_month(t).to_string();
+        assert_eq!(next(time::macros::datetime!(2026-12-31 23:59:59 UTC)), "2027-01-01 0:00:00.0 +00:00:00");
+        assert_eq!(next(time::macros::datetime!(2028-01-31 0:00 UTC)), "2028-02-01 0:00:00.0 +00:00:00");
+    }
 }

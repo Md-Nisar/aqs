@@ -1,0 +1,57 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT l.project_id, l.max_stored_bytes, l.max_compute_ms_per_month,\n                 coalesce(c.compute_ms, 0) AS \"compute_ms!\"\n               FROM project_limits l LEFT JOIN project_compute c\n                 ON c.project_id = l.project_id AND c.month = date_trunc('month', now() AT TIME ZONE 'UTC')::date\n               WHERE l.max_stored_bytes > 0 OR l.max_compute_ms_per_month > 0",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "project_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "project_limits",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "max_stored_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "project_limits",
+            "name": "max_stored_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "max_compute_ms_per_month",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "project_limits",
+            "name": "max_compute_ms_per_month"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "compute_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "c401c96a7af9627d6c95d15eee2553831eb9ee8025c00f7ec3740b9cc4da825d"
+}

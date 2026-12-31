@@ -447,6 +447,13 @@ impl Db {
         )
         .execute(&mut *tx)
         .await?;
+        sqlx::query!(
+            "UPDATE datasets SET stored_bytes = stored_bytes + aqs_own_bytes($1)
+             WHERE id = (SELECT dataset_id FROM dataset_versions WHERE id = $1)",
+            version
+        )
+        .execute(&mut *tx)
+        .await?;
         let row = sqlx::query!(
             "UPDATE dataset_versions SET state = 'READY', schema = $3, row_count = $4, byte_count = $5, warnings = $6,
                finished_at = now()

@@ -382,7 +382,9 @@ async fn clean_up_races_with_commits_and_restores() {
                       + (SELECT count(*) FROM dataset_versions v WHERE state = 'READY' AND purged_at IS NULL
                            AND NOT EXISTS (SELECT 1 FROM dataset_files f WHERE f.version_id = v.id))
                       + (SELECT count(*) FROM datasets d JOIN dataset_versions v
-                           ON v.dataset_id = d.id AND v.version = d.current_version WHERE v.replaced_at IS NOT NULL)",
+                           ON v.dataset_id = d.id AND v.version = d.current_version WHERE v.replaced_at IS NOT NULL)
+                      + (SELECT count(*) FROM datasets d WHERE stored_bytes <> (SELECT count(DISTINCT f.object_key)
+                           FROM dataset_versions v JOIN dataset_files f ON f.version_id = v.id WHERE v.dataset_id = d.id))",
             )
             .fetch_one(&mut *tx)
             .await

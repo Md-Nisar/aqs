@@ -584,7 +584,7 @@ async fn log_messages_name_the_request() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn storage_quota_holds_and_keeps_data_readable() {
-    let s = Stack::start(2).await;
+    let mut s = Stack::start(2).await;
     let (a, b) = (s.project("a").await, s.project("b").await);
     let quotas = async || a.get("/v1/quotas").await.ok(200);
     let q = quotas().await;
@@ -603,6 +603,21 @@ async fn storage_quota_holds_and_keeps_data_readable() {
     // This one is too large from the start and is cut off.
     a.upload("t", "4.csv", csv(20_000)).await.fails(403, "QUOTA_EXCEEDED");
     assert_eq!(quotas().await["stored_bytes_total"], 90_000);
+    // The file that an upload replaces makes room for it.
+    a.upload("t", "1.csv", csv(70_000)).await.ok(201);
+    a.upload("t", "1.csv", csv(80_000)).await.fails(403, "QUOTA_EXCEEDED");
+    assert_eq!(quotas().await["stored_bytes_total"], 100_000);
+    a.upload("t", "1.csv", csv(60_000)).await.ok(201);
+    assert_eq!(s.org.get(&format!("/v1/projects/{}/quotas", a.project)).await.ok(200), quotas().await);
+    // The operator hears about it before it is full. A new server looks at once.
+    s.restart_with(&[]).await;
+    let gauge = |level: &str, n: u32| format!("aqs_quota_projects{{quota=\"storage\",level=\"{level}\"}} {n}");
+    let until = Instant::now() + Duration::from_secs(10);
+    while !s.metrics().await.contains(&gauge("warning", 1)) {
+        assert!(Instant::now() < until, "{}", s.metrics().await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(s.metrics().await.contains(&gauge("reached", 0)));
     b.dataset("t", "1.csv", csv(200_000)).await;
 
     // Space comes back when files go. A commit replaces CSV by smaller Parquet.

@@ -124,7 +124,7 @@ The internal listener is on the loopback address of the server's container. To s
 | Do they stop when told? | `aqs_interrupt_to_stop_seconds`, `aqs_worker_kills_total` |
 | Is expired data deleted? | `aqs_retention_backlog`, `aqs_housekeeping_failures_total{step}` |
 | Do clients open too much at once? | `aqs_busy_rejections_total{what}` |
-| Do projects reach their quotas? | `aqs_quota_rejections_total{what}` |
+| Do projects reach their quotas? | `aqs_quota_projects{quota,level}`: `warning` from 80%, `reached` from 100%; `aqs_quota_rejections_total{what}` |
 | Is memory close to the limit? | `aqs_worker_peak_rss_bytes` next to `aqs_worker_engine_memory_bytes` |
 | Is someone probing? | `aqs_policy_refusals_total`; then `query.policy` in the project's audit log |
 
@@ -139,7 +139,9 @@ Both are off until you set them per project with `PUT /v1/projects/{id}/limits`.
 | `max_stored_bytes` | Everything the project occupies: current data, replaced versions, deleted datasets, uploads and results, until the files are deleted | Uploads get `403 QUOTA_EXCEEDED`. Queries still run, but results above 1 MB fail |
 | `max_compute_ms_per_month` | Time of queries and commits in the calendar month, in UTC | New queries and commits get `403 QUOTA_EXCEEDED`, waiting ones fail with it. Results and uploads still work |
 
-`GET /v1/quotas` shows every role of the project what it has used, and what occupies the storage.
+`GET /v1/quotas` shows every role of the project what it has used, what occupies the storage and when the month ends. The organization key reads the same for each project with `GET /v1/projects/{id}/quotas`.
+
+From 80% on, the server logs the project once and `deploy/alerts.yml` raises an alert. It looks every minute. A quota of 0 blocks a project on purpose and raises none.
 
 - **Space comes back late:** 2 hours after a dataset is deleted, 7 days after a version is replaced. Unused uploads count until they are deleted or expire.
 - **Work that is running may pass a limit.** Compute time counts when a query ends, and results that are written at the same time do not see each other. Uploads cannot pass the storage limit together.

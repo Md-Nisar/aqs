@@ -262,7 +262,7 @@ async fn run_query(app: &App, project: Uuid, id: Uuid, slot: Slot) {
         let result = match (result, room) {
             (Err(e), Some(room)) if e.code == ErrorCode::ResultTooLarge => Err(AqsError::new(
                 ErrorCode::QuotaExceeded,
-                format!("the project may store only {room} more bytes, and the result is larger"),
+                format!("the project's storage is full or nearly full, so results are limited to {room} bytes"),
             )),
             (r, _) => r,
         };

@@ -220,6 +220,7 @@ async fn json_page(
 #[utoipa::path(post, path = "/v1/queries", tag = "queries", request_body = SubmitQuery,
     params(("Idempotency-Key" = Option<String>, Header, description = "Up to 128 characters. Repeating a request with the same key returns the first query.")),
     responses((status = 202, body = QueryView), (status = 200, body = QueryView),
+        (status = 403, description = "`QUOTA_EXCEEDED`: no compute time is left this month", body = ErrorBody),
         (status = 422, description = "The idempotency key was used with a different request", body = ErrorBody),
         (status = 429, description = "Queue full or too many requests; see Retry-After", body = ErrorBody),
         (status = 503, description = "A dependency is down. The query may have been saved: repeat the request with the same Idempotency-Key", body = ErrorBody)))]

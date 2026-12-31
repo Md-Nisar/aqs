@@ -234,15 +234,20 @@ impl AppState {
             "compute",
             AqsError::new(
                 ErrorCode::QuotaExceeded,
-                format!("this project has used its {limit} ms of compute time for this month (UTC)"),
+                format!(
+                    "this project has used its {limit} ms of compute time for this month; the next one starts at {} UTC",
+                    next_month(time::OffsetDateTime::now_utc()).date()
+                ),
             ),
         ))
     }
 
-    /// How many bytes the project may still add to its uploads. `None` without a limit.
-    pub async fn room_for_upload(&self, project: Uuid) -> Result<Option<u64>, AqsError> {
+    /// How large this upload may be. `None` without a limit. A file that it replaces makes room.
+    pub async fn room_for_upload(&self, project: Uuid, dataset: Uuid, filename: &str) -> Result<Option<u64>, AqsError> {
         let Some(limit) = self.limits(project).await?.max_stored_bytes else { return Ok(None) };
-        let left = limit.saturating_sub(self.db.stored(project).await?.total());
+        let pending = self.db.pending_uploads(project, dataset).await?;
+        let old = pending.iter().find(|u| u.filename == filename).map_or(0, |u| u.size_bytes);
+        let left = limit.saturating_sub(self.db.stored(project).await?.total() - old);
         if left > 0 { Ok(Some(left as u64)) } else { Err(self.storage_full(limit)) }
     }
 
@@ -336,6 +341,14 @@ impl AppState {
             tracing::error!(error = %e, project = %u.project, subject = %u.subject, "usage event lost");
         }
     }
+}
+
+/// When the compute time of a project starts again.
+pub fn next_month(now: time::OffsetDateTime) -> time::OffsetDateTime {
+    let (year, month) = (now.year(), now.month());
+    let year = if month == time::Month::December { year + 1 } else { year };
+    let first = time::Date::from_calendar_date(year, month.next(), 1).expect("every month has a first day");
+    first.midnight().assume_utc()
 }
 
 fn quota_exceeded(what: &'static str, e: AqsError) -> AqsError {

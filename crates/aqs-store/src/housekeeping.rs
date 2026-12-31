@@ -125,6 +125,13 @@ impl Db {
             .rows_affected();
             if purged == 1 {
                 sqlx::query!(
+                    "UPDATE datasets SET stored_bytes = stored_bytes - aqs_own_bytes($1) WHERE id = $2",
+                    v.id,
+                    v.dataset_id
+                )
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query!(
                     "INSERT INTO object_deletions (object_key, delete_after)
                      SELECT DISTINCT f.object_key, now() FROM dataset_files f WHERE f.version_id = $1 AND NOT EXISTS (
                        SELECT 1 FROM dataset_files o WHERE o.object_key = f.object_key AND o.version_id <> $1)

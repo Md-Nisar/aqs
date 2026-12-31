@@ -214,6 +214,7 @@ pub async fn delete(State(app): State<App>, caller: Caller, Path(name): Path<Str
     params(("name" = String, Path), ("filename" = String, Path)),
     request_body(content = Vec<u8>, content_type = "application/octet-stream"),
     responses((status = 201, body = FileView), (status = 413, body = ErrorBody),
+        (status = 403, description = "Not allowed, or `QUOTA_EXCEEDED`: the project's storage is full", body = ErrorBody),
         (status = 429, description = "Too many uploads at the same time", body = ErrorBody)))]
 pub async fn upload(
     State(app): State<App>,
@@ -231,7 +232,7 @@ pub async fn upload(
             _ => return Err(AqsError::invalid("file names are up to 200 characters and end in .parquet or .csv")),
         };
         let _pass = app.uploads.enter(project).await?;
-        let room = app.room_for_upload(project).await?;
+        let room = app.room_for_upload(project, d.id, &filename).await?;
         let id = new_id();
         // Every upload gets a new key, so files of a published version are never overwritten.
         let key = format!("{}/{}.{format}", app.db.dataset_prefix(project, d.id).await?, Uuid::new_v4());
@@ -310,6 +311,7 @@ pub async fn delete_file(
 #[utoipa::path(post, path = "/v1/datasets/{name}/versions", tag = "datasets", params(("name" = String, Path)),
     request_body = CommitVersion,
     responses((status = 202, body = VersionView), (status = 200, description = "Finished within wait_ms", body = VersionView),
+        (status = 403, description = "Not allowed, or `QUOTA_EXCEEDED`: no compute time is left this month", body = ErrorBody),
         (status = 409, description = "Nothing uploaded, or another commit is in progress", body = ErrorBody),
         (status = 429, body = ErrorBody)))]
 pub async fn commit(

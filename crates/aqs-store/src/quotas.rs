@@ -32,18 +32,16 @@ pub fn storage_full(limit: i64) -> AqsError {
 }
 
 pub(crate) async fn stored(tx: &mut Tx, project: Uuid) -> StoreResult<Stored> {
-    // Versions share files, and each file counts once.
     Ok(sqlx::query_as!(
         Stored,
-        r#"WITH files AS (
-             SELECT f.object_key, max(f.size_bytes) AS size,
-               bool_or(d.deleted_at IS NULL AND v.version = d.current_version) AS current
-             FROM datasets d JOIN dataset_versions v ON v.dataset_id = d.id JOIN dataset_files f ON f.version_id = v.id
-             WHERE d.project_id = $1 AND d.purged_at IS NULL AND v.purged_at IS NULL
-             GROUP BY f.object_key)
+        r#"WITH data AS (
+             SELECT coalesce(sum(d.stored_bytes), 0)::bigint AS stored, coalesce(sum(v.byte_count), 0)::bigint AS current
+             FROM datasets d LEFT JOIN dataset_versions v
+               ON v.dataset_id = d.id AND v.version = d.current_version AND d.deleted_at IS NULL
+             WHERE d.project_id = $1 AND d.purged_at IS NULL)
            SELECT
-             (SELECT coalesce(sum(size) FILTER (WHERE current), 0)::bigint FROM files) AS "current!",
-             (SELECT coalesce(sum(size) FILTER (WHERE NOT current), 0)::bigint FROM files) AS "replaced!",
+             (SELECT current FROM data) AS "current!",
+             (SELECT stored - current FROM data) AS "replaced!",
              (SELECT coalesce(sum(u.size_bytes), 0)::bigint FROM datasets d JOIN dataset_uploads u ON u.dataset_id = d.id
                 LEFT JOIN dataset_versions v ON v.id = u.version_id
               WHERE d.project_id = $1 AND d.purged_at IS NULL AND (v.id IS NULL OR v.state = 'PENDING')) AS "uploads!",
@@ -71,7 +69,42 @@ pub(crate) async fn check_stored(tx: &mut Tx, project: Uuid) -> StoreResult<()> 
     }
 }
 
+/// A project with a quota, and what it has used.
+#[derive(Debug, Clone, Copy)]
+pub struct QuotaUse {
+    pub project: Uuid,
+    pub quota: &'static str,
+    pub used: i64,
+    pub limit: i64,
+}
+
 impl Db {
+    /// What every project has used of its quotas. Quotas of 0 are left out: they block a
+    /// project on purpose.
+    pub async fn quota_use(&self) -> StoreResult<Vec<QuotaUse>> {
+        let mut tx = self.begin(Scope::System).await?;
+        let rows = sqlx::query!(
+            r#"SELECT l.project_id, l.max_stored_bytes, l.max_compute_ms_per_month,
+                 coalesce(c.compute_ms, 0) AS "compute_ms!"
+               FROM project_limits l LEFT JOIN project_compute c
+                 ON c.project_id = l.project_id AND c.month = date_trunc('month', now() AT TIME ZONE 'UTC')::date
+               WHERE l.max_stored_bytes > 0 OR l.max_compute_ms_per_month > 0"#
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut all = vec![];
+        for r in rows {
+            let project = r.project_id;
+            if let Some(limit) = r.max_compute_ms_per_month.filter(|l| *l > 0) {
+                all.push(QuotaUse { project, quota: "compute", used: r.compute_ms, limit });
+            }
+            if let Some(limit) = r.max_stored_bytes.filter(|l| *l > 0) {
+                all.push(QuotaUse { project, quota: "storage", used: stored(&mut tx, project).await?.total(), limit });
+            }
+        }
+        Ok(all)
+    }
+
     pub async fn stored(&self, project: Uuid) -> StoreResult<Stored> {
         let mut tx = self.begin(Scope::Project(project)).await?;
         stored(&mut tx, project).await

@@ -639,7 +639,7 @@
             }
           },
           "403": {
-            "description": "The key may not do this",
+            "description": "Not allowed, or `QUOTA_EXCEEDED`: the project's storage is full",
             "content": {
               "application/json": {
                 "schema": {
@@ -1272,7 +1272,7 @@
             }
           },
           "403": {
-            "description": "The key may not do this",
+            "description": "Not allowed, or `QUOTA_EXCEEDED`: no compute time is left this month",
             "content": {
               "application/json": {
                 "schema": {
@@ -2376,6 +2376,106 @@
         }
       }
     },
+    "/v1/projects/{id}/quotas": {
+      "get": {
+        "tags": [
+          "organization"
+        ],
+        "summary": "What a project has used of its quotas",
+        "operationId": "project_quotas",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is not valid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The API key is missing or not valid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key may not do this",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests; see Retry-After",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is down; try again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/queries": {
       "get": {
         "tags": [
@@ -2566,7 +2666,7 @@
             }
           },
           "403": {
-            "description": "The key may not do this",
+            "description": "`QUOTA_EXCEEDED`: no compute time is left this month",
             "content": {
               "application/json": {
                 "schema": {
@@ -4030,13 +4130,19 @@
         "required": [
           "stored_bytes",
           "stored_bytes_total",
-          "compute_ms_this_month"
+          "compute_ms_this_month",
+          "compute_resets_at"
         ],
         "properties": {
           "compute_ms_this_month": {
             "type": "integer",
             "format": "int64",
             "description": "Since the first of this month in UTC. Counted when a query or commit ends."
+          },
+          "compute_resets_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the next month starts."
           },
           "max_compute_ms_per_month": {
             "type": [

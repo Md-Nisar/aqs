@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE datasets SET stored_bytes = stored_bytes + aqs_own_bytes($1)\n             WHERE id = (SELECT dataset_id FROM dataset_versions WHERE id = $1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c1722bafd9f33b677ba47acce3998a0fc9833a4c969fd1f322e09639286f54d1"
+}

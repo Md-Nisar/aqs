@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE datasets SET stored_bytes = stored_bytes - aqs_own_bytes($1) WHERE id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "147f1fa4e0149c23451bd7ff9712c942786f6306b936ff891ca5e68f04cd850f"
+}

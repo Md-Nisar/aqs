@@ -62,7 +62,7 @@ The full contract is at `/v1/openapi.json` and in [docs/openapi.json](docs/opena
 | Undo a commit | `POST /v1/datasets/{name}/versions/{version}/restore`, for 7 days after the version was replaced |
 | Share data | `PUT /v1/datasets/{name}/grants` with `role` or `api_key_id`, and `permission` |
 | Run a project | `/v1/keys`, `/v1/usage`, `/v1/audit-logs` (role `admin`); `/v1/limits`, `/v1/quotas` (every role) |
-| Run an organization | `/v1/projects`, `/v1/projects/{id}/limits` (role `org_admin`) |
+| Run an organization | `/v1/projects`, `/v1/projects/{id}/limits`, `/v1/projects/{id}/quotas` (role `org_admin`) |
 
 - **A failed query is not an HTTP error.** The reply is `200` with `state` and `error.code`. HTTP errors are about the request itself.
 - **`BIGINT`, `UBIGINT`, `HUGEINT` and `DECIMAL` are strings in JSON,** because many clients lose digits. `columns` has the types.
