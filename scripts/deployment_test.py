@@ -123,9 +123,16 @@ def run():
                     yield int(pid) == guard, int(pathlib.Path(f"/proc/{pid}/oom_score_adj").read_text())
                 except OSError:  # it has just ended
                     pass
+    # Monitoring that reads the memory maps of a process keeps its memory after it was killed. The
+    # next engine must not start before that is over. Privileged, as such programs have to be.
+    read = f"while :; do for g in {' '.join(map(str, guards.values()))}; do for p in $(cat /proc/$g/task/$g/children); do cat /proc/$p/smaps_rollup; done; done; done"
+    reader = docker("run", "-d", "--rm", "--name", "aqs-deploytest-reader", "--pid", "host", "--privileged", "--network", "none", "--log-driver", "none",
+                    "--entrypoint", "sh", json.loads(docker("inspect", dc("ps", "-q", "postgres").strip()).stdout)[0]["Image"], "-c", f"({read}) >/dev/null 2>&1").stdout.strip()
     for i in range(30):  # projects in turn, so that workers keep starting engines
         q = query((a, b)[i % 2], "SELECT max(length(repeat(range::VARCHAR, 900000000))) FROM range(3)" if i % 3 else "SELECT 1")
         assert q["state"] == "SUCCEEDED" or q["error"]["code"] == "QUERY_OUT_OF_MEMORY", q
+        now = {w: json.loads(docker("inspect", w).stdout)[0]["State"]["Pid"] for w in workers}
+        assert now == guards, "the kernel killed a guard"
         for _ in range(20):  # an engine that has just started may not have set it yet
             seen = list(scores())
             if all(score == (0 if guard else 1000) for guard, score in seen):
@@ -133,6 +140,7 @@ def run():
             time.sleep(0.1)
         else:
             raise AssertionError(seen)
+    docker("rm", "-f", reader)
 
     step("the server is killed and comes back")
     running = query(b, "SELECT count(*) FROM range(100000000) a, range(100000) b WHERE a.range * b.range = 7", wait=0)["id"]
@@ -173,5 +181,6 @@ except BaseException:
     print(dc("logs", "--tail", "15", "server", "worker", check=False), file=sys.stderr)
     raise
 finally:
+    docker("rm", "-f", "aqs-deploytest-reader", check=False)
     if "--keep" not in sys.argv:
         dc("down", "-v", "--remove-orphans", check=False, stderr=subprocess.DEVNULL)

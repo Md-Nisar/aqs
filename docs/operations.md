@@ -262,7 +262,7 @@ The store ran on the same machine. Reading from S3 over a network will be slower
 
 ## Soak test
 
-`scripts/soak_test.py` runs the Compose deployment under mixed load for hours, checks every answer, looks for stored objects that the database has forgotten, and compares memory, open files and storage between the second and the last quarter of the run. `--chaos-minutes` also kills, freezes and restarts services.
+`scripts/soak_test.py` runs the Compose deployment under mixed load for hours, checks every answer, looks for stored objects that the database has forgotten, and compares memory, open files and storage between the second and the last quarter of the run. It also fails if a container restarted. `--chaos-minutes` also kills, freezes and restarts services.
 
 Six hours without injected failures, twice on 30 December 2026: 5 projects with a mix of work, one more that always has four long queries running or waiting, 3 workers of 768 MB, 4 cores. The second run has two changes: projects share the time of the workers (see below), and Compose sets `MALLOC_ARENA_MAX=2` for the server.
 
@@ -279,6 +279,10 @@ Six hours without injected failures, twice on 30 December 2026: 5 projects with 
 | Long queries finished | 5,486 | 2,740 |
 
 In both, the logs had no errors, no query was stuck and no deletion was late. The first run counted as failed because server memory grew. This was not a leak: of 958 MB, 285 MB were in use, 256 MB of them by the cache of results (`AQS_RESULTS__CACHE_BYTES`). The rest was freed memory that glibc kept in 13 heaps. Set `MALLOC_ARENA_MAX=2` in other deployments too.
+
+The same load again on 31 December 2026, with quotas and faster switching of workers: 188,358 steps, all of them right, and 393,870 queries. The mixed projects waited 0.26 s (median), 1.2 s (95th percentile) and 6.4 s at most, the long queries 18.7 s (median) and 31.2 s at most. Server memory was 495 and 497 MB.
+
+In that run the kernel killed the guard of a worker once, in 1,798 queries that ran out of memory. Docker restarted the worker within a second and no query failed. A program that reads the memory maps of an engine, here the test itself, keeps its memory for a moment after the engine is killed, so the next engine found the container full. With a program that reads them all the time, this happened 19 times in 71 such queries. The guard now waits until the memory is released, and it did not happen in 72.
 
 ### Where queries wait
 
