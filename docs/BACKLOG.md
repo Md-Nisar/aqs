@@ -196,7 +196,7 @@ Running limit, queue limit and weight per project.
 #### Acceptance criteria
 
 - [x] Full queue gives 429 with `Retry-After`
-- [x] Weighted round robin across projects, FIFO inside one
+- [x] Worker time shared by weight across projects, FIFO inside one
 - [x] Queue time counts against the deadline
 
 #### Dependencies
