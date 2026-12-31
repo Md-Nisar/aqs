@@ -158,7 +158,39 @@ With more busy projects than workers, workers have to be replaced to change proj
 
 One client per project, as in the first row, gains nothing: each has only one query at a time. **Run at least as many workers as projects that are busy at the same time.**
 
-Past one client per worker, more clients only wait longer. The data is small and warm, so this shows overhead and queueing, not scan speed. Measure with your own data before you promise numbers.
+Past one client per worker, more clients only wait longer. The data is small and warm, so this shows overhead and queueing, not scan speed.
+
+## Large data
+
+`scripts/size_test.py`, on 31 December 2026: 2 workers with 2 CPUs and 2 GB each on the same machine, generated data with 6 columns, about 20 bytes a row as Parquet and 69 as CSV. Times in seconds, as a client sees them. Cold means a new worker and an empty page cache; warm is the median of the next three. Every answer was compared with DuckDB on the local files.
+
+| | 1 million rows | 10 million | 50 million |
+| --- | --- | --- | --- |
+| Parquet, upload and check | 0.2 | 0.7 | 4.0 (1.0 GB) |
+| CSV, upload and conversion | 1.3 | 9.4 | 48 (3.4 GB) |
+
+| Query, cold / warm | 1 million rows | 10 million | 50 million |
+| --- | --- | --- | --- |
+| One row by id, sorted | 0.24 / 0.06 | 0.25 / 0.07 | 0.28 / 0.07 |
+| One day of 1,000, sorted | 0.26 / 0.03 | 0.21 / 0.03 | 0.23 / 0.04 |
+| One customer, not sorted | 0.19 / 0.02 | 0.30 / 0.09 | 0.72 / 0.22 |
+| Sum by 50 categories | 0.21 / 0.03 | 0.30 / 0.11 | 0.73 / 0.46 |
+| Top 10 of all customers (5% of the rows) | 0.21 / 0.03 | 0.49 / 0.27 | 2.3 / 1.9 |
+| Search in text | 0.24 / 0.05 | 0.60 / 0.37 | 2.2 / 1.8 |
+| Join with the customers | 0.21 / 0.03 | 0.42 / 0.20 | 2.9 / 2.4 |
+| Sort all rows | 0.39 / 0.16 | 2.0 / 1.8 | 23 / 23 |
+
+| One project, first, second and fourth query of the table | 1 million rows | 10 million | 50 million |
+| --- | --- | --- | --- |
+| Queries/s with 1 client | 26 | 15 | 5.3 |
+| Queries/s with 8 clients | 52 | 28 | 8.9 |
+| 95th percentile with 8 clients | 0.20 | 0.40 | 1.6 |
+
+- **Sort files by the column that most queries filter on.** Such queries take the same time at any size, because DuckDB skips the other row groups.
+- **1 GB per worker was enough for 50 million rows too.** Only the full sort got slower, 29 s instead of 23 s. It wrote 3 GB of spill files, so leave room for them.
+- **A result of 1 million rows** is ready after 0.7 s. Reading all its pages as JSON takes 4 s.
+
+The store ran on the same machine. Reading from S3 over a network will be slower, above all for cold queries. Wider rows also take longer. Measure with your own data before you promise numbers.
 
 ## Soak test
 
