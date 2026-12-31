@@ -86,6 +86,8 @@ pub struct RetentionConfig {
     pub idempotency_secs: u64,
     /// Time between deleting a dataset and deleting its objects.
     pub dataset_grace_secs: u64,
+    /// How long a replaced version can be restored. Then its files are deleted.
+    pub replaced_versions_secs: u64,
     /// How long the store may take to finish a write that was cut off. Unfinished objects
     /// are deleted after that.
     pub write_grace_secs: u64,
@@ -95,6 +97,11 @@ pub struct RetentionConfig {
 impl RetentionConfig {
     pub fn write_grace(&self) -> time::Duration {
         time::Duration::seconds(i64::try_from(self.write_grace_secs).unwrap_or(i64::MAX))
+    }
+
+    /// Queries may still be reading a version when it is replaced, as with a deleted dataset.
+    pub fn replaced_versions(&self) -> time::Duration {
+        time::Duration::seconds(self.replaced_versions_secs.max(self.dataset_grace_secs) as i64)
     }
 }
 
@@ -168,6 +175,7 @@ impl Default for RetentionConfig {
             sql_text_secs: 30 * 24 * 3600,
             idempotency_secs: 24 * 3600,
             dataset_grace_secs: 2 * 3600,
+            replaced_versions_secs: 7 * 24 * 3600,
             write_grace_secs: 60,
             sweep_every_secs: 60,
         }
@@ -212,6 +220,8 @@ impl ServerConfig {
         anyhow::ensure!(!cfg.storage.bucket.is_empty(), "AQS_STORAGE__BUCKET is not set");
         let margin = cfg.execution.url_ttl_secs > 3600 + 60;
         anyhow::ensure!(margin, "execution.url_ttl_secs must be longer than the longest query (1 hour) plus a minute");
+        let longest = cfg.retention.replaced_versions_secs.max(cfg.retention.dataset_grace_secs);
+        anyhow::ensure!(longest <= 100 * 366 * 24 * 3600, "retention times are limited to 100 years");
         Ok(cfg)
     }
 

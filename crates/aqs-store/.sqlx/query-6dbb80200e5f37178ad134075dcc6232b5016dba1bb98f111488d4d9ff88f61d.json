@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE dataset_versions SET purged_at = now() WHERE id = $1 AND replaced_at <= $2 AND purged_at IS NULL\n                   AND NOT EXISTS (SELECT 1 FROM dataset_versions WHERE dataset_id = $3 AND state = 'PENDING')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6dbb80200e5f37178ad134075dcc6232b5016dba1bb98f111488d4d9ff88f61d"
+}

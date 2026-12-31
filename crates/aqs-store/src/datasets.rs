@@ -41,6 +41,10 @@ pub struct Version {
     pub error_message: Option<String>,
     pub created_at: OffsetDateTime,
     pub finished_at: Option<OffsetDateTime>,
+    /// Since when another version is the current one.
+    pub replaced_at: Option<OffsetDateTime>,
+    /// When its files were deleted.
+    pub purged_at: Option<OffsetDateTime>,
 }
 
 #[derive(Debug, Clone)]
@@ -146,6 +150,22 @@ async fn claim_objects(tx: &mut Tx, keys: &[String]) -> StoreResult<()> {
     } else {
         Err(AqsError::new(ErrorCode::Conflict, "saving the file took too long, send it again").into())
     }
+}
+
+/// Makes a version the current one. The caller holds the lock on the dataset, so that no
+/// clean-up deletes files at the same time.
+async fn set_current(tx: &mut Tx, dataset: Uuid, version: i32) -> StoreResult<()> {
+    sqlx::query!(
+        "UPDATE dataset_versions SET replaced_at = CASE WHEN version = $2 THEN NULL ELSE now() END
+         WHERE dataset_id = $1 AND state = 'READY' AND purged_at IS NULL
+           AND (version = $2) = (replaced_at IS NOT NULL)",
+        dataset,
+        version
+    )
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query!("UPDATE datasets SET current_version = $2 WHERE id = $1", dataset, version).execute(&mut **tx).await?;
+    Ok(())
 }
 
 async fn discard_object(tx: &mut Tx, key: &str, after: time::Duration) -> StoreResult<()> {
@@ -400,22 +420,31 @@ impl Db {
         if ready {
             return Ok(());
         }
-        for (i, f) in done.files.iter().enumerate() {
-            sqlx::query!(
-                "INSERT INTO dataset_files VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-                version,
-                i as i32,
-                project,
-                f.object_key,
-                f.filename,
-                f.size_bytes,
-                f.etag,
-                f.row_count,
-                f.row_groups
-            )
-            .execute(&mut *tx)
-            .await?;
-        }
+        sqlx::query!(
+            "SELECT 1 AS one FROM datasets WHERE id = (SELECT dataset_id FROM dataset_versions WHERE id = $1) FOR UPDATE",
+            version
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let text = |f: fn(&VersionFile) -> &String| done.files.iter().map(f).cloned().collect::<Vec<_>>();
+        let number = |f: fn(&VersionFile) -> i64| done.files.iter().map(f).collect::<Vec<_>>();
+        sqlx::query!(
+            "INSERT INTO dataset_files (version_id, ordinal, project_id, object_key, filename, size_bytes, etag,
+               row_count, row_groups)
+             SELECT $1, f.n - 1, $2, f.key, f.name, f.size, f.etag, f.rows, f.groups
+             FROM unnest($3::text[], $4::text[], $5::bigint[], $6::text[], $7::bigint[], $8::bigint[])
+               WITH ORDINALITY AS f (key, name, size, etag, rows, groups, n)",
+            version,
+            project,
+            &text(|f| &f.object_key),
+            &text(|f| &f.filename),
+            &number(|f| f.size_bytes),
+            &done.files.iter().map(|f| f.etag.clone()).collect::<Vec<_>>() as &[Option<String>],
+            &number(|f| f.row_count),
+            &number(|f| f.row_groups)
+        )
+        .execute(&mut *tx)
+        .await?;
         let row = sqlx::query!(
             "UPDATE dataset_versions SET state = 'READY', schema = $3, row_count = $4, byte_count = $5, warnings = $6,
                finished_at = now()
@@ -433,9 +462,7 @@ impl Db {
             return Err(AqsError::new(ErrorCode::Conflict, "the version is no longer pending").into());
         };
         claim_objects(&mut tx, &done.converted).await?;
-        sqlx::query!("UPDATE datasets SET current_version = $2 WHERE id = $1", row.dataset_id, row.version)
-            .execute(&mut *tx)
-            .await?;
+        set_current(&mut tx, row.dataset_id, row.version).await?;
         for key in &done.discard {
             discard_object(&mut tx, key, time::Duration::ZERO).await?;
         }
@@ -485,13 +512,71 @@ impl Db {
         Ok(sqlx::query_as!(
             Version,
             r#"SELECT id, version, state, mode, schema AS "schema: Json<Vec<ColumnInfo>>", row_count, byte_count,
-                 warnings AS "warnings: Json<Vec<String>>", error_code, error_message, created_at, finished_at
+                 warnings AS "warnings: Json<Vec<String>>", error_code, error_message, created_at, finished_at,
+                 replaced_at, purged_at
                FROM dataset_versions WHERE project_id = $1 AND dataset_id = $2 ORDER BY version DESC"#,
             project,
             dataset
         )
         .fetch_all(&mut *tx)
         .await?)
+    }
+
+    pub async fn version(&self, project: Uuid, dataset: Uuid, number: i32) -> StoreResult<Version> {
+        let mut tx = self.begin(Scope::Project(project)).await?;
+        Ok(sqlx::query_as!(
+            Version,
+            r#"SELECT id, version, state, mode, schema AS "schema: Json<Vec<ColumnInfo>>", row_count, byte_count,
+                 warnings AS "warnings: Json<Vec<String>>", error_code, error_message, created_at, finished_at,
+                 replaced_at, purged_at
+               FROM dataset_versions WHERE project_id = $1 AND dataset_id = $2 AND version = $3"#,
+            project,
+            dataset,
+            number
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AqsError::not_found("version"))?)
+    }
+
+    /// Makes an earlier version the current one again. Queries that start after this
+    /// commit see it.
+    pub async fn restore_version(&self, project: Uuid, dataset: Uuid, number: i32) -> StoreResult<()> {
+        let conflict = |message: &str| Err(AqsError::new(ErrorCode::Conflict, message).into());
+        let mut tx = self.begin(Scope::Project(project)).await?;
+        let current = sqlx::query_scalar!(
+            "SELECT current_version FROM datasets WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL FOR UPDATE",
+            dataset,
+            project
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AqsError::not_found("dataset"))?;
+        let found = sqlx::query!(
+            r#"SELECT state, purged_at IS NOT NULL AS "purged!", EXISTS (SELECT 1 FROM dataset_versions
+                 WHERE dataset_id = $1 AND state = 'PENDING') AS "busy!"
+               FROM dataset_versions WHERE dataset_id = $1 AND version = $2"#,
+            dataset,
+            number
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AqsError::not_found("version"))?;
+        if found.state != "READY" {
+            return conflict("only a version that was ready can be restored");
+        }
+        if found.purged {
+            return conflict("the files of this version have been deleted");
+        }
+        // Otherwise the pending one would silently undo this.
+        if found.busy {
+            return conflict("another version of this dataset is being registered");
+        }
+        if current != Some(number) {
+            set_current(&mut tx, dataset, number).await?;
+            tx.commit().await?;
+        }
+        Ok(())
     }
 
     pub async fn version_files(&self, project: Uuid, version: Uuid) -> StoreResult<Vec<VersionFile>> {

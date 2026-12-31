@@ -108,6 +108,70 @@ async fn a_running_query_keeps_its_version_and_deletes_wait() {
     assert_eq!(due, [0]);
 }
 
+/// Replaced versions can be restored for a while. Then their files go, except those that a
+/// kept version uses too.
+#[tokio::test(flavor = "multi_thread")]
+async fn replaced_versions_can_be_restored_until_their_files_go() {
+    let settings = [("AQS_RETENTION__DATASET_GRACE_SECS", "1"), ("AQS_RETENTION__REPLACED_VERSIONS_SECS", "1000")];
+    let mut s = Stack::with(2, &settings).await;
+    let a = s.project("a").await;
+    let count = "SELECT count(*)::INTEGER FROM t";
+    let restore = |v: i32| {
+        let a = a.clone();
+        async move { a.post(&format!("/v1/datasets/t/versions/{v}/restore"), json!({})).await }
+    };
+    // Version 2 shares the file of version 1; version 4 failed; version 5 joins version 2 to a file.
+    a.dataset("t", "1.parquet", parquet("t", 0, 1)).await;
+    a.upload("t", "2.csv", "id,label\n1,x\n2,y\n".into()).await.ok(201);
+    a.commit("t", "append").await;
+    a.upload("t", "3.parquet", parquet("t", 0, 10)).await.ok(201);
+    a.commit("t", "replace").await;
+    a.upload("t", "4.parquet", b"not parquet".to_vec()).await.ok(201);
+    let v = a.post("/v1/datasets/t/versions", json!({ "wait_ms": 30000 })).await.ok(200);
+    assert_eq!(v["state"], "FAILED");
+    a.delete("/v1/datasets/t/files/4.parquet").await.ok(204);
+    s.assert_no_stray_objects(&a).await;
+    assert_eq!(s.objects(&a).await.iter().filter(|k| k.contains("/d/")).count(), 3);
+
+    let (reader, id) = a.new_key("reader").await;
+    let grant = json!({ "api_key_id": id, "permission": "read" });
+    a.send(Method::PUT, "/v1/datasets/t/grants", Some(grant)).await.ok(200);
+    reader.post("/v1/datasets/t/versions/2/restore", json!({})).await.fails(403, "PERMISSION_DENIED");
+    restore(4).await.fails(409, "CONFLICT");
+    restore(9).await.fails(404, "NOT_FOUND");
+    let v = restore(2).await.ok(200);
+    assert!(v["replaced_at"].is_null() && v["restorable_until"].is_null(), "{v}");
+    assert_eq!(a.rows(count).await, json!([[3]]));
+    restore(2).await.ok(200);
+    a.upload("t", "5.parquet", parquet("t", 0, 100)).await.ok(201);
+    assert_eq!(a.commit("t", "append").await["row_count"], 103, "it appends to the restored version");
+    restore(3).await.ok(200);
+    assert_eq!(a.rows(count).await, json!([[10]]));
+    restore(2).await.ok(200);
+    let audit = a.get("/v1/audit-logs").await.ok(200).to_string();
+    assert!(audit.contains("dataset.restore"), "{audit}");
+
+    // The time is up for versions 1, 3 and 5, while 2 is the current one.
+    let all = a.get("/v1/datasets/t/versions").await.ok(200);
+    let of = |all: &serde_json::Value, v: usize| all["versions"][5 - v].clone();
+    assert!(of(&all, 1)["restorable_until"].is_string() && of(&all, 2)["restorable_until"].is_null(), "{all}");
+    s.restart_with(&[("AQS_RETENTION__REPLACED_VERSIONS_SECS", "1")]).await;
+    let until = Instant::now() + Duration::from_secs(20);
+    while s.objects(&a).await.iter().filter(|k| k.contains("/d/")).count() != 2 {
+        assert!(Instant::now() < until, "{:?}", s.objects(&a).await);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(a.rows(count).await, json!([[3]]), "both files of version 2 are still there");
+    let all = a.get("/v1/datasets/t/versions").await.ok(200);
+    for v in [1, 3, 5] {
+        assert!(of(&all, v)["files_deleted_at"].is_string(), "{all}");
+        restore(v as i32).await.fails(409, "CONFLICT");
+    }
+    assert_eq!((&of(&all, 3)["row_count"], &of(&all, 3)["state"]), (&json!(10), &json!("READY")), "history stays");
+    s.assert_no_stray_objects(&a).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn many_files_and_concurrent_commits() {
     let s = Stack::start(2).await;

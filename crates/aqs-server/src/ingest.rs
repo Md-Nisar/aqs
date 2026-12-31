@@ -157,8 +157,10 @@ async fn register(
     }
     let ttl = Duration::from_secs(app.cfg.execution.url_ttl_secs);
     let sources: Vec<String> = job.version.uploads.iter().map(|u| u.object_key.clone()).collect();
-    let finals: Vec<String> =
-        new.iter().map(|(k, _)| k.clone()).chain(job.version.kept.iter().map(|f| f.object_key.clone())).collect();
+    // Kept files were checked when they were added and never change. One of them is enough to
+    // compare the columns with, so appending takes equally long however many there are.
+    let sample = job.version.kept.first();
+    let finals: Vec<String> = new.iter().map(|(k, _)| k.clone()).chain(sample.map(|f| f.object_key.clone())).collect();
     let (source_urls, final_urls) =
         (app.objects.presign(&sources, ttl).await?, app.objects.presign(&finals, ttl).await?);
 
@@ -180,7 +182,7 @@ async fn register(
 
     let mut sizes: Vec<(i64, Option<String>)> =
         job.version.uploads.iter().map(|u| (u.size_bytes, u.etag.clone())).collect();
-    let names = job.version.uploads.iter().map(|u| &u.filename).chain(job.version.kept.iter().map(|f| &f.filename));
+    let names = job.version.uploads.iter().map(|u| &u.filename).chain(sample.map(|f| &f.filename));
     let named: Vec<NamedFile> =
         final_urls.iter().zip(names).map(|(u, n)| NamedFile { url: u.clone(), name: n.clone() }).collect();
 
@@ -189,7 +191,7 @@ async fn register(
     let csv: Vec<String> = new.iter().zip(&source_urls).filter(|((_, c), _)| *c).map(|(_, u)| u.clone()).collect();
     let mut columns = vec![];
     if !csv.is_empty() {
-        let parquet = new.iter().map(|(_, c)| !c).chain(job.version.kept.iter().map(|_| true));
+        let parquet = new.iter().map(|(_, c)| !c).chain(sample.map(|_| true));
         let msg = match parquet.zip(&named).find(|(p, _)| *p) {
             Some((_, f)) => ToEngine::InspectParquet { job_id: Uuid::new_v4(), files: vec![f.clone()] },
             None => ToEngine::SniffCsv { job_id: Uuid::new_v4(), files: csv },

@@ -205,6 +205,7 @@ async fn every_operation_checks_the_role() {
         ("GET", "/v1/datasets/{name}/versions", &["admin"]),
         ("POST", "/v1/datasets/{name}/versions", &["admin"]),
         ("GET", "/v1/datasets/{name}/versions/{version}", &["admin"]),
+        ("POST", "/v1/datasets/{name}/versions/{version}/restore", &["admin"]),
         ("GET", "/v1/datasets/{name}/grants", &["admin"]),
         ("PUT", "/v1/datasets/{name}/grants", &["admin"]),
         ("DELETE", "/v1/datasets/{name}/grants/{grant_id}", &["admin"]),

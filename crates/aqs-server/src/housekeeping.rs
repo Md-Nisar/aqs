@@ -94,6 +94,7 @@ async fn sweep(app: &App) {
     done("results", drain(|| app.db.expire_results()).await);
     done("sql_text", drain(|| app.db.purge_sql_text(seconds(keep.sql_text_secs))).await);
     done("uploads", app.db.sweep(seconds(app.cfg.uploads.pending_ttl_secs), seconds(keep.dataset_grace_secs)).await);
+    done("replaced_versions", drain(|| app.db.purge_versions(keep.replaced_versions())).await);
     done("objects", drain(|| delete_objects(app)).await);
     let backlog = app.db.retention_backlog().await.map(|n| gauge!("aqs_retention_backlog").set(n as f64));
     done("backlog", backlog);

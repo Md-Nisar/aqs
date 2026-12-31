@@ -318,6 +318,14 @@ impl Stack {
         }
     }
 
+    /// Stops the server and starts it with other settings.
+    pub async fn restart_with(&mut self, settings: &[(&str, &str)]) {
+        self.server.take().unwrap().stop();
+        self.envs.extend(settings.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
+        self.start_server();
+        self.wait_ready().await;
+    }
+
     pub fn start_server(&mut self) {
         self.start_server_with_log(Stdio::inherit());
     }

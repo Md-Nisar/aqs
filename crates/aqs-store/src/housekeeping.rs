@@ -89,6 +89,57 @@ impl Db {
         Ok(())
     }
 
+    /// Gives up the files of versions that were replaced longer than `keep` ago, except files
+    /// that another version still uses.
+    pub async fn purge_versions(&self, keep: time::Duration) -> StoreResult<u64> {
+        let before = OffsetDateTime::now_utc() - keep;
+        let mut tx = self.begin(Scope::System).await?;
+        let due = sqlx::query!(
+            "SELECT v.id, v.dataset_id FROM dataset_versions v JOIN datasets d ON d.id = v.dataset_id
+             WHERE v.replaced_at <= $1 AND v.purged_at IS NULL AND d.purged_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM dataset_versions p WHERE p.dataset_id = d.id AND p.state = 'PENDING')
+             ORDER BY v.replaced_at LIMIT $2",
+            before,
+            BATCH
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        drop(tx);
+        for v in &due {
+            let mut tx = self.begin(Scope::System).await?;
+            // Without this lock, a restore at the same time could make a version without files
+            // the current one. A commit in progress keeps files of the current version, which
+            // is never given up; that nothing at all is given up meanwhile is a second guard.
+            sqlx::query!("SELECT 1 AS one FROM datasets WHERE id = $1 FOR UPDATE", v.dataset_id)
+                .fetch_one(&mut *tx)
+                .await?;
+            let purged = sqlx::query!(
+                "UPDATE dataset_versions SET purged_at = now() WHERE id = $1 AND replaced_at <= $2 AND purged_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM dataset_versions WHERE dataset_id = $3 AND state = 'PENDING')",
+                v.id,
+                before,
+                v.dataset_id
+            )
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if purged == 1 {
+                sqlx::query!(
+                    "INSERT INTO object_deletions (object_key, delete_after)
+                     SELECT DISTINCT f.object_key, now() FROM dataset_files f WHERE f.version_id = $1 AND NOT EXISTS (
+                       SELECT 1 FROM dataset_files o WHERE o.object_key = f.object_key AND o.version_id <> $1)
+                     ON CONFLICT DO NOTHING",
+                    v.id
+                )
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query!("DELETE FROM dataset_files WHERE version_id = $1", v.id).execute(&mut *tx).await?;
+                tx.commit().await?;
+            }
+        }
+        Ok(due.len() as u64)
+    }
+
     /// Object keys due for deletion. A key ending in `/` stands for everything below it.
     pub async fn due_deletions(&self) -> StoreResult<Vec<String>> {
         let mut tx = self.begin(Scope::System).await?;

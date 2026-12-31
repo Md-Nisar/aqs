@@ -89,6 +89,15 @@ pub struct VersionView {
     created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339::option")]
     finished_at: Option<OffsetDateTime>,
+    /// Since when another version is the current one.
+    #[serde(with = "time::serde::rfc3339::option", skip_serializing_if = "Option::is_none")]
+    replaced_at: Option<OffsetDateTime>,
+    /// Until when at least this replaced version can be restored.
+    #[serde(with = "time::serde::rfc3339::option", skip_serializing_if = "Option::is_none")]
+    restorable_until: Option<OffsetDateTime>,
+    /// When the files of this replaced version were given up. It cannot be restored.
+    #[serde(with = "time::serde::rfc3339::option", skip_serializing_if = "Option::is_none")]
+    files_deleted_at: Option<OffsetDateTime>,
     /// Only when a single version is requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     files: Option<Vec<VersionFileView>>,
@@ -102,8 +111,9 @@ pub struct VersionFileView {
     row_groups: i64,
 }
 
-impl From<Version> for VersionView {
-    fn from(v: Version) -> Self {
+impl VersionView {
+    fn new(app: &App, v: Version) -> Self {
+        let keep = app.cfg.retention.replaced_versions();
         Self {
             version: v.version,
             state: v.state,
@@ -116,6 +126,9 @@ impl From<Version> for VersionView {
             error_message: v.error_message,
             created_at: v.created_at,
             finished_at: v.finished_at,
+            replaced_at: v.replaced_at,
+            restorable_until: v.replaced_at.filter(|_| v.purged_at.is_none()).map(|t| t + keep),
+            files_deleted_at: v.purged_at,
             files: None,
         }
     }
@@ -318,17 +331,8 @@ pub async fn commit(
     let (number, live) = task.await?;
     let wait = Duration::from_millis(req.wait_ms.min(30_000));
     let done = tokio::time::timeout(wait, live.finished.cancelled()).await.is_ok();
-    let v = find_version(&app, project, d.id, number).await?;
-    Ok((if done { StatusCode::OK } else { StatusCode::ACCEPTED }, Json(VersionView::from(v))).into_response())
-}
-
-async fn find_version(app: &App, project: Uuid, dataset: Uuid, number: i32) -> Result<Version, AqsError> {
-    app.db
-        .versions(project, dataset)
-        .await?
-        .into_iter()
-        .find(|v| v.version == number)
-        .ok_or_else(|| AqsError::not_found("version"))
+    let v = app.db.version(project, d.id, number).await?;
+    Ok((if done { StatusCode::OK } else { StatusCode::ACCEPTED }, Json(VersionView::new(&app, v))).into_response())
 }
 
 /// List versions, newest first
@@ -340,7 +344,8 @@ pub async fn versions(
     Path(name): Path<String>,
 ) -> ApiResult<Json<VersionList>> {
     let d = app.db.dataset(&caller.principal, &name, Permission::Read).await?;
-    let versions = app.db.versions(caller.project()?, d.id).await?.into_iter().map(Into::into).collect();
+    let versions = app.db.versions(caller.project()?, d.id).await?;
+    let versions = versions.into_iter().map(|v| VersionView::new(&app, v)).collect();
     Ok(Json(VersionList { versions }))
 }
 
@@ -355,9 +360,9 @@ pub async fn version(
 ) -> ApiResult<Json<VersionView>> {
     let project = caller.project()?;
     let d = app.db.dataset(&caller.principal, &name, Permission::Read).await?;
-    let v = find_version(&app, project, d.id, number).await?;
+    let v = app.db.version(project, d.id, number).await?;
     let files = app.db.version_files(project, v.id).await?;
-    let mut view = VersionView::from(v);
+    let mut view = VersionView::new(&app, v);
     view.files = Some(
         files
             .into_iter()
@@ -370,6 +375,30 @@ pub async fn version(
             .collect(),
     );
     Ok(Json(view))
+}
+
+/// Make an earlier version the current one again
+///
+/// Works for versions that were `READY`, until their files are deleted; see
+/// `restorable_until`. Queries that start afterwards see it. The version it replaces can
+/// be restored in the same way.
+#[utoipa::path(post, path = "/v1/datasets/{name}/versions/{version}/restore", tag = "datasets",
+    params(("name" = String, Path), ("version" = i32, Path)),
+    responses((status = 200, body = VersionView), (status = 404, body = ErrorBody),
+        (status = 409, description = "Its files are gone, it was never ready, or a commit is in progress", body = ErrorBody)))]
+pub async fn restore(
+    State(app): State<App>,
+    caller: Caller,
+    Path((name, number)): Path<(String, i32)>,
+) -> ApiResult<Json<VersionView>> {
+    let v = audited(&app, &caller, "dataset.restore", name.clone(), json!({ "version": number }), async {
+        let project = caller.project()?;
+        let d = app.db.dataset(&caller.principal, &name, Permission::Write).await?;
+        app.db.restore_version(project, d.id, number).await?;
+        Ok(app.db.version(project, d.id, number).await?)
+    })
+    .await?;
+    Ok(Json(VersionView::new(&app, v)))
 }
 
 /// List grants on a dataset

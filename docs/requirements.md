@@ -40,6 +40,7 @@ Paths are under `crates/`. Suites in `aqs-cli/tests` drive the real binary again
 | Append-only audit with outcome, address, request ID | Done | `audit_and_usage_are_append_only_and_versions_are_frozen` |
 | SQL text encrypted, purged, fingerprint kept | Done | `sql_is_bound_to_its_query` |
 | Uploads, versions, layout warnings | Done | `versions_csv_and_bad_files`, `layout_is_judged` |
+| Replaced versions: restore, then delete their files | Done | `replaced_versions_can_be_restored_until_their_files_go`, `clean_up_races_with_commits_and_restores` |
 | CSV converted to Parquet, in a sandbox | Done | `versions_csv_and_bad_files` |
 | Damaged files harm nobody | Done | `damaged_parquet_never_hurts_the_service` |
 | Running and queue limits, weights, `429` with `Retry-After` | Done | `queue_limit_rate_limit_and_noisy_neighbour`; `fair.rs` |
@@ -69,8 +70,7 @@ Left out, as the review says: result cache, JSON as a source format, exports, ex
 - **HTTPS is not yet run against Let's Encrypt itself,** only against its test server. That needs a public domain.
 - **Not yet run against AWS S3 itself.** The AWS setup is tested against RustFS under the AWS host name, with TLS. `scripts/aws_test.py` runs the same test with an AWS account.
 - **No soak test longer than 6 hours.** A very slow leak would not show in the [measured run](operations.md#soak-test). Random SQL, damaged files and damaged messages are tested in CI, nightly with a new seed.
-- **Each commit of a dataset checks all its files again,** so appending to a version with thousands of files gets slower.
-- **Replaced dataset versions are kept** until the dataset is deleted, so storage grows with every `replace`.
+- **Appending trusts files that were checked before.** If one is damaged or deleted in the store later, queries notice, not the next commit.
 - **`UHUGEINT` and `TIMETZ` results are refused** unless cast to `VARCHAR`, because Arrow cannot hold them exactly.
 - **Quotas are not enforced.** Usage is recorded for them.
 - **Signed URLs last 2 hours.** A revoked grant stops new queries at once, but a query that is already running finishes.

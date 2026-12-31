@@ -16,6 +16,7 @@ The server reads a TOML file (`--config` or `AQS_CONFIG`), then environment vari
 | `AQS_TRUST_FORWARDED_FOR` | `false` | Set to `true` only behind your own proxy, so that the audit log has client addresses |
 | `AQS_RESULTS__TTL_SECS` | 86400 | Life of results |
 | `AQS_RETENTION__SQL_TEXT_SECS` | 2592000 | Life of encrypted SQL text |
+| `AQS_RETENTION__REPLACED_VERSIONS_SECS` | 604800 | How long a replaced dataset version can be restored before its files are deleted. At least `AQS_RETENTION__DATASET_GRACE_SECS` (2 hours) applies, because queries may still read them. To keep them for good, set 3153600000 (100 years) |
 | `AQS_RETENTION__WRITE_GRACE_SECS` | 60 | Wait before the objects of a failed query or upload are deleted. The store may still be finishing a write that was cut off |
 | `AQS_UPLOADS__MAX_FILE_BYTES` | 10 GB | Per file |
 | `AQS_UPLOADS__MAX_CONCURRENT`, `__MAX_CONCURRENT_PER_PROJECT` | 32, 8 | Open uploads. Each holds up to 24 MB in memory. Others wait 5 s, then get `429` |
@@ -138,7 +139,7 @@ deploy/restore.sh aqs-2026-12-28.dump     # replaces the metadata
 - **A backup that cannot be restored changes nothing.** It goes into a second database first; the server only stops for the exchange. If the server then does not start, the old metadata is still in the database `aqs_replaced`.
 
 - `scripts/deployment_test.py` runs both: with a damaged file, over live metadata, and on an empty volume. Still, restore a real backup once before the first customer.
-- **Datasets live only in object storage.** Turn on bucket versioning or replication. Deleted datasets keep their files for 2 hours, so a restored database can point to files that are gone if it is older.
+- **Datasets live only in object storage.** Turn on bucket versioning or replication. Deleted datasets keep their files for 2 hours and replaced versions for 7 days, so an older database can point to files that are gone.
 - **Without the master key,** stored SQL text is unreadable and queued queries cannot resume. Datasets, keys and results still work.
 
 ## Upgrades
@@ -208,6 +209,8 @@ Past one client per worker, more clients only wait longer. The data is small and
 | --- | --- | --- | --- |
 | Parquet, upload and check | 0.2 | 0.7 | 4.0 (1.0 GB) |
 | CSV, upload and conversion | 1.3 | 9.4 | 48 (3.4 GB) |
+
+Adding one small file to a dataset takes equally long however many files it has, because only the new one is checked: 0.11 s with 100 files and 0.14 s with 1,000, measured on the development setup. When every commit checked all files, it was 3.1 s and 29 s.
 
 | Query, cold / warm | 1 million rows | 10 million | 50 million |
 | --- | --- | --- | --- |

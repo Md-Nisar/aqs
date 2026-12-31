@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO object_deletions (object_key, delete_after)\n                     SELECT DISTINCT f.object_key, now() FROM dataset_files f WHERE f.version_id = $1 AND NOT EXISTS (\n                       SELECT 1 FROM dataset_files o WHERE o.object_key = f.object_key AND o.version_id <> $1)\n                     ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c1a53e24aacb0519d4c099174198e059de98ae792ada3fa9b4bb0d13336e86aa"
+}

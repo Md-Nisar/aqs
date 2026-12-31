@@ -59,6 +59,7 @@ The full contract is at `/v1/openapi.json` and in [docs/openapi.json](docs/opena
 | Read results | `GET /v1/queries/{id}/results?cursor=&limit=`; add `Accept: application/vnd.apache.arrow.stream` for Arrow |
 | Cancel, delete | `POST /v1/queries/{id}/cancel`, `DELETE /v1/queries/{id}` |
 | Load data | `POST /v1/datasets`, `PUT /v1/datasets/{name}/files/{file}`, `POST /v1/datasets/{name}/versions` |
+| Undo a commit | `POST /v1/datasets/{name}/versions/{version}/restore`, for 7 days after the version was replaced |
 | Share data | `PUT /v1/datasets/{name}/grants` with `role` or `api_key_id`, and `permission` |
 | Run a project | `/v1/keys`, `/v1/usage`, `/v1/audit-logs` (role `admin`); `/v1/limits` (every role) |
 | Run an organization | `/v1/projects`, `/v1/projects/{id}/limits` (role `org_admin`) |

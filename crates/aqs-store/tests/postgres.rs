@@ -228,6 +228,172 @@ async fn audit_and_usage_are_append_only_and_versions_are_frozen() {
 }
 
 #[tokio::test]
+async fn files_of_replaced_versions_go_only_when_nobody_needs_them() {
+    let db = database().await;
+    let a = project(&db, "a").await;
+    let p = a.project_id.unwrap();
+    let d = db.create_dataset(&a, "t", "").await.unwrap().id;
+    let upload = async |name: &str| {
+        let key = format!("k/{name}");
+        db.plan_objects(std::slice::from_ref(&key), Duration::hours(1)).await.unwrap();
+        let u = Upload {
+            id: new_id(),
+            filename: name.into(),
+            format: "parquet".into(),
+            object_key: key,
+            size_bytes: 1,
+            etag: None,
+            created_at: OffsetDateTime::now_utc(),
+        };
+        db.record_upload(p, d, &u).await.unwrap();
+    };
+    let file = |key: &str| VersionFile {
+        object_key: format!("k/{key}"),
+        filename: key.into(),
+        size_bytes: 1,
+        etag: None,
+        row_count: 1,
+        row_groups: 1,
+    };
+    let done = |files: Vec<VersionFile>| FinishedVersion {
+        schema: vec![],
+        files,
+        warnings: vec![],
+        discard: vec![],
+        converted: vec![],
+    };
+    let commit = async |name: &str, append: bool| {
+        upload(name).await;
+        let v = db.begin_version(&a, d, append).await.unwrap();
+        let files = v.kept.iter().cloned().chain([file(name)]).collect();
+        db.finish_version(p, v.id, &done(files)).await.unwrap();
+        v
+    };
+    let due = async || {
+        let mut keys = db.due_deletions().await.unwrap();
+        keys.sort();
+        keys
+    };
+    let v1 = commit("a", false).await;
+    let v2 = commit("b", true).await;
+    assert_eq!(v2.kept.len(), 1);
+    let names = |f: Vec<VersionFile>| f.into_iter().map(|f| f.filename).collect::<Vec<_>>();
+    assert_eq!(names(db.version_files(p, v2.id).await.unwrap()), ["a", "b"]);
+    commit("c", false).await;
+    assert_eq!(db.purge_versions(Duration::hours(1)).await.unwrap(), 0, "too early");
+
+    // While a version is pending, its files may be known to its task only.
+    db.restore_version(p, d, 2).await.unwrap();
+    upload("d").await;
+    let v4 = db.begin_version(&a, d, true).await.unwrap();
+    assert_eq!(v4.kept.len(), 2);
+    assert_eq!(code(db.restore_version(p, d, 3).await), ErrorCode::Conflict);
+    assert_eq!(db.purge_versions(Duration::ZERO).await.unwrap(), 0);
+    let files = v4.kept.iter().cloned().chain([file("d")]).collect();
+    db.finish_version(p, v4.id, &done(files)).await.unwrap();
+
+    // Versions 1, 2 and 3 go; only version 3 has a file of its own.
+    assert_eq!(db.purge_versions(Duration::ZERO).await.unwrap(), 3);
+    assert_eq!(due().await, ["k/c"]);
+    assert_eq!(db.purge_versions(Duration::ZERO).await.unwrap(), 0, "only once");
+    assert_eq!(code(db.restore_version(p, d, 1).await), ErrorCode::Conflict);
+    assert!(db.version_files(p, v1.id).await.unwrap().is_empty());
+    let bound = db.readable_datasets(p, a.key_id).await.unwrap().unwrap();
+    assert_eq!(bound[0].files, ["k/a", "k/b", "k/d"]);
+
+    // The database itself refuses the rest.
+    for statement in [
+        "DELETE FROM dataset_files WHERE object_key = 'k/a'",
+        "UPDATE dataset_versions SET purged_at = NULL WHERE version = 1",
+        "UPDATE dataset_versions SET purged_at = now() WHERE version = 4",
+        "UPDATE dataset_versions SET replaced_at = now(), row_count = 0 WHERE version = 4",
+        "DELETE FROM dataset_versions WHERE version = 1",
+    ] {
+        let mut tx = db.begin(Scope::System).await.unwrap();
+        assert!(sqlx::query(statement).execute(&mut *tx).await.is_err(), "{statement}");
+    }
+}
+
+/// Clean-up, commits and restores at the same time never give up a file that is still needed.
+#[tokio::test(flavor = "multi_thread")]
+async fn clean_up_races_with_commits_and_restores() {
+    let db = database().await;
+    let a = project(&db, "a").await;
+    let p = a.project_id.unwrap();
+    let d = db.create_dataset(&a, "t", "").await.unwrap().id;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    let busy = move || std::time::Instant::now() < until;
+    let purge = async {
+        let mut n = 0;
+        while busy() {
+            n += db.purge_versions(Duration::ZERO).await.unwrap();
+        }
+        n
+    };
+    let restore = async {
+        let mut n = 0;
+        while busy() {
+            let newest = db.versions(p, d).await.unwrap().first().map_or(1, |v| v.version);
+            for v in (newest - 2).max(1)..=newest {
+                n += u32::from(db.restore_version(p, d, v).await.is_ok());
+            }
+        }
+        n
+    };
+    let commit = async {
+        let mut n = 0;
+        while busy() {
+            n += 1;
+            let key = format!("k/{n}");
+            db.plan_objects(std::slice::from_ref(&key), Duration::hours(1)).await.unwrap();
+            let u = Upload {
+                id: new_id(),
+                filename: key.clone(),
+                format: "parquet".into(),
+                object_key: key.clone(),
+                size_bytes: 1,
+                etag: None,
+                created_at: OffsetDateTime::now_utc(),
+            };
+            db.record_upload(p, d, &u).await.unwrap();
+            let v = db.begin_version(&a, d, n % 5 != 0).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+            let new = VersionFile {
+                object_key: key.clone(),
+                filename: key,
+                size_bytes: 1,
+                etag: None,
+                row_count: 1,
+                row_groups: 1,
+            };
+            let files = v.kept.iter().cloned().chain([new]).collect();
+            let done = FinishedVersion { schema: vec![], files, warnings: vec![], discard: vec![], converted: vec![] };
+            db.finish_version(p, v.id, &done).await.unwrap();
+        }
+        n
+    };
+    let check = async {
+        while busy() {
+            let mut tx = db.begin(Scope::System).await.unwrap();
+            let lost: i64 = sqlx::query_scalar(
+                "SELECT (SELECT count(*) FROM dataset_files f JOIN object_deletions o USING (object_key))
+                      + (SELECT count(*) FROM dataset_versions v WHERE state = 'READY' AND purged_at IS NULL
+                           AND NOT EXISTS (SELECT 1 FROM dataset_files f WHERE f.version_id = v.id))
+                      + (SELECT count(*) FROM datasets d JOIN dataset_versions v
+                           ON v.dataset_id = d.id AND v.version = d.current_version WHERE v.replaced_at IS NOT NULL)",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            assert_eq!(lost, 0);
+        }
+    };
+    let (purged, restored, committed, ()) = tokio::join!(purge, restore, commit, check);
+    println!("purged {purged}, restored {restored}, committed {committed}");
+    assert!(purged > 20 && restored > 5 && committed > 20, "{purged} {restored} {committed}");
+}
+
+#[tokio::test]
 async fn grants_decide_what_a_key_sees() {
     let db = database().await;
     let a = project(&db, "a").await;

@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO dataset_files (version_id, ordinal, project_id, object_key, filename, size_bytes, etag,\n               row_count, row_groups)\n             SELECT $1, f.n - 1, $2, f.key, f.name, f.size, f.etag, f.rows, f.groups\n             FROM unnest($3::text[], $4::text[], $5::bigint[], $6::text[], $7::bigint[], $8::bigint[])\n               WITH ORDINALITY AS f (key, name, size, etag, rows, groups, n)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "TextArray",
+        "TextArray",
+        "Int8Array",
+        "TextArray",
+        "Int8Array",
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "04817fd0f74e13c170cf7ae52fb70da0ba182bd7acd8c659783ef24443d3d413"
+}

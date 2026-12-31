@@ -325,6 +325,7 @@ fn routes_v1() -> (Router<App>, utoipa::openapi::OpenApi) {
         .routes(routes!(datasets::delete_file))
         .routes(routes!(datasets::commit, datasets::versions))
         .routes(routes!(datasets::version))
+        .routes(routes!(datasets::restore))
         .routes(routes!(datasets::grants, datasets::put_grant))
         .routes(routes!(datasets::delete_grant))
         .routes(routes!(admin::create_key, admin::list_keys))

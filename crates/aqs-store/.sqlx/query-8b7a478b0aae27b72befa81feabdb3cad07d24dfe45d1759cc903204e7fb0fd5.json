@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE dataset_versions SET replaced_at = CASE WHEN version = $2 THEN NULL ELSE now() END\n         WHERE dataset_id = $1 AND state = 'READY' AND purged_at IS NULL\n           AND (version = $2) = (replaced_at IS NOT NULL)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8b7a478b0aae27b72befa81feabdb3cad07d24dfe45d1759cc903204e7fb0fd5"
+}

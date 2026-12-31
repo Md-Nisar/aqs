@@ -39,7 +39,7 @@ subprocess.run([ROOT / "deploy/make-env.sh", env_file], check=True)
 with env_file.open("a") as f:
     f.write(f"AQS_BIND=127.0.0.1:{args.port}\nWORKERS={args.workers}\nWORKER_MEMORY_MB=768\nWORKER_CPUS=1\nWORKER_SPILL_MB=500\n")
 override.write_text(json.dumps({"services": {"server": {"environment": {
-    "AQS_RESULTS__TTL_SECS": "300", "AQS_RETENTION__SQL_TEXT_SECS": "300", "AQS_RETENTION__DATASET_GRACE_SECS": "120",
+    "AQS_RESULTS__TTL_SECS": "300", "AQS_RETENTION__SQL_TEXT_SECS": "300", "AQS_RETENTION__DATASET_GRACE_SECS": "120", "AQS_RETENTION__REPLACED_VERSIONS_SECS": "120",
     "AQS_RETENTION__SWEEP_EVERY_SECS": "10", "AQS_LOG": "warn"}}}}))
 COMPOSE = ["docker", "compose", "-p", "aqs-soak", "--env-file", str(env_file), "-f", str(ROOT / "compose.yaml"), "-f", str(override)]
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -119,7 +119,6 @@ class Client(threading.Thread):
         """A new version. If the outcome of a commit is unknown, either version may be read."""
         g = self.generation + 1
         if g % 10 == 0:
-            # Replaced versions are kept until their dataset is deleted.
             expect(api(self.key, "DELETE", "/v1/datasets/t")[0] in (204, 404), "delete")
             expect(api(self.key, "POST", "/v1/datasets", {"name": "t"})[0] == 201, "dataset")
         body = "id,g,text\n" + "".join(f"{i},{g},text {i * g % 1000}\n" for i in range(ROWS))
@@ -200,6 +199,26 @@ class Client(threading.Thread):
         expect(api(self.key, "DELETE", f"/v1/datasets/{name}/files/x.parquet")[0] in (204, 404), name)
         expect(api(self.key, "DELETE", f"/v1/datasets/{name}")[0] == 204, name)
 
+    def versions(self):
+        """A dataset that grows, goes back to its first version and grows again."""
+        self.uploads += 1
+        name = f"v{self.n}_{self.uploads}"
+        expect(api(self.key, "POST", "/v1/datasets", {"name": name})[0] == 201, name)
+        rows = {}
+        for version, base, count in ((1, 0, 10), (2, 1, 100), (0, 1, 0), (3, 1, 1000)):
+            if version == 0:
+                status, v = api(self.key, "POST", f"/v1/datasets/{name}/versions/1/restore", {})
+                expect(status == 200 and v["version"] == 1, v)
+                version = 1
+            else:
+                body = "id\n" + "1\n" * count
+                expect(api(self.key, "PUT", f"/v1/datasets/{name}/files/{version}.csv", raw=body.encode())[0] == 201, name)
+                self.commit(name, "append")
+                rows[version] = rows.get(base, 0) + count
+            found = self.rows(f"SELECT count(*)::INTEGER FROM {name}")
+            expect(found == [[rows[version]]], (name, version, found, rows), WrongAnswer)
+        expect(api(self.key, "DELETE", f"/v1/datasets/{name}")[0] == 204, name)
+
     def keys(self):
         status, v = api(self.key, "POST", "/v1/keys", {"name": "k", "role": "reader"})
         expect(status == 201, v)
@@ -213,7 +232,7 @@ class Client(threading.Thread):
             self.work([(self.long, 1)])
             return [t.join() for t in more]
         self.work([(self.point, 30), (self.aggregate, 30), (self.burst, 10), (self.pages, 8), (self.refused, 6), (self.cancel, 5), (self.load, 3),
-                   (self.datasets, 3), (self.keys, 3), (self.spill, 2), (self.out_of_memory, 1)])
+                   (self.datasets, 3), (self.versions, 3), (self.keys, 3), (self.spill, 2), (self.out_of_memory, 1)])
 
     def work(self, mix):
         while not stop.is_set():
