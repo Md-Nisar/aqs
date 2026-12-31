@@ -114,6 +114,26 @@ def run():
     assert q["state"] == "SUCCEEDED", q
     assert query(a, count)["page"]["rows"][0][0] == 50000
 
+    step("out of memory, the kernel prefers the engine to its guard")
+    guards = {w: json.loads(docker("inspect", w).stdout)[0]["State"]["Pid"] for w in workers}
+    def scores():
+        for w, guard in guards.items():
+            for pid in docker("top", w, "-o", "pid").stdout.split()[1:]:
+                try:
+                    yield int(pid) == guard, int(pathlib.Path(f"/proc/{pid}/oom_score_adj").read_text())
+                except OSError:  # it has just ended
+                    pass
+    for i in range(30):  # projects in turn, so that workers keep starting engines
+        q = query((a, b)[i % 2], "SELECT max(length(repeat(range::VARCHAR, 900000000))) FROM range(3)" if i % 3 else "SELECT 1")
+        assert q["state"] == "SUCCEEDED" or q["error"]["code"] == "QUERY_OUT_OF_MEMORY", q
+        for _ in range(20):  # an engine that has just started may not have set it yet
+            seen = list(scores())
+            if all(score == (0 if guard else 1000) for guard, score in seen):
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError(seen)
+
     step("the server is killed and comes back")
     running = query(b, "SELECT count(*) FROM range(100000000) a, range(100000) b WHERE a.range * b.range = 7", wait=0)["id"]
     docker("kill", dc("ps", "-q", "server").strip())

@@ -79,10 +79,6 @@ async fn generation(cfg: &WorkerConfig) -> anyhow::Result<bool> {
         .kill_on_drop(true)
         .spawn()
         .context("start the engine process")?;
-    if let Some(pid) = child.id() {
-        // If memory runs out, the kernel should pick the engine and not the guard.
-        let _ = fs::write(format!("/proc/{pid}/oom_score_adj"), "1000");
-    }
 
     let (status, ordered) = tokio::select! {
         status = child.wait() => (status?, false),

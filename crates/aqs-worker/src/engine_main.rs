@@ -86,6 +86,9 @@ struct Progress {
 }
 
 pub fn run(cfg: WorkerConfig) -> anyhow::Result<()> {
+    // If memory runs out, the kernel has to pick this process and not the guard. The guard
+    // cannot set this: it is too late as soon as the process has confined itself.
+    std::fs::write("/proc/self/oom_score_adj", "1000").context("cannot offer the engine to the OOM killer")?;
     if let Err(e) = sandbox::confine(&cfg) {
         if cfg.require_sandbox {
             return Err(e.context("cannot confine the engine process"));
