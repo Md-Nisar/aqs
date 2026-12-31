@@ -22,12 +22,16 @@ use tokio::{
 };
 use uuid::Uuid;
 
+/// The guard alone uses a few megabytes. More than this belongs to an engine that has ended.
+const LEFTOVER_MEMORY: u64 = 64 << 20;
+
 pub async fn run(cfg: WorkerConfig) -> anyhow::Result<()> {
     nix::sys::prctl::set_dumpable(false)?;
     fs::create_dir_all(&cfg.spill_dir).context("spill directory")?;
     let mut waiting = false;
     loop {
         clean_spill(&cfg.spill_dir)?;
+        memory_released().await;
         let started = Instant::now();
         let ordered = match generation(&cfg).await {
             Ok(ordered) => {
@@ -111,6 +115,27 @@ fn clean_spill(dir: &Path) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Waits until the kernel has taken back the memory of the last engine. A monitoring program that
+/// reads the memory maps of a process keeps its memory for as long as it reads, even if the process
+/// was killed. A new engine would find the container full, and the kernel would kill the guard.
+async fn memory_released() {
+    let started = Instant::now();
+    while let Some(bytes) = anonymous_memory().filter(|b| *b > LEFTOVER_MEMORY) {
+        if started.elapsed() > Duration::from_secs(10) {
+            tracing::warn!(bytes, "the memory of the last engine is still in use, starting the next one anyway");
+            return;
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Memory of this container that the kernel cannot reclaim, from cgroup v2 or v1.
+fn anonymous_memory() -> Option<u64> {
+    [("/sys/fs/cgroup/memory.stat", "anon "), ("/sys/fs/cgroup/memory/memory.stat", "rss ")]
+        .iter()
+        .find_map(|(p, key)| fs::read_to_string(p).ok()?.lines().find_map(|l| l.strip_prefix(key))?.trim().parse().ok())
 }
 
 /// Kernel OOM kills in this container, from cgroup v2 or v1.

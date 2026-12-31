@@ -410,6 +410,11 @@ try:
             e = json.loads(line)
             errors[e["message"]] += 1
     print("\nErrors in the logs:", dict(errors) or "none")
+    restarts = {c["Name"]: n for c in json.loads("[" + ",".join(dc("ps", "--format", "json").splitlines()) + "]")
+                if (n := int(sh("docker", "inspect", c["ID"], "--format", "{{.RestartCount}}")))}
+    print("Containers that restarted:", restarts or "none")
+    if restarts and not args.chaos_minutes:
+        problems.append(f"containers restarted: {restarts}")
     if errors and not args.chaos_minutes:
         problems.append(f"errors in the logs: {dict(errors)}")
 except BaseException:
