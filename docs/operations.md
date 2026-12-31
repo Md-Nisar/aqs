@@ -197,6 +197,12 @@ One host means planned downtime and no failover. Say so in the service agreement
 
 **Dropping old `queries` partitions:** nothing does this automatically. `query_results` refers to `queries` and is not partitioned, so PostgreSQL refuses a plain `DROP TABLE`. As the owner role, in this order: delete the `query_results` rows of that month, `ALTER TABLE queries DETACH PARTITION queries_YYYYMM`, then `DROP TABLE queries_YYYYMM`.
 
+## Long tests on GitHub
+
+**Actions → long-tests → Run workflow** starts the soak, large-data or load test, or all three at the same time on separate machines. The tables appear on the page of the run; logs and samples are attached to it for 30 days.
+
+GitHub stops a job after 6 hours, so a soak takes 5 at most. Its machines are shared and vary in speed: wrong answers, growing memory and forgotten files show there, but take speed from a machine of your own. A push does not cancel these runs.
+
 ## Measured baseline
 
 `scripts/load_test.py` against the Compose deployment on one 4-core, 15 GB machine: 4 workers with 1 CPU and 2 GB each, 2 projects, 500,000 rows per project, a mix of point lookups, aggregations and top-100 sorts. The load generator ran on the same machine. No query failed.

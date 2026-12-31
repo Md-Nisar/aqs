@@ -4,9 +4,10 @@ one is done. Only the standard library.
 
   scripts/load_test.py --url http://127.0.0.1:8080 --org-key "$ORG_KEY" --clients 4 --seconds 20
 
-Creates new projects, each with a generated data set. Prints one line per setting.
+Creates new projects, each with a generated data set. Prints one line per setting,
+and exits with 1 if a query failed.
 """
-import argparse, collections, json, random, statistics, threading, time, urllib.error, urllib.request
+import argparse, collections, json, random, statistics, sys, threading, time, urllib.error, urllib.request
 
 p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 p.add_argument("--url", default="http://127.0.0.1:8080")
@@ -73,10 +74,11 @@ def measure(keys, clients):
     q = statistics.quantiles(good, n=100) if len(good) > 1 else [0] * 99
     bad = collections.Counter(r[2] for r in results if not r[1])
     print(f"| {len(threads)} | {len(good) / took:.1f} | {q[49]:.0f} | {q[94]:.0f} | {q[98]:.0f} | {100 * sum(bad.values()) / len(results):.1f}% {dict(bad) or ''} |", flush=True)
+    return sum(bad.values())
 
 
 keys = [project(n) for n in range(args.projects)]
 print(f"{args.projects} projects, {args.max_running} running each, {args.rows} rows each\n")
 print("| Clients | Queries/s | p50 ms | p95 ms | p99 ms | Errors |\n| --- | --- | --- | --- | --- | --- |")
-for n in map(int, args.clients.split(",")):
-    measure(keys, n)
+failed = sum(measure(keys, n) for n in map(int, args.clients.split(",")))
+sys.exit(1 if failed else 0)
