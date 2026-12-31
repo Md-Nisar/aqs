@@ -151,6 +151,15 @@ Rolling back needs the previous image, and the backup if the schema changed. Ser
 
 **DuckDB upgrades** need a review, at least once a year (2.0 support ends in October 2027). Change the version in `Cargo.toml` and the hashes in `Dockerfile` and `scripts/dev-deps.sh`. `functions.rs` then lists every new function; add each to the allowed or the denied file.
 
+### Vulnerable images
+
+`scripts/scan_images.sh` looks for known vulnerabilities in `aqs:local` and in every image that the Compose files use. CI runs it every night, because new ones appear without a commit. It fails for critical ones that have a fix, and in our own image for high ones too. The others are listed in the log.
+
+GitHub mails a failed nightly run to whoever last changed the schedule in `ci.yml`. Then:
+
+1. Pull the tag again and put the new digest into the Compose file or the `Dockerfile`.
+2. If there is no newer image and the flaw does not matter here, add it to `.trivyignore.yaml` with a reason and an end date.
+
 ## Incidents
 
 | Symptom | Do |

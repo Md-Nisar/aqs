@@ -1,0 +1,6 @@
+# Known findings that do not matter here. Each needs a reason and an end date.
+vulnerabilities:
+  - id: CVE-2025-68121
+    paths: [usr/local/bin/gosu]
+    expired_at: 2027-06-30
+    statement: In Go's TLS code. The PostgreSQL image uses gosu only to drop root; it opens no connections.

@@ -82,6 +82,9 @@ jobs:
       - run: python3 scripts/deployment_test.py
       - run: python3 scripts/aws_test.py --local
       - run: python3 scripts/https_test.py
+      # Not on every commit: a new finding is no reason to hold back an unrelated change.
+      - if: ${{ !cancelled() && github.event_name != 'push' }}
+        run: scripts/scan_images.sh
 
   # Another random run every night. To repeat one: FUZZ_SEED=<seed from the log>.
   fuzz:

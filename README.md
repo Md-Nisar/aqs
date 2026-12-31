@@ -97,6 +97,7 @@ scripts/coverage.sh     # the same tests, with a coverage report
 | The server against a hostile worker | `crates/aqs-cli/tests/hostile_worker.rs` |
 | Memory limits, networks, privileges, backup in containers | `scripts/deployment_test.py` |
 | HTTPS, certificates, limits per address | `scripts/https_test.py` |
+| Known vulnerabilities in all images; nightly | `scripts/scan_images.sh` |
 | Random SQL, damaged files and messages; nightly with a new seed | `scripts/fuzz.sh` |
 | Hours of mixed load, with or without injected failures | `scripts/soak_test.py` |
 | Load | `scripts/load_test.py` |

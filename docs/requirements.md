@@ -54,6 +54,7 @@ Paths are under `crates/`. Suites in `aqs-cli/tests` drive the real binary again
 | Worker, database and storage failures | Done | `aqs-cli/tests/faults.rs` |
 | Hardened containers, network rules, no Docker socket | Done | Deployment test |
 | HTTPS with limits per address | Done | `scripts/https_test.py` |
+| Known vulnerabilities in images | Done | `scripts/scan_images.sh`, nightly in CI |
 | Metrics, structured logs, basic alerts | Done | `deploy/alerts.yml`, checked with `promtool` |
 | Daily backup, restore tested once | Done | Deployment test; you schedule `deploy/backup.sh` |
 | OpenAPI and examples | Done | `aqs-server/tests/openapi.rs`, README |
