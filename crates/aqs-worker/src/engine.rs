@@ -17,6 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const VIEW_THREADS: usize = 8;
+
 pub struct Engine {
     conn: Connection,
     datasets: BTreeSet<String>,
@@ -103,18 +105,26 @@ impl From<AqsError> for RunError {
     }
 }
 
-impl Engine {
-    /// Opens an instance, creates the dataset views and locks the configuration.
-    ///
-    /// The order matters. Persistent secrets can only be disabled before the secret
-    /// manager is first used, views read their files' metadata so they must come before
-    /// external access goes away, and nothing can change after the lock.
-    pub fn bind(cfg: &WorkerConfig, datasets: &[DatasetView], extra_files: &[String]) -> Result<Self, AqsError> {
+/// An instance that belongs to nobody yet. Opening one takes a while, so workers do it before
+/// they report that they are ready.
+pub struct Prepared {
+    conn: Connection,
+    spill_dir: PathBuf,
+}
+
+impl Prepared {
+    pub fn open(cfg: &WorkerConfig) -> Result<Self, AqsError> {
         let open = || -> duckdb::Result<Connection> {
-            let conn = Connection::open_in_memory()?;
+            let mut flags = duckdb::Config::default();
+            if cfg.httpfs_extension.is_some() {
+                // Checking the signature takes longer than everything else here, for every
+                // project that a worker serves. The build of the image checks the hash of the
+                // file, and it is as read-only as this program.
+                flags = flags.allow_unsigned_extensions()?;
+            }
+            let conn = Connection::open_in_memory_with_flags(flags)?;
             conn.execute_batch(&format!(
                 "SET allow_persistent_secrets = false;
-                 SET allow_unsigned_extensions = false;
                  SET autoinstall_known_extensions = false;
                  SET autoload_known_extensions = false;
                  SET allow_community_extensions = false;
@@ -141,18 +151,25 @@ impl Engine {
                     conn.execute_batch(&format!("SET http_proxy = {};", quote_str(proxy)))?;
                 }
             }
+            conn.execute_batch("SET allow_unsigned_extensions = false")?;
             Ok(conn)
         };
         let conn = open().map_err(|e| AqsError::new(ErrorCode::Internal, redact_urls(&e.to_string())))?;
+        Ok(Self { conn, spill_dir: cfg.spill_dir.clone() })
+    }
 
-        for d in datasets {
-            conn.execute_batch(&format!(
-                "CREATE VIEW main.{} AS SELECT * FROM read_parquet({})",
-                quote_ident(&d.name),
-                file_list(&d.files)
-            ))
-            .map_err(|e| map_error(&e))?;
-        }
+    pub fn version(&self) -> duckdb::Result<String> {
+        self.conn.version()
+    }
+
+    /// Creates the dataset views and locks the configuration.
+    ///
+    /// The order matters. Persistent secrets can only be disabled before the secret
+    /// manager is first used, views read their files' metadata so they must come before
+    /// external access goes away, and nothing can change after the lock.
+    pub fn bind(self, datasets: &[DatasetView], extra_files: &[String]) -> Result<Engine, AqsError> {
+        let Self { conn, spill_dir } = self;
+        create_views(&conn, datasets)?;
 
         let allowed: Vec<String> =
             datasets.iter().flat_map(|d| d.files.iter().cloned()).chain(extra_files.iter().cloned()).collect();
@@ -165,7 +182,40 @@ impl Engine {
         ))
         .map_err(|e| AqsError::new(ErrorCode::Internal, redact_urls(&e.to_string())))?;
 
-        Ok(Self { conn, datasets: datasets.iter().map(|d| d.name.clone()).collect(), spill_dir: cfg.spill_dir.clone() })
+        Ok(Engine { conn, datasets: datasets.iter().map(|d| d.name.clone()).collect(), spill_dir })
+    }
+}
+
+/// Each view waits for a few answers from the store, so several are created at once.
+fn create_views(conn: &Connection, datasets: &[DatasetView]) -> Result<(), AqsError> {
+    let create = |conn: &Connection, datasets: &[DatasetView]| {
+        datasets.iter().try_for_each(|d| {
+            conn.execute_batch(&format!(
+                "CREATE VIEW main.{} AS SELECT * FROM read_parquet({})",
+                quote_ident(&d.name),
+                file_list(&d.files)
+            ))
+            .map_err(|e| map_error(&e))
+        })
+    };
+    let share = datasets.len().div_ceil(VIEW_THREADS).max(1);
+    let mut shares = datasets.chunks(share);
+    let first = shares.next().unwrap_or_default();
+    let others =
+        shares.map(|s| Ok((conn.try_clone()?, s))).collect::<duckdb::Result<Vec<_>>>().map_err(|e| map_error(&e))?;
+    std::thread::scope(|scope| {
+        let others: Vec<_> = others.into_iter().map(|(conn, s)| scope.spawn(move || create(&conn, s))).collect();
+        let mut result = create(conn, first);
+        for t in others {
+            result = result.and(t.join().unwrap_or_else(|_| Err(AqsError::internal())));
+        }
+        result
+    })
+}
+
+impl Engine {
+    pub fn bind(cfg: &WorkerConfig, datasets: &[DatasetView], extra_files: &[String]) -> Result<Self, AqsError> {
+        Prepared::open(cfg).and_then(|p| p.bind(datasets, extra_files))
     }
 
     pub fn interrupt_handle(&self) -> Arc<InterruptHandle> {

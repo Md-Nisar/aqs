@@ -52,6 +52,7 @@ impl Link {
                         return;
                     }
                     let Ok(mut b) = TcpStream::connect(target).await else { return };
+                    let _ = (a.set_nodelay(true), b.set_nodelay(true));
                     let cut = async {
                         while state.load(Ordering::SeqCst) {
                             tokio::time::sleep(Duration::from_millis(20)).await;

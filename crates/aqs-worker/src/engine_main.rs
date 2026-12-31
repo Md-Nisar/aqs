@@ -3,7 +3,7 @@
 
 use crate::{
     WorkerConfig,
-    engine::{Engine, RunError, Sink},
+    engine::{Engine, Prepared, RunError, Sink},
     sandbox,
 };
 use anyhow::{Context, bail};
@@ -95,13 +95,13 @@ pub fn run(cfg: WorkerConfig) -> anyhow::Result<()> {
 
     let mut socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     let mut reader = socket.try_clone()?;
-    let version = duckdb::Connection::open_in_memory()?.version()?;
-    write_control(&mut socket, &FromEngine::Ready { engine_version: version })?;
+    let prepared = Prepared::open(&cfg)?;
+    write_control(&mut socket, &FromEngine::Ready { engine_version: prepared.version()? })?;
 
     let Frame::Control(ToEngine::Bind { datasets, extra_files }) = read_frame(&mut reader)? else {
         bail!("expected a bind");
     };
-    let engine = match Engine::bind(&cfg, &datasets, &extra_files) {
+    let engine = match prepared.bind(&datasets, &extra_files) {
         Ok(e) => e,
         Err(e) => {
             write_control(&mut socket, &FromEngine::BindFailed { code: e.code, message: redact_urls(&e.message) })?;

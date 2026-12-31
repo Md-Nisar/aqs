@@ -230,7 +230,7 @@ Measured by recording every change of a worker in 3-minute runs of that load. Ea
 | 6 workers on the same 4 cores | 0.97 s |
 | No bursts | 1.56 s |
 
-Replacing a worker takes about 0.3 s, of which 0.2 s are for opening the datasets.
+Giving a worker to another project takes about 0.1 s, measured with the shipped containers on one machine with 4 cores: 85 ms with one small dataset and 115 ms with ten. Before the engine was prepared ahead and datasets were opened in parallel, it was 361 and 427 ms. The table above is from before that change; a 3-minute comparison with the same mix afterwards had a median wait of 0.27 s instead of 0.5 s.
 
 In those runs, and in the first six hours above, projects took turns by the number of queries, so the project with long queries got 54% of all worker time. Now they share the time itself. A project can fall behind by 3 s of work at most (`MAX_DEBT` in `fair.rs`), because the time in the queue counts towards the time limit of a query. The same load for 3 minutes, on the same day:
 

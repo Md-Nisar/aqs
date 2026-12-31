@@ -90,6 +90,7 @@ The rule was to build only what no maintained component does.
 | Short-lived credentials for a prefix | Presigned URLs for single objects | The fallback the review itself names. Works with every S3 store and is narrower than a prefix |
 | Docker restarts a worker after each use | The guard replaces the engine process in place | Measured: Docker delays repeated restarts from 0.3 s to 13 s after eight kills. In place it takes well under a second. Same container, new process, empty spill directory |
 | `httpfs` linked into the binary | The signed extension file in the image | Not available as a static build through the crate |
+| DuckDB checks the extension's signature at every start | Its hash is checked once, when the image is built | The check took longer than anything else in giving a worker to another project. The file is as protected as the program itself: owned by root, in a read-only image. Unsigned extensions are switched off again before the engine learns of any project, and the isolation suite tests that |
 | OpenTelemetry in the technology list | Prometheus and structured logs only | The review puts full tracing in the production increment |
 | A refresh creates version 2 | Upload, then commit; `append` or `replace` | Same immutable file lists, but the customer decides when a version is complete |
 | `QUEUED` leads to three states | Also `FAILED` | A queued query can fail before a worker accepts it, for example when storage is down |

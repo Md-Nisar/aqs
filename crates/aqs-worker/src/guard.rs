@@ -29,15 +29,22 @@ pub async fn run(cfg: WorkerConfig) -> anyhow::Result<()> {
     loop {
         clean_spill(&cfg.spill_dir)?;
         let started = Instant::now();
-        match generation(&cfg).await {
-            Ok(()) => waiting = false,
-            Err(e) if !waiting => {
-                tracing::warn!(error = %format!("{e:#}"), "cannot start an engine, retrying");
-                waiting = true;
+        let ordered = match generation(&cfg).await {
+            Ok(ordered) => {
+                waiting = false;
+                ordered
             }
-            Err(_) => {}
-        }
-        if started.elapsed() < Duration::from_millis(200) {
+            Err(e) => {
+                if !waiting {
+                    tracing::warn!(error = %format!("{e:#}"), "cannot start an engine, retrying");
+                }
+                waiting = true;
+                false
+            }
+        };
+        // Engines that keep failing must not keep a CPU busy. An order to start a new one
+        // means that a project is waiting for it.
+        if !ordered && started.elapsed() < Duration::from_millis(200) {
             sleep(Duration::from_millis(200)).await;
         }
     }
@@ -49,7 +56,8 @@ async fn connect(cfg: &WorkerConfig, worker_id: Uuid, channel: Channel) -> anyho
     Ok(s)
 }
 
-async fn generation(cfg: &WorkerConfig) -> anyhow::Result<()> {
+/// Returns whether the server ordered the end.
+async fn generation(cfg: &WorkerConfig) -> anyhow::Result<bool> {
     let worker_id = Uuid::new_v4();
     let mut control = connect(cfg, worker_id, Channel::Guard).await?;
     let data = connect(cfg, worker_id, Channel::Engine).await?.into_std()?;
@@ -76,12 +84,12 @@ async fn generation(cfg: &WorkerConfig) -> anyhow::Result<()> {
         let _ = fs::write(format!("/proc/{pid}/oom_score_adj"), "1000");
     }
 
-    let status = tokio::select! {
-        status = child.wait() => status?,
+    let (status, ordered) = tokio::select! {
+        status = child.wait() => (status?, false),
         // A kill order, or the server is gone. Either way this generation ends.
-        _ = recv_control::<ToGuard>(&mut control) => {
+        order = recv_control::<ToGuard>(&mut control) => {
             child.start_kill().ok();
-            child.wait().await?
+            (child.wait().await?, order.is_ok())
         }
     };
     if std::process::id() == 1 {
@@ -94,7 +102,7 @@ async fn generation(cfg: &WorkerConfig) -> anyhow::Result<()> {
         exit_code: status.code(),
     };
     let _ = timeout(Duration::from_secs(1), send_control(&mut control, &exited)).await;
-    Ok(())
+    Ok(ordered)
 }
 
 /// Removes what earlier generations left. Only touches directories named by the guard: the
