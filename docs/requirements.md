@@ -53,6 +53,7 @@ Paths are under `crates/`. Suites in `aqs-cli/tests` drive the real binary again
 | Audit survives a client that disconnects | Done | `disconnecting_does_not_avoid_the_audit_log` |
 | Worker, database and storage failures | Done | `aqs-cli/tests/faults.rs` |
 | Hardened containers, network rules, no Docker socket | Done | Deployment test |
+| HTTPS with limits per address | Done | `scripts/https_test.py` |
 | Metrics, structured logs, basic alerts | Done | `deploy/alerts.yml`, checked with `promtool` |
 | Daily backup, restore tested once | Done | Deployment test; you schedule `deploy/backup.sh` |
 | OpenAPI and examples | Done | `aqs-server/tests/openapi.rs`, README |
@@ -64,6 +65,7 @@ Left out, as the review says: result cache, JSON as a source format, exports, ex
 
 - **Not for open sign-up yet.** A kernel exploit could leave the container. The review requires gVisor or microVMs and a penetration test first.
 - **One server.** Upgrades and host failures mean downtime.
+- **HTTPS is not yet run against Let's Encrypt itself,** only against its test server. That needs a public domain.
 - **Not yet run against AWS S3 itself.** The AWS setup is tested against RustFS under the AWS host name, with TLS. `scripts/aws_test.py` runs the same test with an AWS account.
 - **No soak test longer than 6 hours.** A very slow leak would not show in the [measured run](operations.md#soak-test). Random SQL, damaged files and damaged messages are tested in CI, nightly with a new seed.
 - **Each commit of a dataset checks all its files again,** so appending to a version with thousands of files gets slower.

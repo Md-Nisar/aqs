@@ -1,0 +1,44 @@
+# Puts the API behind HTTPS on ports 80 and 443. Use it on top of compose.yaml:
+#   docker compose -f compose.yaml -f compose.https.yaml up -d --build --wait
+# Needs in .env: AQS_DOMAIN. See docs/operations.md. Needs Compose 2.24.4 or later.
+
+services:
+  https:
+    image: nginx:stable-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+    command: [nginx, -c, /tmp/nginx/nginx.conf, -g, daemon off;]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, SETGID, SETUID]   # to read the key and prepare its volume, then drop root
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 128
+    environment:
+      AQS_DOMAIN: ${AQS_DOMAIN:?set it in .env}
+      ACME_DIRECTORY: ${ACME_DIRECTORY:-https://acme-v02.api.letsencrypt.org/directory}
+      ACME_CA_FILE: ${ACME_CA_FILE:-/etc/ssl/certs/ca-certificates.crt}
+      NGINX_ENVSUBST_OUTPUT_DIR: /tmp/nginx
+      NGINX_ENVSUBST_FILTER: ^(AQS_DOMAIN|ACME_)
+    # Only IPv4: Docker hides the addresses of IPv6 clients, so all would share one limit.
+    ports: ["${HTTP_BIND:-0.0.0.0:80}:80", "${HTTPS_BIND:-0.0.0.0:443}:443"]
+    volumes:
+      - ./deploy/https/nginx.conf.template:/etc/nginx/templates/nginx.conf.template:ro
+      - ./deploy/https/${TLS_CERTIFICATE:-automatic}.conf.template:/etc/nginx/templates/certificate.conf.template:ro
+      - ${TLS_DIRECTORY:-./deploy/https}:/certificates:ro
+      - acme:/var/lib/acme
+    tmpfs: [/tmp/nginx, /run, /var/cache/nginx]
+    depends_on: [server]
+    networks: [public]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  server:
+    ports: !reset null
+    environment:
+      AQS_TRUST_FORWARDED_FOR: "true"
+
+volumes:
+  acme: {}

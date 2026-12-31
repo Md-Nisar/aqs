@@ -11,7 +11,7 @@ The server reads a TOML file (`--config` or `AQS_CONFIG`), then environment vari
 | `AQS_STORAGE__ACCESS_KEY_ID`, `__SECRET_ACCESS_KEY` | instance role | Needs get, put, delete and list on the bucket |
 | `AQS_STORAGE__WORKER_ENDPOINT` | same endpoint | If workers reach the store under another name |
 | `AQS_SECRETS__MASTER_KEY` | required | 64 hex digits |
-| `AQS_LISTEN` | `0.0.0.0:8080` | The API. Put a TLS proxy in front |
+| `AQS_LISTEN` | `0.0.0.0:8080` | The API. [Put HTTPS in front](#https) |
 | `AQS_INTERNAL_LISTEN` | `127.0.0.1:9090` | `/metrics`, `/readyz`. Never expose it |
 | `AQS_TRUST_FORWARDED_FOR` | `false` | Set to `true` only behind your own proxy, so that the audit log has client addresses |
 | `AQS_RESULTS__TTL_SECS` | 86400 | Life of results |
@@ -35,12 +35,43 @@ Spill space is on the Docker data disk, up to `SPILL_MB` per worker.
 ## Deployment notes
 
 - Set `AQS_VERSION` in `.env` to a tag you build, not `local`, so that you can roll back.
-- Put a TLS proxy (Caddy, nginx, a load balancer) in front of `AQS_BIND`. It must also limit how long clients may take to send their headers, and how many connections one address may open: the server itself waits without limit, so slow clients could use up its connections. Limit repeated `401` answers there too: keys cannot be guessed, but each attempt with a new key costs a database query, and the server's own rate limit starts after the login.
+- **Never offer `AQS_BIND` to a network without HTTPS.** Use the [included proxy](#https) or your own. Your own must also limit how long clients may take to send their headers, how many connections one address may open and how many requests it may send: the server waits for headers without limit, and its own rate limit starts after the login. Set `AQS_TRUST_FORWARDED_FOR=true` only behind a proxy that overwrites `X-Forwarded-For`.
 - **Objects in AWS S3:** see [below](#aws-s3).
 - **Other object stores outside the host:** workers sit on an internal network. Adapt [`compose.aws.yaml`](../compose.aws.yaml) and [`deploy/s3-gateway.conf.template`](../deploy/s3-gateway.conf.template). A plain CONNECT proxy also works through `AQS_WORKER__HTTP_PROXY`, but it cannot tell buckets apart or refuse writes.
 - Give PostgreSQL its own host or a managed service if you can. Run `aqs migrate --service-role aqs_app` as the owner role, then point `AQS_DATABASE__URL` at the service role.
 - Images are pinned by digest. Update the digests when you want their security fixes.
 - Add bucket lifecycle rules. **Abort incomplete multipart uploads after 1 day:** after a crash, nothing else removes them. As a safety net, also expire `*/q/*` after a few days if the store can match it.
+
+## HTTPS
+
+`compose.https.yaml` puts nginx in front of the API on ports 80 and 443, and the API's own port is no longer published. It needs Docker Compose 2.24.4 or later. Add to `.env`:
+
+```sh
+AQS_DOMAIN=aqs.example.com
+COMPOSE_FILE=compose.yaml:compose.https.yaml   # with AWS: compose.yaml:compose.aws.yaml:compose.https.yaml
+```
+
+**With a certificate from Let's Encrypt, which is the default:** the domain must point to this host, and ports 80 and 443 must be reachable from the internet. By using it you accept [their terms](https://letsencrypt.org/repository/). nginx requests the certificate at the first start and renews it. Until it arrives, usually within a minute, connections fail; `docker compose logs https` says why if it does not. Keep the volume `acme`: Let's Encrypt limits how often it issues the same certificate.
+
+**With your own certificate,** for example inside a company network, also add:
+
+```sh
+TLS_CERTIFICATE=files
+TLS_DIRECTORY=/etc/aqs-tls   # contains fullchain.pem and privkey.pem
+```
+
+After replacing the files, run `docker compose exec https nginx -c /tmp/nginx/nginx.conf -s reload`. Nothing reminds you before they expire.
+
+| For each client address | Limit |
+| --- | --- |
+| Requests | 100 per second, with bursts of 200; then `429` |
+| Requests open at once | 200; then `429` |
+| Time to send the headers | 10 s |
+| Pause while sending a body | 30 s |
+
+Many users behind one company address share these limits. Change them in [`deploy/https/nginx.conf.template`](../deploy/https/nginx.conf.template). Plain HTTP gets `403` instead of a redirect, so that a client that sends its key unencrypted is noticed. The proxy listens on IPv4 only, because Docker hides the addresses of IPv6 clients. It does not protect against a distributed attack.
+
+`python3 scripts/https_test.py` tests both kinds of certificate, the second with Pebble, the test server of Let's Encrypt. CI does this.
 
 ## AWS S3
 

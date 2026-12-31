@@ -27,6 +27,8 @@ docker compose exec server /usr/local/bin/aqs bootstrap --organization acme   # 
 
 Objects go into a bundled store. To use AWS S3 instead, see [docs/operations.md](docs/operations.md#aws-s3) before the first start.
 
+The API is reachable from this host only. To offer it to others, [turn on HTTPS](docs/operations.md#https).
+
 ```sh
 export AQS=http://127.0.0.1:8080 ORG_KEY=aqs_...
 
@@ -94,6 +96,7 @@ scripts/coverage.sh     # the same tests, with a coverage report
 | Row-level security, state races | `crates/aqs-store/tests/postgres.rs`, `crates/aqs-core/src/state.rs` |
 | The server against a hostile worker | `crates/aqs-cli/tests/hostile_worker.rs` |
 | Memory limits, networks, privileges, backup in containers | `scripts/deployment_test.py` |
+| HTTPS, certificates, limits per address | `scripts/https_test.py` |
 | Random SQL, damaged files and messages; nightly with a new seed | `scripts/fuzz.sh` |
 | Hours of mixed load, with or without injected failures | `scripts/soak_test.py` |
 | Load | `scripts/load_test.py` |
