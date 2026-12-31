@@ -164,9 +164,21 @@ Past one client per worker, more clients only wait longer. The data is small and
 
 `scripts/soak_test.py` runs the Compose deployment under mixed load for hours, checks every answer, looks for stored objects that the database has forgotten, and compares memory, open files and storage between the second and the last quarter of the run. `--chaos-minutes` also kills, freezes and restarts services.
 
-Six hours without injected failures, on 30 December 2026: 5 projects with a mix of work, one more that always has four long queries running or waiting, 3 workers of 768 MB, 4 cores. All 61,015 steps were right, the logs had no errors, no query was stuck, no deletion was late, and the database knew all 126 stored objects at the end. The projects with mixed work waited equally long for a worker: 1.5 s at the median, 4.4 to 4.8 s at the 95th percentile, 13.2 s at most.
+Six hours without injected failures, twice on 30 December 2026: 5 projects with a mix of work, one more that always has four long queries running or waiting, 3 workers of 768 MB, 4 cores. The second run has two changes: projects share the time of the workers (see below), and Compose sets `MALLOC_ARENA_MAX=2` for the server.
 
-The run still counted as failed, because server memory grew from 727 to 975 MB. This was not a leak: of 958 MB, 285 MB were in use, 256 MB of them by the cache of results (`AQS_RESULTS__CACHE_BYTES`). The rest was freed memory that glibc kept in 13 heaps. Compose now sets `MALLOC_ARENA_MAX=2` for the server; set it in other deployments too. In 8-minute runs of the same load this lowered memory from 649 to 435 MB, without a measurable effect on waiting times. The six hours have not been repeated with it.
+| | Before | After |
+| --- | --- | --- |
+| Steps, all of them right | 61,015 | 102,040 |
+| Queries | 120,502 | 207,900 |
+| Server memory, second and last quarter | 727 and 975 MB | 479 and 483 MB |
+| Wait of the mixed projects, median | 1.5 s | 0.7 s |
+| 95th percentile | 4.4 to 4.8 s | 2.9 to 3.1 s |
+| Longest | 13.2 s | 11.3 s |
+| Wait of the long queries, median | 9.1 s | 25.2 s |
+| Longest | 14.9 s | 46.0 s |
+| Long queries finished | 5,486 | 2,740 |
+
+In both, the logs had no errors, no query was stuck and no deletion was late. The first run counted as failed because server memory grew. This was not a leak: of 958 MB, 285 MB were in use, 256 MB of them by the cache of results (`AQS_RESULTS__CACHE_BYTES`). The rest was freed memory that glibc kept in 13 heaps. Set `MALLOC_ARENA_MAX=2` in other deployments too.
 
 ### Where queries wait
 
@@ -188,7 +200,7 @@ Measured by recording every change of a worker in 3-minute runs of that load. Ea
 
 Replacing a worker takes about 0.3 s, of which 0.2 s are for opening the datasets.
 
-In those runs, and in the six hours above, projects took turns by the number of queries, so the project with long queries got 54% of all worker time. Now they share the time itself. A project can fall behind by 3 s of work at most (`MAX_DEBT` in `fair.rs`), because the time in the queue counts towards the time limit of a query. The same load for 3 minutes, on the same day:
+In those runs, and in the first six hours above, projects took turns by the number of queries, so the project with long queries got 54% of all worker time. Now they share the time itself. A project can fall behind by 3 s of work at most (`MAX_DEBT` in `fair.rs`), because the time in the queue counts towards the time limit of a query. The same load for 3 minutes, on the same day:
 
 | | Median wait, mixed projects | Median wait, long queries | Longest wait |
 | --- | --- | --- | --- |
