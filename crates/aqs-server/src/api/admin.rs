@@ -1,10 +1,14 @@
-use super::{AfterId, ApiResult, Body, Caller, ErrorBody, Params, Path, audited, first_page, list_limit, sized_json};
+use super::{
+    AfterId, ApiResult, Body, Caller, ErrorBody, Params, Path, audited, first_page, gated, list_limit, read_list,
+    sized_json,
+};
 use crate::{
-    app::{App, WHOLE, next_month},
+    app::{App, next_month},
     secrets::new_key,
 };
 use aqs_core::{AqsError, ProjectLimits, Role};
 use aqs_store::{
+    Db,
     identity::{ApiKey, NewSecret, Project},
     quotas::Stored,
     records::{AuditRow, UsageDay},
@@ -136,7 +140,10 @@ pub async fn create_key(
 pub async fn list_keys(State(app): State<App>, caller: Caller, Params(p): Params<AfterId>) -> ApiResult<Response> {
     caller.require(&[Role::Admin])?;
     let limit = list_limit(p.limit);
-    let (keys, next) = first_page(app.db.list_keys(caller.project()?, p.after, limit + 1).await?, limit, |k| k.id);
+    let project = caller.project()?;
+    let read = move |db: Db| async move { db.list_keys(project, p.after, limit + 1).await };
+    let (all, _place) = read_list(&app, &caller, read).await?;
+    let (keys, next) = first_page(all, limit, |k| k.id);
     sized_json(&app, &caller, StatusCode::OK, &KeyList { keys, next }).await
 }
 
@@ -204,13 +211,13 @@ pub struct QuotaView {
 
 async fn quota_view(app: &App, project: Uuid) -> Result<QuotaView, AqsError> {
     let limits = app.limits(project).await?;
-    let _place = app.reports.enter(project, WHOLE).await?;
-    let stored = app.db.stored(project).await?;
+    let read = move |db: Db| async move { Ok((db.stored(project).await?, db.compute_this_month(project).await?)) };
+    let ((stored, compute_ms), _) = gated(app, &app.reports, project, read).await?;
     Ok(QuotaView {
         stored_bytes: stored,
         stored_bytes_total: stored.total(),
         max_stored_bytes: limits.max_stored_bytes,
-        compute_ms_this_month: app.db.compute_this_month(project).await?,
+        compute_ms_this_month: compute_ms,
         max_compute_ms_per_month: limits.max_compute_ms_per_month,
         compute_resets_at: next_month(OffsetDateTime::now_utc()),
     })
@@ -255,8 +262,9 @@ pub async fn usage(
 ) -> ApiResult<Json<UsageList>> {
     caller.require(&[Role::Admin])?;
     let (project, days) = (caller.project()?, p.days.unwrap_or(30).clamp(1, 366));
-    let _place = app.reports.enter(project, WHOLE).await?;
-    Ok(Json(UsageList { days: app.db.usage_by_day(project, days).await? }))
+    let read = move |db: Db| async move { db.usage_by_day(project, days).await };
+    let (days, _) = gated(&app, &app.reports, project, read).await?;
+    Ok(Json(UsageList { days }))
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -275,10 +283,14 @@ pub struct AuditParams {
 pub async fn audit_logs(State(app): State<App>, caller: Caller, Params(p): Params<AuditParams>) -> ApiResult<Response> {
     caller.require(&[Role::Admin, Role::OrgAdmin])?;
     let limit = p.limit.unwrap_or(100).clamp(1, 500);
-    let entries = match caller.principal.project_id {
-        Some(project) => app.db.list_audit(project, p.before, limit).await?,
-        None => app.db.list_org_audit(caller.principal.org_id, p.before, limit).await?,
+    let (project, org) = (caller.principal.project_id, caller.principal.org_id);
+    let read = move |db: Db| async move {
+        match project {
+            Some(project) => db.list_audit(project, p.before, limit).await,
+            None => db.list_org_audit(org, p.before, limit).await,
+        }
     };
+    let (entries, _place) = read_list(&app, &caller, read).await?;
     let next = (entries.len() as i64 == limit).then(|| entries.last().map(|e| e.id)).flatten();
     sized_json(&app, &caller, StatusCode::OK, &AuditList { entries, next }).await
 }
@@ -308,7 +320,9 @@ pub async fn create_project(
 pub async fn list_projects(State(app): State<App>, caller: Caller, Params(p): Params<AfterId>) -> ApiResult<Response> {
     caller.require(&[Role::OrgAdmin])?;
     let limit = list_limit(p.limit);
-    let all = app.db.list_projects(caller.principal.org_id, p.after, limit + 1).await?;
+    let org = caller.principal.org_id;
+    let read = move |db: Db| async move { db.list_projects(org, p.after, limit + 1).await };
+    let (all, _place) = read_list(&app, &caller, read).await?;
     let (projects, next) = first_page(all, limit, |p| p.id);
     sized_json(&app, &caller, StatusCode::OK, &ProjectList { projects, next }).await
 }

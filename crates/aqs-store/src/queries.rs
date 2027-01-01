@@ -80,7 +80,8 @@ pub struct ResultRow {
     pub row_count: i64,
     pub byte_count: i64,
     pub segment_count: i32,
-    pub inline_data: Option<Vec<u8>>,
+    /// The data is in the database, for [`Db::inline_result`].
+    pub inline: bool,
     pub manifest_key: Option<String>,
     pub expires_at: OffsetDateTime,
     pub purged_at: Option<OffsetDateTime>,
@@ -444,14 +445,27 @@ impl Db {
         let mut tx = self.begin(Scope::Project(project)).await?;
         Ok(sqlx::query_as!(
             ResultRow,
-            r#"SELECT schema AS "schema: Json<Vec<ColumnInfo>>", row_count, byte_count, segment_count, inline_data,
-                 manifest_key, expires_at, purged_at
+            r#"SELECT schema AS "schema: Json<Vec<ColumnInfo>>", row_count, byte_count, segment_count,
+                 inline_data IS NOT NULL AS "inline!", manifest_key, expires_at, purged_at
                FROM query_results WHERE query_id = $1 AND project_id = $2"#,
             id,
             project
         )
         .fetch_optional(&mut *tx)
         .await?)
+    }
+
+    /// The data of a small result. `None` when it is not in the database, or no longer.
+    pub async fn inline_result(&self, project: Uuid, id: Uuid) -> StoreResult<Option<Vec<u8>>> {
+        let mut tx = self.begin(Scope::Project(project)).await?;
+        let data = sqlx::query_scalar!(
+            "SELECT inline_data FROM query_results WHERE query_id = $1 AND project_id = $2",
+            id,
+            project
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        Ok(data.flatten())
     }
 
     /// Removes a finished query with its result. The stored objects follow.

@@ -41,7 +41,7 @@ Workers read `AQS_WORKER__MEMORY_MB`, `__THREADS`, `__SPILL_MB`, `__SPILL_DIR`, 
 | `REQUESTS_PER_SECOND`, `REQUEST_BURST` | 1000, 5000 |
 | `MAX_STORED_BYTES`, `MAX_COMPUTE_MS_PER_MONTH` | None. When set, no project is without this quota or above it |
 
-**With several organizations, set at least `MAX_RUNNING`, `WEIGHT` and the two quotas.** With the defaults one of them can take nearly all workers. A lower maximum also holds for limits that were saved before. It counts for each project, and an organization can create more projects.
+**With several organizations, set at least `MAX_RUNNING`, `WEIGHT` and the two quotas.** With the defaults one of them can take nearly all workers. A lower maximum also holds for limits that were saved before. It counts for each project, and an organization can create more projects. `org_admin` keys themselves get 50 requests per second with a burst of 100, or these maximums if they are lower.
 
 ## Sizing
 

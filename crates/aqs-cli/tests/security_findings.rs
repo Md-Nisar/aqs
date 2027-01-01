@@ -200,6 +200,32 @@ async fn sec_04_every_read_of_a_result_takes_a_place() {
     }
 }
 
+/// Places bound the answers. Requests that wait for one must not hold the result already.
+#[tokio::test(flavor = "multi_thread")]
+async fn sec_04_readers_that_wait_hold_no_data() {
+    let s = Stack::start(1).await;
+    let a = s.project("a").await;
+    s.set_limits(&a, json!({ "requests_per_second": 1000, "request_burst": 5000 })).await;
+    // Inline, and hardly smaller in the database than in memory.
+    let id = a.submit("SELECT md5(range::VARCHAR) || md5((range + 1)::VARCHAR) AS s FROM range(12000)").await;
+    assert_eq!(a.wait_final(&id).await["state"], "SUCCEEDED");
+    assert_eq!(s.sql::<i64>("SELECT count(*) FROM query_results WHERE inline_data IS NOT NULL").await, [1]);
+    let path = format!("/v1/queries/{id}/results");
+    // All rows, for a client that does not read them.
+    let idle = reset_peak(&s);
+    let readers = (0..600).map(|_| slow_get(&a, &path, ARROW));
+    let answers = futures_util::future::join_all(readers).await;
+    let count = |code| answers.iter().filter(|(status, _)| *status == code).count();
+    let peak = peak_mb(&s);
+    println!(
+        "SEC-04: {} of 600 answered, {} refused, server {idle} MB idle, {peak} MB at its peak",
+        count(200),
+        count(429)
+    );
+    assert!(count(200) > 0);
+    assert!(peak - idle < 250, "{idle} MB, then {peak} MB");
+}
+
 /// The same for answers that nobody reads: their places come back.
 #[tokio::test(flavor = "multi_thread")]
 async fn sec_05_downloads_that_are_not_read_lose_their_place() {
@@ -343,6 +369,19 @@ async fn sec_07_the_operator_can_force_quotas_and_weights() {
         s.org.send(Method::PUT, &path, Some(l)).await.fails(400, "INVALID_REQUEST");
     }
     s.org.send(Method::PUT, &path, Some(l)).await.ok(200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sec_07_the_highest_request_rate_holds_for_organization_keys() {
+    let settings = [("AQS_MAX_LIMITS__REQUESTS_PER_SECOND", "1"), ("AQS_MAX_LIMITS__REQUEST_BURST", "5")];
+    let s = Stack::with(0, &settings).await;
+    let t = Instant::now();
+    let answers = futures_util::future::join_all((0..60).map(|_| s.org.get("/v1/projects"))).await;
+    let most = 5 + t.elapsed().as_secs() as usize + 1;
+    let ok = answers.iter().filter(|r| r.status == 200).count();
+    println!("SEC-07: {ok} of 60 requests of an organization key, at most {most} allowed");
+    assert!((5..=most).contains(&ok), "{ok} requests, at most {most} allowed");
+    assert!(answers.iter().all(|r| matches!(r.status.as_u16(), 200 | 429)));
 }
 
 #[tokio::test(flavor = "multi_thread")]

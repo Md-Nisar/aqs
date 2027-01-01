@@ -1,4 +1,4 @@
-use super::{ApiResult, Body, Caller, ErrorBody, Params, Path, audited, encode, held, sized_json};
+use super::{ApiResult, Body, Caller, ErrorBody, Params, Path, audited, encode, held, read_list, sized_json};
 use crate::{
     app::{App, Pass, WHOLE, part_of},
     json,
@@ -8,6 +8,7 @@ use crate::{
 use aqs_core::{AqsError, ColumnInfo, ErrorCode, QueryState, columns_size, id::new_id};
 use aqs_protocol::Param;
 use aqs_store::{
+    Db,
     queries::{Cancel, Idempotency, NewQuery, QueryRow, ResultRow, Submitted, UsedVersion},
     records::Usage,
 };
@@ -198,16 +199,36 @@ async fn load_page(
     limit: u64,
     size: fn(&[RecordBatch]) -> usize,
 ) -> Result<(Page, Pass), AqsError> {
-    if r.inline_data.is_none() {
+    if !r.inline {
         let pass = app.reads.enter(q.project_id, WHOLE).await?;
-        return Ok((app.results.page(q.id, r, cursor, limit).await?, pass));
+        return Ok((app.results.page(q.id, r, None, cursor, limit).await?, pass));
     }
-    // Inline results are small, but not always as an answer.
-    let page = app.results.page(q.id, r, cursor, limit).await?;
+    // Inline results are small, but not always as an answer, and that shows only after loading
+    // them. So the first place is for the stored and the decoded data of any of them.
+    let cfg = &app.cfg.results;
+    let mut pass =
+        app.small_reads.enter(q.project_id, part_of(cfg.inline_bytes.saturating_mul(2), cfg.segment_bytes)).await?;
+    let page = load_inline(app, q, r, cursor, limit).await?;
     let bytes = size(&page.batches).saturating_add(columns_size(&r.schema.0));
-    let parts = part_of(bytes, app.cfg.results.segment_bytes);
+    let parts = part_of(bytes, cfg.segment_bytes);
+    if pass.shrink(parts) {
+        return Ok((page, pass));
+    }
+    // Nobody waits for a place with data in memory, or with a place that others wait for.
+    drop((page, pass));
     let pass = app.small_reads.enter(q.project_id, parts).await?;
-    Ok((page, pass))
+    Ok((load_inline(app, q, r, cursor, limit).await?, pass))
+}
+
+async fn load_inline(
+    app: &App,
+    q: &QueryRow,
+    r: &ResultRow,
+    cursor: Option<&str>,
+    limit: u64,
+) -> Result<Page, AqsError> {
+    let data = app.db.inline_result(q.project_id, q.id).await?;
+    app.results.page(q.id, r, data, cursor, limit).await
 }
 
 async fn json_page(
@@ -394,7 +415,9 @@ pub struct ListParams {
 pub async fn list(State(app): State<App>, caller: Caller, Params(p): Params<ListParams>) -> ApiResult<Response> {
     let limit = p.limit.unwrap_or(50).clamp(1, 200);
     let key = (!caller.is_admin()).then_some(caller.principal.key_id);
-    let rows = app.db.list_queries(caller.project()?, key, p.state, p.before, limit).await?;
+    let project = caller.project()?;
+    let read = move |db: Db| async move { db.list_queries(project, key, p.state, p.before, limit).await };
+    let (rows, _place) = read_list(&app, &caller, read).await?;
     let next = (rows.len() as i64 == limit).then(|| rows.last().map(|q| q.id)).flatten();
     let queries = rows.iter().map(|q| view(q, None, None)).collect::<Result<_, _>>()?;
     sized_json(&app, &caller, StatusCode::OK, &QueryList { queries, next }).await

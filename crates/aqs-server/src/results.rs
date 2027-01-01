@@ -316,7 +316,15 @@ impl ResultReader {
 
     /// Up to `limit` rows from the cursor on. A page never crosses a segment, so it can
     /// be shorter than `limit` while more rows follow; only `next` says it is the last.
-    pub async fn page(&self, query: Uuid, row: &ResultRow, cursor: Option<&str>, limit: u64) -> Result<Page, AqsError> {
+    /// `inline` is the data of a result that is kept in the database.
+    pub async fn page(
+        &self,
+        query: Uuid,
+        row: &ResultRow,
+        inline: Option<Vec<u8>>,
+        cursor: Option<&str>,
+        limit: u64,
+    ) -> Result<Page, AqsError> {
         let at = match cursor {
             Some(c) => self.secrets.open_cursor(query, c)?,
             None => Cursor { query, segment: 0, row: 0 },
@@ -325,7 +333,7 @@ impl ResultReader {
         if row.purged_at.is_some() || row.expires_at <= time::OffsetDateTime::now_utc() {
             return Err(gone());
         }
-        let (rows, segments) = if let Some(data) = row.inline_data.clone() {
+        let (rows, segments) = if let Some(data) = inline {
             let rows = tokio::task::spawn_blocking(move || rows_of(&data)).await.map_err(encode_error)??;
             (rows, 1)
         } else {

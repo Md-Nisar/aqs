@@ -87,7 +87,7 @@ def need(status, v, *expected):
 def project(name):
     v = need(*api(org, "POST", "/v1/projects", {"name": name}), 201)
     path = f"/v1/projects/{v['id']}/limits"
-    limits = need(*api(org, "GET", path), 200) | {"requests_per_second": 10000, "request_burst": 10000}
+    limits = need(*api(org, "GET", path), 200) | {"requests_per_second": 1000, "request_burst": 1000}
     need(*api(org, "PUT", path, limits), 200)
     return v["admin_key"]
 

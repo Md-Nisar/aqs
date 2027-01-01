@@ -5,11 +5,11 @@ mod datasets;
 mod queries;
 
 use crate::{
-    app::{App, Pass, SMALL_BODY, part_of},
+    app::{App, Gate, Pass, SMALL_BODY, WHOLE, part_of},
     paced,
 };
 use aqs_core::{AqsError, ErrorCode, Role};
-use aqs_store::{Principal, StoreError, records::AuditEntry};
+use aqs_store::{Db, Principal, StoreError, StoreResult, records::AuditEntry};
 use axum::{
     Extension, Json, Router,
     extract::{ConnectInfo, DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Request, State},
@@ -245,6 +245,44 @@ fn held(app: &App, status: StatusCode, content_type: &'static str, body: Vec<u8>
     res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     res.headers_mut().insert(header::CONTENT_LENGTH, length.into());
     res
+}
+
+/// Runs a read that can keep the database busy, in a place of `gate`. PostgreSQL does not stop
+/// when a client leaves, so the read then goes on too: its place would otherwise be free while
+/// the connection is not.
+async fn gated<T, F>(app: &App, gate: &Gate, owner: Uuid, read: impl FnOnce(Db) -> F) -> Result<(T, Pass), AqsError>
+where
+    T: Send + 'static,
+    F: Future<Output = StoreResult<T>> + Send + 'static,
+{
+    let place = gate.enter(owner, WHOLE).await?;
+    let read = read(app.db.clone());
+    let task = tokio::spawn(async move { Ok((read.await?, place)) }.in_current_span());
+    task.await.map_err(|e| {
+        tracing::error!(error = %e, "a read failed");
+        AqsError::internal()
+    })?
+}
+
+/// Reads a list. Keep the place until the answer is ready: it stands for the memory of the list.
+async fn read_list<T, F>(app: &App, caller: &Caller, read: impl FnOnce(Db) -> F) -> Result<(T, Pass), AqsError>
+where
+    T: Send + 'static,
+    F: Future<Output = StoreResult<T>> + Send + 'static,
+{
+    let owner = caller.principal.project_id.unwrap_or(caller.principal.org_id);
+    gated(app, &app.lists, owner, read).await
+}
+
+/// How many entries, `limit` at most and one at least, fit into an answer of about `max_bytes`.
+fn fitting<T>(all: &[T], limit: i64, max_bytes: usize, size: impl Fn(&T) -> usize) -> i64 {
+    let mut bytes = 0;
+    let fit = all.iter().take_while(|v| {
+        let before = bytes;
+        bytes += size(v);
+        before < max_bytes
+    });
+    limit.min(fit.count() as i64).max(1)
 }
 
 /// The entries of a list that fit into one answer. One more was read, to see whether any follow.

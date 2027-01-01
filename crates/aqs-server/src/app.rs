@@ -53,6 +53,10 @@ pub const SMALL_BODY: usize = 64 << 10;
 const SMALL_BODIES: usize = 2048;
 const SMALL_BODIES_PER_PROJECT: usize = 128;
 const REPORTS: usize = 4;
+/// Lists that are read from the database at the same time. Together with the reports they leave
+/// connections for all other requests, and each can hold some MB until its answer is ready.
+const LISTS: usize = 8;
+const LISTS_PER_PROJECT: usize = 2;
 
 /// SQL up to this size is accepted when the storage of a project is full, so that it can still
 /// read its data.
@@ -106,7 +110,16 @@ impl Drop for QueueReservation {
 }
 
 /// A place behind a [`Gate`], until it is dropped.
-pub struct Pass(#[allow(dead_code)] OwnedSemaphorePermit, #[allow(dead_code)] OwnedSemaphorePermit);
+pub struct Pass(OwnedSemaphorePermit, OwnedSemaphorePermit);
+
+impl Pass {
+    /// Gives back all but `parts` of [`WHOLE`]. False when this is less than `parts`.
+    pub fn shrink(&mut self, parts: u32) -> bool {
+        let Some(rest) = self.0.num_permits().checked_sub(parts as usize) else { return false };
+        drop((self.0.split(rest), self.1.split(rest)));
+        true
+    }
+}
 
 impl Gate {
     fn new(what: &'static str, all: usize, per_project: usize) -> Self {
@@ -170,6 +183,7 @@ pub struct AppState {
     /// Requests that add up everything a project has. So few that the connections to the
     /// database are never all busy with them.
     pub reports: Gate,
+    pub lists: Gate,
     deps_tx: watch::Sender<(bool, bool)>,
     deps_rx: watch::Receiver<(bool, bool)>,
     /// Counts revocations, so that a lookup that began before one is not cached after it.
@@ -214,6 +228,7 @@ impl AppState {
             bodies: Gate::new("request bodies", BODIES, BODIES_PER_PROJECT),
             small_bodies: Gate::new("small request bodies", SMALL_BODIES, SMALL_BODIES_PER_PROJECT),
             reports: Gate::new("reports", REPORTS, 1),
+            lists: Gate::new("lists", LISTS, LISTS_PER_PROJECT),
             deps_tx,
             deps_rx,
             revocations: AtomicU64::new(0),
@@ -373,9 +388,10 @@ impl AppState {
         check(&limiter, "project", "too many requests for this project")
     }
 
-    /// Organization keys have no project, and so no limits that could be changed.
+    /// Organization keys have no project, and so no limits that could be changed. The highest
+    /// rate that the operator allows holds for them too.
     pub fn check_org_rate(&self, org: Uuid) -> Result<(), AqsError> {
-        let l = ProjectLimits::default();
+        let l = ProjectLimits::default().capped(&self.cfg.max_limits);
         let new = || (l.requests_per_second, l.request_burst, new_limiter(l.requests_per_second, l.request_burst));
         check(&self.rates.get_with(org, new).2, "organization", "too many requests for this organization")
     }

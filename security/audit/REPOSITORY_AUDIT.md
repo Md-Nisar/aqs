@@ -116,6 +116,7 @@ Each reproduction is a test in [`audit_findings.rs`](../../crates/aqs-cli/tests/
 - **Attack:** a `writer` key creates datasets for some minutes, then asks for the list in parallel.
 - **Business impact:** slow or lost service; large customers would reach this without bad intent.
 - **Fix:** pages of 1,000, or 100 versions, with `next`. **This changes the API:** clients with longer lists must follow `next`.
+- **Later ([#53](https://github.com/Md-Nisar/aqs/issues/53)):** a page was still built before its request waited for a place, and 1,000 descriptions can be 23 MB as JSON. 40 lists at once took the server from 60 to 1,134 MB. Now a list takes a place before it is read, 2 for each project and 8 for the server, and a page of datasets ends at about 2 MB: 88 MB.
 
 ### AUD-06
 **SQL text does not count against the storage quota** · Medium
@@ -134,6 +135,7 @@ Each reproduction is a test in [`audit_findings.rs`](../../crates/aqs-cli/tests/
 - **Attack:** a project with much history asks for its usage in a loop.
 - **Business impact:** errors for other customers, which look like a database failure.
 - **Fix:** one report at a time for a project, 4 for the server. Others wait, then get `429`.
+- **Later ([#52](https://github.com/Md-Nisar/aqs/issues/52)):** PostgreSQL goes on when a client leaves, but the place was free at once. 50 reports that nobody waited for kept all 20 connections busy. The place now stays taken until the statement ends. Lists have places too, because `GET /v1/queries` with a filter that matches nothing reads all queries of the project.
 
 ### AUD-08
 **The access log does not say who made a request** · Medium

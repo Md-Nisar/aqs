@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT inline_data FROM query_results WHERE query_id = $1 AND project_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "inline_data",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "query_results",
+            "name": "inline_data"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "3f4c4c4d4cba31213a174cf704e136c535582ddd97c01ec2629231dd3ac5e217"
+}
