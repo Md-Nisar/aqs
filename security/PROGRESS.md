@@ -29,12 +29,13 @@ Not run: a real AWS account, the soak, load and large-data tests, ARM64.
 
 ## Tests that depend on the speed of the machine
 
-Both are older than this work and showed in the `coverage` job, which is slower than the others.
+All are older than this work. The first two showed in the `coverage` job, which is slower than the others.
 
 | Test | What happens | State |
 | --- | --- | --- |
 | `sec_05_downloads_that_are_not_read…` | It read one download to its end. If that client had been sent everything, the connection stayed open and the test waited for ever | Fixed in the test; the order that hung was reproduced and now passes |
 | `sec_04_every_read_of_a_result…` | 60 readers at once wait for a database connection. After 3 s some get `503`, and the test allows only `200` and `429`. Failed on `main` too (`bcd5d64`) | Open. `503` is the documented answer when the database is too busy |
+| `scripts/https_test.py`, new certificate files | After a reload, nginx answers some connections with the old certificate for a moment. The test went on after the first new one | Fixed in the test: it waits for 20 new ones in a row |
 
 ## Next
 

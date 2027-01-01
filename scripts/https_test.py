@@ -115,7 +115,13 @@ def with_files():
     step("new certificate files are used after a reload")
     issue()  # the old one is not valid for the new file
     dc("exec", "-T", "https", "nginx", "-c", "/tmp/nginx/nginx.conf", "-s", "reload")
-    until("the new certificate", lambda: api(ca, org, "GET", "/v1/projects")[0] == 200, 15)
+    # For a moment, nginx still answers some connections with the old certificate.
+    def only_new():
+        for _ in range(20):
+            assert api(ca, org, "GET", "/v1/projects")[0] == 200
+            time.sleep(0.05)
+        return True
+    until("only the new certificate", only_new, 15)
 
     step("clients cannot choose the address in the audit log")
     assert api(ca, key, "POST", "/v1/datasets", {"name": "u"}, {"X-Forwarded-For": "6.6.6.6"})[0] == 201
