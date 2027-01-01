@@ -142,10 +142,10 @@ The internal listener is on the loopback address of the server's container. To s
 | Do queries fail? | `aqs_queries_total{state,code}`, `aqs_worker_exits_total{reason}` |
 | Do they stop when told? | `aqs_interrupt_to_stop_seconds`, `aqs_worker_kills_total` |
 | Is expired data deleted? | `aqs_retention_backlog`, `aqs_housekeeping_failures_total{step}` |
-| Do clients open too much at once? | `aqs_busy_rejections_total{what}` |
+| Do clients open too much at once? | `aqs_busy_rejections_total{what}`, `aqs_rate_limited_total{who}`, `aqs_slow_bodies_total`, `aqs_slow_downloads_total` |
 | Do projects reach their quotas? | `aqs_quota_projects{quota,level}`: `warning` from 80%, `reached` from 100%; `aqs_quota_rejections_total{what}` |
 | Is memory close to the limit? | `aqs_worker_peak_rss_bytes` next to `aqs_worker_engine_memory_bytes` |
-| Is someone probing? | `aqs_policy_refusals_total`; then `query.policy` in the project's audit log |
+| Is someone probing? | `aqs_auth_failures_total`, `aqs_http_requests_total{status="403"}`, `aqs_policy_refusals_total`; then see [Attacks](#attacks) |
 
 Metrics carry no project or query IDs. Logs do: search for `request_id` or `query`.
 
@@ -155,7 +155,7 @@ Both are off until you set them per project with `PUT /v1/projects/{id}/limits`.
 
 | Limit | Counts | When it is reached |
 | --- | --- | --- |
-| `max_stored_bytes` | Everything the project occupies: current data, replaced versions, deleted datasets, uploads and results, until the files are deleted | Uploads get `403 QUOTA_EXCEEDED`. Queries still run, but results above 1 MB fail |
+| `max_stored_bytes` | Everything the project occupies: current data, replaced versions, deleted datasets, uploads, results and the text of queries, until they are deleted | Uploads get `403 QUOTA_EXCEEDED`. Queries still run, but results above 1 MB fail and SQL above 64 KB is refused |
 | `max_compute_ms_per_month` | Time of queries and commits in the calendar month, in UTC | New queries and commits get `403 QUOTA_EXCEEDED`, waiting ones fail with it. Results and uploads still work |
 
 `GET /v1/quotas` shows every role of the project what it has used, what occupies the storage and when the month ends. The organization key reads the same for each project with `GET /v1/projects/{id}/quotas`.
@@ -207,12 +207,44 @@ GitHub mails a failed nightly run to whoever last changed the schedule in `ci.ym
 | `aqs_workers` is 0 | `docker compose logs worker`. "cannot connect" means the socket volume; "sandbox" means the kernel refuses seccomp or `no_new_privs` |
 | One project fills its queue | Lower `max_running` or `weight` with `PUT /v1/projects/{id}/limits`. It works at once |
 | A project gets `QUOTA_EXCEEDED` | See [Quotas](#quotas). A higher limit works at once |
-| A leaked API key | `DELETE /v1/keys/{id}` works at once. Read `/v1/audit-logs` for its use |
+| A leaked API key of a project | `DELETE /v1/keys/{id}` works at once. Its running queries continue: find them with `GET /v1/queries` and cancel them. Then look at [what it did](#attacks) |
+| A leaked organization key | [Replace it](#organization-keys). No API request can do this |
 | A leaked master key | Set a new one and restart. Open cursors and stored SQL text become unreadable |
 | Many `QUERY_OUT_OF_MEMORY` | Give workers more memory and run fewer of them |
 | A suspected escape from a worker | `docker compose stop worker`, keep the containers, revoke the project's keys. The worker held signed URLs for that project's granted files only |
 
 One host means planned downtime and no failover. Say so in the service agreement.
+
+### Organization keys
+
+Only the operator can list, create and revoke them, on the server itself. A running server refuses a revoked one after 10 seconds at most. Create the new key first:
+
+```sh
+docker compose exec server /usr/local/bin/aqs org-key list      # organization ID, name, key ID, ...
+docker compose exec server /usr/local/bin/aqs org-key create --organization ORGANIZATION_ID
+docker compose exec server /usr/local/bin/aqs org-key revoke KEY_ID
+```
+
+Both changes are in the audit log of the organization: `GET /v1/audit-logs` with an organization key.
+
+### Attacks
+
+The alerts of the group `aqs-security` say that something happens. The access log says who: each line `request` has `source`, and for known keys `api_key`, `project` and `organization`. The audit log has changes and refused SQL.
+
+| Alert | First look |
+| --- | --- |
+| `AqsKeyGuessing` | `source` of the lines with status 401. Block the address in front of the proxy. If many share one `source` that is your own proxy, `AQS_TRUST_FORWARDED_FOR` is off |
+| `AqsAccessProbing`, `AqsPolicyProbing` | `api_key` of the lines with status 403 and 404, `query.policy` in the audit log. Ask its owner; revoke the key if they do not know about it |
+| `AqsRateLimited`, `AqsQueueFull`, `AqsPlacesTaken` | `project` of the lines with status 429. Limits hold for each project, so others should not notice. Lower `requests_per_second` or `max_running` if they do |
+| `AqsSlowClients` | Slow networks cause this too. Many at once from one `source` do not |
+
+```sh
+# Who sent the most refused requests?
+docker compose logs --no-log-prefix server | grep '"message":"request"' |
+  jq -r 'select(.status | test("401|403|404|429")) | [.status, .source, .api_key // "-", .project // "-"] | @tsv' | sort | uniq -c | sort -rn | head
+```
+
+**Keep logs outside the host.** Compose keeps the last 250 MB of each container, so that a flood of requests cannot fill the disk, and a replaced container loses its logs.
 
 **Dropping old `queries` partitions:** nothing does this automatically. `query_results` refers to `queries` and is not partitioned, so PostgreSQL refuses a plain `DROP TABLE`. As the owner role, in this order: delete the `query_results` rows of that month, `ALTER TABLE queries DETACH PARTITION queries_YYYYMM`, then `DROP TABLE queries_YYYYMM`.
 

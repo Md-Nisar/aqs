@@ -1,0 +1,132 @@
+# Unit tests of the security alerts: promtool test rules deploy/alerts_test.yml
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+tests:
+  - name: AqsKeyGuessing fires
+    interval: 1m
+    input_series:
+      - series: 'aqs_auth_failures_total'
+        values: '0+20x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: AqsKeyGuessing
+        exp_alerts:
+          - exp_labels: { severity: ticket }
+            exp_annotations: { summary: "Many requests with an unknown or revoked key; the access log has their source" }
+  - name: AqsKeyGuessing stays quiet in normal use
+    interval: 1m
+    input_series:
+      - series: 'aqs_auth_failures_total'
+        values: '0+2x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: AqsKeyGuessing
+        exp_alerts: []
+  - name: AqsAccessProbing fires
+    interval: 1m
+    input_series:
+      - series: 'aqs_http_requests_total{status="403",route="/v1/keys"}'
+        values: '0+10x20'
+      - series: 'aqs_http_requests_total{status="404",route="/v1/queries/{id}"}'
+        values: '0+40x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: AqsAccessProbing
+        exp_alerts:
+          - exp_labels: { severity: ticket }
+            exp_annotations: { summary: "Many requests for things that a key may not see; the access log names the key" }
+  - name: AqsAccessProbing stays quiet in normal use
+    interval: 1m
+    input_series:
+      - series: 'aqs_http_requests_total{status="403",route="/v1/keys"}'
+        values: '0+5x20'
+      - series: 'aqs_http_requests_total{status="404",route="/v1/queries/{id}"}'
+        values: '0+5x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: AqsAccessProbing
+        exp_alerts: []
+  - name: AqsRateLimited fires
+    interval: 1m
+    input_series:
+      - series: 'aqs_rate_limited_total{who="project"}'
+        values: '0+200x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: AqsRateLimited
+        exp_alerts:
+          - exp_labels: { severity: ticket, who: project }
+            exp_annotations: { summary: "Rate limits refuse many requests (project); the access log has status 429" }
+  - name: AqsRateLimited stays quiet in normal use
+    interval: 1m
+    input_series:
+      - series: 'aqs_rate_limited_total{who="project"}'
+        values: '0+20x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: AqsRateLimited
+        exp_alerts: []
+  - name: AqsPlacesTaken fires
+    interval: 1m
+    input_series:
+      - series: 'aqs_busy_rejections_total{what="request bodies"}'
+        values: '0+10x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: AqsPlacesTaken
+        exp_alerts:
+          - exp_labels: { severity: ticket, what: "request bodies" }
+            exp_annotations: { summary: "Too many request bodies at once; one project may hold all its places" }
+  - name: AqsPlacesTaken stays quiet in normal use
+    interval: 1m
+    input_series:
+      - series: 'aqs_busy_rejections_total{what="request bodies"}'
+        values: '0+1x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: AqsPlacesTaken
+        exp_alerts: []
+  - name: AqsQueueFull fires
+    interval: 1m
+    input_series:
+      - series: 'aqs_queue_rejections_total'
+        values: '0+20x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: AqsQueueFull
+        exp_alerts:
+          - exp_labels: { severity: ticket }
+            exp_annotations: { summary: "Queues are full and refuse queries; lower max_running of the project that fills them" }
+  - name: AqsQueueFull stays quiet in normal use
+    interval: 1m
+    input_series:
+      - series: 'aqs_queue_rejections_total'
+        values: '0+2x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: AqsQueueFull
+        exp_alerts: []
+  - name: AqsSlowClients fires
+    interval: 1m
+    input_series:
+      - series: 'aqs_slow_downloads_total'
+        values: '0+1x20'
+      - series: 'aqs_slow_bodies_total'
+        values: '0+9x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: AqsSlowClients
+        exp_alerts:
+          - exp_labels: { severity: ticket }
+            exp_annotations: { summary: "Many clients send or read too slowly, which can be an attempt to hold connections" }
+  - name: AqsSlowClients stays quiet in normal use
+    interval: 1m
+    input_series:
+      - series: 'aqs_slow_downloads_total'
+        values: '0+1x20'
+      - series: 'aqs_slow_bodies_total'
+        values: '0+1x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: AqsSlowClients
+        exp_alerts: []
