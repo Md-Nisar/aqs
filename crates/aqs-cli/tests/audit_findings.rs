@@ -62,6 +62,8 @@ async fn aud_02_a_restart_does_not_load_the_sql_of_every_waiting_query() {
     let mut s = Stack::start(0).await;
     for p in 0..3 {
         let a = s.project(&format!("p{p}")).await;
+        // On a slow machine, the first would otherwise end before the restart.
+        s.set_limits(&a, json!({ "default_timeout_ms": 600_000 })).await;
         stream::iter(0..50).for_each_concurrent(4, async |i| drop(a.submit(&long_sql(i)).await)).await;
     }
     s.server.take().unwrap().crash();
