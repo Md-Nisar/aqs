@@ -8,7 +8,9 @@ use crate::{
 };
 use anyhow::{Context, bail};
 use aqs_core::{AqsError, ErrorCode, redact_urls};
-use aqs_protocol::{DATA_CHUNK, Frame, FromEngine, RunStats, ToEngine, read_frame, write_control, write_data};
+use aqs_protocol::{
+    DATA_CHUNK, Frame, FromEngine, MAX_ARROW_MESSAGE, RunStats, ToEngine, read_frame, write_control, write_data,
+};
 use arrow::{datatypes::SchemaRef, ipc::writer::StreamWriter, record_batch::RecordBatch};
 use std::{
     io::{self, Write},
@@ -62,6 +64,20 @@ struct SocketSink<'a> {
     writer: Option<StreamWriter<FrameWriter<'a>>>,
 }
 
+/// Cuts a batch until each part has at most `max` bytes or is a single row. DuckDB counts
+/// 2,048 rows to a batch, however large they are, and the server holds a message in memory.
+fn split(batch: &RecordBatch, max: usize, parts: &mut Vec<RecordBatch>) {
+    let rows = batch.num_rows();
+    let bytes: usize =
+        batch.columns().iter().map(|c| c.to_data().get_slice_memory_size().unwrap_or(usize::MAX / 1024)).sum();
+    if rows < 2 || bytes <= max {
+        parts.push(batch.clone());
+    } else {
+        split(&batch.slice(0, rows / 2), max, parts);
+        split(&batch.slice(rows / 2, rows - rows / 2), max, parts);
+    }
+}
+
 impl Sink for SocketSink<'_> {
     fn schema(&mut self, schema: SchemaRef) -> anyhow::Result<()> {
         let out = self.out.take().context("schema sent twice")?;
@@ -69,7 +85,10 @@ impl Sink for SocketSink<'_> {
         Ok(())
     }
     fn batch(&mut self, batch: &RecordBatch) -> anyhow::Result<()> {
-        self.writer.as_mut().context("batch before schema")?.write(batch)?;
+        let writer = self.writer.as_mut().context("batch before schema")?;
+        let mut parts = vec![];
+        split(batch, MAX_ARROW_MESSAGE / 2, &mut parts);
+        parts.iter().try_for_each(|b| writer.write(b))?;
         Ok(())
     }
 }

@@ -21,7 +21,7 @@ The server reads a TOML file (`--config` or `AQS_CONFIG`), then environment vari
 | `AQS_UPLOADS__MAX_FILE_BYTES` | 10 GB | Per file |
 | `AQS_UPLOADS__MAX_CONCURRENT`, `__MAX_CONCURRENT_PER_PROJECT` | 32, 8 | Open uploads. Each holds up to 24 MB in memory. Others wait 5 s, then get `429` |
 | `AQS_UPLOADS__IDLE_TIMEOUT_SECS` | 30 | Ends an upload that sends nothing |
-| `AQS_RESULTS__MAX_CONCURRENT_READS`, `__MAX_CONCURRENT_READS_PER_PROJECT` | 32, 8 | Open reads of stored results. Each holds up to one 16 MB segment |
+| `AQS_RESULTS__MAX_CONCURRENT_READS`, `__MAX_CONCURRENT_READS_PER_PROJECT` | 32, 8 | Open reads of stored results. Each holds up to one 16 MB segment. Answers from inline results have a quarter of this for themselves, shared by size, so many small ones fit |
 | `AQS_EXECUTION__WARM_SECS` | 180 | How long an idle worker stays with its project |
 | `AQS_LOG` | `info` | Log filter; logs are JSON |
 

@@ -26,6 +26,9 @@ pub const MAX_FRAME: usize = 64 << 20;
 pub const MAX_REPLY: usize = 1 << 20;
 /// Largest data frame. Workers split their Arrow output into chunks of this size.
 pub const DATA_CHUNK: usize = 1 << 20;
+/// Largest body of one Arrow message, and so about the largest row. The server buffers it
+/// whole before it is decoded. Workers cut batches well below this.
+pub const MAX_ARROW_MESSAGE: usize = 16 << 20;
 
 const KIND_CONTROL: u8 = 1;
 const KIND_DATA: u8 = 2;

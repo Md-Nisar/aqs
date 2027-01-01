@@ -4,7 +4,7 @@
 
 use crate::pool::Lease;
 use aqs_core::{AqsError, ErrorCode, redact_urls};
-use aqs_protocol::{ColumnInfo, FileInfo, Frame, FromEngine, RunStats, ToEngine};
+use aqs_protocol::{ColumnInfo, FileInfo, Frame, FromEngine, MAX_ARROW_MESSAGE, RunStats, ToEngine};
 use arrow::{
     array::RecordBatch,
     buffer::Buffer,
@@ -46,8 +46,6 @@ pub struct Output {
     pub inspected: Option<(Vec<ColumnInfo>, Vec<FileInfo>)>,
 }
 
-/// Largest Arrow message taken from a worker. It is buffered whole before it is decoded.
-const MAX_MESSAGE: usize = 256 << 20;
 const MAX_HEADER: usize = 16 << 20;
 
 /// Reads the framing of an Arrow stream ahead of the decoder. The decoder would inflate
@@ -97,10 +95,10 @@ impl Framing {
                         return Err(Self::malformed("compressed batch"));
                     }
                     let left = usize::try_from(m.bodyLength()).map_err(|_| Self::malformed("body length"))?;
-                    if left > MAX_MESSAGE {
+                    if left > MAX_ARROW_MESSAGE {
                         return Err(AqsError::new(
                             ErrorCode::ResultTooLarge,
-                            "the values are too large: 2,048 consecutive rows may have at most 256 MB",
+                            "the values are too large: one row may have at most 16 MB",
                         ));
                     }
                     *self = if left == 0 { Framing::Prefix(vec![]) } else { Framing::Body { left } };

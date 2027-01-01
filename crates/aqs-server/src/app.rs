@@ -42,7 +42,17 @@ impl Job {
 
 const GATE_WAIT: Duration = Duration::from_secs(5);
 
-/// Limits how many requests of one kind hold large buffers at the same time.
+/// A place for a full-sized request. Smaller ones take a part of it, so that many of them can
+/// run at once and still not hold more memory together.
+pub const WHOLE: u32 = 256;
+
+/// The part of a place for a request that holds `bytes` where `full` fill a place.
+pub fn part_of(bytes: usize, full: usize) -> u32 {
+    let parts = bytes.saturating_mul(WHOLE as usize).div_ceil(full.max(1));
+    u32::try_from(parts).unwrap_or(WHOLE).clamp(1, WHOLE)
+}
+
+/// Limits how much the requests of one kind hold in memory at the same time.
 pub struct Gate {
     what: &'static str,
     all: Arc<Semaphore>,
@@ -84,15 +94,16 @@ impl Gate {
     fn new(what: &'static str, all: usize, per_project: usize) -> Self {
         let projects =
             moka::sync::Cache::builder().max_capacity(10_000).time_to_idle(Duration::from_secs(3600)).build();
-        Self { what, all: Arc::new(Semaphore::new(all)), per_project, projects }
+        Self { what, all: Arc::new(Semaphore::new(all * WHOLE as usize)), per_project, projects }
     }
 
     /// Waits a moment for a place, so that clients can send a set of small files at once.
-    pub async fn enter(&self, project: Uuid) -> Result<Pass, AqsError> {
-        let own = self.projects.get_with(project, || Arc::new(Semaphore::new(self.per_project)));
+    /// `parts` of [`WHOLE`] is what the request takes.
+    pub async fn enter(&self, project: Uuid, parts: u32) -> Result<Pass, AqsError> {
+        let own = self.projects.get_with(project, || Arc::new(Semaphore::new(self.per_project * WHOLE as usize)));
         let places = async {
-            let own = own.acquire_owned().await.ok()?;
-            Some(Pass(own, self.all.clone().acquire_owned().await.ok()?))
+            let own = own.acquire_many_owned(parts).await.ok()?;
+            Some(Pass(own, self.all.clone().acquire_many_owned(parts).await.ok()?))
         };
         tokio::time::timeout(GATE_WAIT, places).await.ok().flatten().ok_or_else(|| {
             counter!("aqs_busy_rejections_total", "what" => self.what).increment(1);
@@ -124,6 +135,9 @@ pub struct AppState {
     pub tasks: TaskTracker,
     pub uploads: Gate,
     pub reads: Gate,
+    /// Answers from inline results. Apart from `reads`, so that slow downloads of large
+    /// results do not hold up ordinary queries.
+    pub small_reads: Gate,
     deps_tx: watch::Sender<(bool, bool)>,
     deps_rx: watch::Receiver<(bool, bool)>,
     /// Counts revocations, so that a lookup that began before one is not cached after it.
@@ -150,6 +164,11 @@ impl AppState {
             live: Default::default(),
             tasks: TaskTracker::new(),
             uploads: Gate::new("uploads", cfg.uploads.max_concurrent, cfg.uploads.max_concurrent_per_project),
+            small_reads: Gate::new(
+                "answers",
+                cfg.results.max_concurrent_reads.div_ceil(4),
+                cfg.results.max_concurrent_reads_per_project.div_ceil(4),
+            ),
             reads: Gate::new(
                 "result downloads",
                 cfg.results.max_concurrent_reads,

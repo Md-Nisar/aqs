@@ -1,5 +1,8 @@
 use super::{ApiResult, Body, Caller, ErrorBody, Path, audited};
-use crate::{app::App, ingest::IngestJob};
+use crate::{
+    app::{App, WHOLE},
+    ingest::IngestJob,
+};
 use aqs_core::{AqsError, ColumnInfo, ErrorCode, Permission, Role, id::new_id, validate_dataset_name};
 use aqs_store::datasets::{Dataset, Grant, Upload, Version};
 use axum::{
@@ -231,7 +234,7 @@ pub async fn upload(
             Some((stem, ext)) if visible && !stem.is_empty() && ext.eq_ignore_ascii_case("csv") => "csv",
             _ => return Err(AqsError::invalid("file names are up to 200 characters and end in .parquet or .csv")),
         };
-        let _pass = app.uploads.enter(project).await?;
+        let _pass = app.uploads.enter(project, WHOLE).await?;
         let room = app.room_for_upload(project, d.id, &filename).await?;
         let id = new_id();
         // Every upload gets a new key, so files of a published version are never overwritten.

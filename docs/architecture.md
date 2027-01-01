@@ -49,7 +49,7 @@ flowchart TD
 2. The scheduler picks the project that has used the least worker time for its weight, first in, first out inside it.
 3. The server resolves which dataset versions the key may read *now*. The pool returns a warm worker with exactly that set, or binds a clean one.
 4. The worker checks the SQL with DuckDB's own parser, then streams Arrow batches over the socket. Nothing reads ahead further than a few batches, so a slow writer slows the worker, not memory.
-5. The server counts bytes, keeps up to 1 MB inline, and otherwise writes 16 MB segments and then a manifest.
+5. The server counts bytes, keeps up to 1 MB inline, and otherwise writes segments of up to 16 MB and then a manifest. Both are sizes before compression, because that is what readers hold in memory. Workers cut batches with large values, and a single row may have at most 16 MB.
 6. The query becomes `SUCCEEDED` in the same transaction that saves the result record.
 
 Every change of state is one conditional update on the current state and attempt number. A late message changes nothing, and repeating a change is harmless, because the answer to a commit can get lost.

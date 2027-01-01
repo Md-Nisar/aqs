@@ -67,6 +67,7 @@ The full contract is at `/v1/openapi.json` and in [docs/openapi.json](docs/opena
 - **A failed query is not an HTTP error.** The reply is `200` with `state` and `error.code`. HTTP errors are about the request itself.
 - **`BIGINT`, `UBIGINT`, `HUGEINT` and `DECIMAL` are strings in JSON,** because many clients lose digits. `columns` has the types.
 - **Errors say whether to retry:** `retryable`, plus a `Retry-After` header where waiting helps.
+- **One row may have at most 16 MB, and about 8 MB as JSON.** A larger row fails the query with `RESULT_TOO_LARGE`; one too large only for JSON can still be read as Arrow.
 - **Cast `UHUGEINT` and `TIMETZ` results to `VARCHAR`.** They have no exact form in Arrow, so they are refused.
 - **Repeat a request after `429 RATE_LIMITED`.** A project can have 8 uploads and 8 large result reads open at once.
 - **SQL is one `SELECT`** over datasets by name. Files, settings, extensions and system tables are refused.

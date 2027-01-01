@@ -46,7 +46,6 @@ async fn slow_get(api: &Api, path: &str, accept: &str) -> (u16, TcpStream) {
 const ARROW: &str = "application/vnd.apache.arrow.stream";
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "open finding SEC-01"]
 async fn sec_01_unknown_methods_do_not_become_metric_labels() {
     let s = Stack::start(0).await;
     let stranger = Api::new(&s.base, "no key");
@@ -62,7 +61,6 @@ async fn sec_01_unknown_methods_do_not_become_metric_labels() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "open finding SEC-02"]
 async fn sec_02_arrow_pages_and_their_readers_are_bounded_in_bytes() {
     let s = Stack::start(1).await;
     let a = s.project("a").await;
@@ -84,45 +82,120 @@ async fn sec_02_arrow_pages_and_their_readers_are_bounded_in_bytes() {
         open.push(c);
     }
     println!("SEC-02: server used {idle} MB idle, {} MB with 8 slow readers of one project", peak_mb(&s));
-    assert!(page.body.len() <= 32 * MB, "a page of {} MB", page.body.len() / MB);
-}
+    assert!(page.body.len() <= 20 * MB, "a page of {} MB", page.body.len() / MB);
+    let peak = peak_mb(&s);
+    assert!(peak - idle < 400, "{idle} MB, then {peak} MB");
+    drop(open);
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "open finding SEC-03"]
-async fn sec_03_one_row_cannot_exceed_the_page_size_as_json() {
-    let s = Stack::start(1).await;
-    let a = s.project("a").await;
-    let idle = reset_peak(&s);
-    // One value of 40 MB. In JSON each of its characters takes six.
-    let r = a.post("/v1/queries", json!({ "sql": "SELECT repeat(chr(1), 40000000) AS s", "wait_ms": 30000 })).await;
-    println!(
-        "SEC-03: state {}, response {} MB, server {idle} MB idle, {} MB at its peak",
-        r.json()["state"],
-        r.body.len() / MB,
-        peak_mb(&s)
-    );
-    assert!(r.body.len() <= 32 * MB, "a response of {} MB", r.body.len() / MB);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "open finding SEC-04"]
-async fn sec_04_reads_of_inline_results_take_a_place_too() {
-    let s = Stack::start(1).await;
-    let a = s.project("a").await;
-    let id = a.submit("SELECT repeat('x', 15000000) AS s").await;
-    let v = a.wait_final(&id).await;
-    assert_eq!(v["state"], "SUCCEEDED", "{v}");
-    assert_eq!(s.sql::<i64>("SELECT count(*) FROM query_results WHERE inline_data IS NOT NULL").await, [1]);
-    let idle = reset_peak(&s);
-    let path = format!("/v1/queries/{id}/results");
-    let (mut open, mut accepted) = (vec![], 0);
-    for _ in 0..60 {
-        let (status, c) = slow_get(&a, &path, ARROW).await;
-        accepted += usize::from(status == 200);
-        open.push(c);
+    // Nothing is lost when batches are cut.
+    let (mut rows, mut cursor) = (0, None::<String>);
+    loop {
+        let query = cursor.as_ref().map_or(path.clone(), |c| format!("{path}?cursor={c}"));
+        let r = a.request(Method::GET, &query).header("accept", ARROW).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        cursor = r.headers().get("aqs-next-cursor").map(|c| c.to_str().unwrap().to_owned());
+        let body = r.bytes().await.unwrap();
+        let reader = arrow::ipc::reader::StreamReader::try_new(&body[..], None).unwrap();
+        rows += reader.map(|b| b.unwrap().num_rows()).sum::<usize>();
+        if cursor.is_none() {
+            break;
+        }
     }
-    println!("SEC-04: {accepted} downloads at once in one project, server {idle} MB idle, {} MB now", peak_mb(&s));
-    assert!(accepted <= 8, "{accepted} downloads at once, although a project may have 8");
+    assert_eq!(rows, 2048);
+}
+
+/// What used to end with the kernel killing the server at the 2 GB of `compose.yaml`.
+#[tokio::test(flavor = "multi_thread")]
+async fn sec_02_slow_readers_in_every_place_fit_into_the_memory_of_the_server() {
+    let s = Stack::start(2).await;
+    let mut open = vec![];
+    for p in 0..4 {
+        let a = s.project(&format!("p{p}")).await;
+        let id = a.submit("SELECT repeat(chr(65 + (range % 26)::INTEGER), 120000) AS s FROM range(2048)").await;
+        assert_eq!(a.wait_final(&id).await["state"], "SUCCEEDED");
+        let path = format!("/v1/queries/{id}/results");
+        // Each reader takes a segment of its own, so that the cache does not help.
+        let mut pages = vec![path.clone()];
+        while pages.len() < 8 {
+            let r = a.request(Method::GET, pages.last().unwrap()).header("accept", ARROW).send().await.unwrap();
+            pages.push(format!("{path}?cursor={}", r.headers()["aqs-next-cursor"].to_str().unwrap()));
+            r.bytes().await.unwrap();
+        }
+        for page in &pages {
+            let (status, c) = slow_get(&a, page, ARROW).await;
+            assert_eq!(status, 200);
+            open.push(c);
+        }
+    }
+    let peak = peak_mb(&s);
+    println!("SEC-02: {} slow readers of different segments, server {peak} MB at its peak", open.len());
+    assert!(peak < 1400, "{peak} MB");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sec_03_rows_are_bounded_as_json_and_as_arrow() {
+    let s = Stack::start(1).await;
+    let a = s.project("a").await;
+    let idle = reset_peak(&s);
+    // In JSON each of these characters takes six.
+    let sql = "SELECT repeat(chr(1), 10000000) AS s";
+    let v = a.post("/v1/queries", json!({ "sql": sql, "wait_ms": 30000 })).await;
+    assert!(v.body.len() < MB, "a response of {} MB", v.body.len() / MB);
+    let v = v.json();
+    assert_eq!(v["state"], "SUCCEEDED", "{v}");
+    let path = format!("/v1/queries/{}/results", v["id"].as_str().unwrap());
+    a.get(&path).await.fails(400, "RESULT_TOO_LARGE");
+    let page = Api::finish(a.request(Method::GET, &path).header("accept", ARROW)).await;
+    assert_eq!(page.status, 200);
+    assert!(page.body.len() > 10_000_000 && page.body.len() < 11_000_000, "{}", page.body.len());
+
+    // No single row may be larger than one message.
+    assert_eq!(a.error("SELECT repeat('x', 40000000) AS s").await, "RESULT_TOO_LARGE");
+    assert_eq!(a.query("SELECT 1 AS x").await["state"], "SUCCEEDED");
+    let peak = peak_mb(&s);
+    println!("SEC-03: server {idle} MB idle, {peak} MB at its peak");
+    assert!(peak - idle < 200, "{idle} MB, then {peak} MB");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sec_04_every_read_of_a_result_takes_a_place() {
+    let s = Stack::start(1).await;
+    let a = s.project("a").await;
+    // Few bytes in the store, but many for each reader.
+    let large = a.submit("SELECT repeat('x', 15000000) AS s").await;
+    assert_eq!(a.wait_final(&large).await["state"], "SUCCEEDED");
+    // Inline, but 5.4 MB for each reader: two places of 16 MB hold five of them.
+    let small = a.submit("SELECT repeat(chr(1), 900000) AS s").await;
+    assert_eq!(a.wait_final(&small).await["state"], "SUCCEEDED");
+    assert_eq!(s.sql::<i64>("SELECT count(*) FROM query_results WHERE inline_data IS NOT NULL").await, [1]);
+
+    let idle = reset_peak(&s);
+    let mut open = vec![];
+    let mut counts = vec![];
+    for (id, accept) in [(&large, ARROW), (&small, "application/json")] {
+        let path = format!("/v1/queries/{id}/results");
+        let readers = (0..60).map(|_| slow_get(&a, &path, accept));
+        let answers = futures_util::future::join_all(readers).await;
+        assert!(answers.iter().all(|(status, _)| matches!(status, 200 | 429)));
+        counts.push(answers.iter().filter(|(status, _)| *status == 200).count());
+        open.extend(answers);
+        if counts.len() == 1 {
+            // Slow downloads of large results do not hold up ordinary queries.
+            let v = a.post("/v1/queries", json!({ "sql": "SELECT 42 AS x", "wait_ms": 30000 })).await.ok(200);
+            assert_eq!(v["page"]["rows"], json!([[42]]), "{v}");
+        }
+    }
+    let peak = peak_mb(&s);
+    println!("SEC-04: {counts:?} downloads at once in one project, server {idle} MB idle, {peak} MB at its peak");
+    assert!(counts[0] <= 8 && counts[1] <= 6, "{counts:?} downloads at once");
+    assert!(peak - idle < 400, "{idle} MB, then {peak} MB");
+    // Places come back when the clients leave.
+    drop(open);
+    sleep(Duration::from_secs(2)).await;
+    for id in [&large, &small] {
+        let path = format!("/v1/queries/{id}/results");
+        assert_eq!(Api::finish(a.request(Method::GET, &path).header("accept", ARROW)).await.status, 200);
+    }
 }
 
 /// Four projects keep every place for uploads with one byte per second each.
