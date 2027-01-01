@@ -108,7 +108,7 @@ async fn roles_and_grants() {
     let (writer, _) = admin.new_key("writer").await;
 
     // Nothing without a grant.
-    assert_eq!(reader.get("/v1/datasets").await.ok(200), json!({ "datasets": [] }));
+    assert_eq!(reader.get("/v1/datasets").await.ok(200), json!({ "datasets": [], "next": null }));
     assert_eq!(reader.error("SELECT * FROM sales").await, "SQL_NOT_ALLOWED");
     admin
         .send(

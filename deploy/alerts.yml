@@ -80,7 +80,7 @@ groups:
         labels: { severity: ticket }
         annotations: { summary: "Many requests with an unknown or revoked key; the access log has their source" }
       - alert: AqsAccessProbing
-        expr: sum(increase(aqs_http_requests_total{status=~"403|404"}[10m])) > 300
+        expr: sum(increase(aqs_denied_requests_total[10m])) > 300
         labels: { severity: ticket }
         annotations: { summary: "Many requests for things that a key may not see; the access log names the key" }
       - alert: AqsRateLimited

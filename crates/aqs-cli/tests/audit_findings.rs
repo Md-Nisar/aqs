@@ -348,3 +348,45 @@ async fn aud_12_a_key_can_have_an_end() {
     println!("AUD-12: a key for 5 s after 6 s: old secret {old}, new secret {new}");
     assert_eq!((old.as_u16(), new.as_u16()), (401, 401));
 }
+
+/// Found in the fix of AUD-03 by the red team run.
+#[tokio::test(flavor = "multi_thread")]
+async fn aud_15_a_few_projects_cannot_block_the_requests_of_others() {
+    let s = Stack::start(0).await;
+    let other = s.project("other").await;
+    let body = vec![b' '; 50_000];
+    let mut open = vec![];
+    for p in 0..6 {
+        let a = s.project(&format!("p{p}")).await;
+        open.extend(join_all((0..20).map(|_| unfinished_post(&a, "/v1/queries", &body, 2_000_001))).await);
+    }
+    sleep(Duration::from_millis(500)).await;
+    let started = Instant::now();
+    let small = other.post("/v1/queries", json!({ "sql": "SELECT 1" })).await;
+    println!(
+        "AUD-15: a short request while 6 projects send 120 long ones: {} in {:?}",
+        small.status,
+        started.elapsed()
+    );
+    small.ok(202);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    other.post("/v1/queries", json!({ "sql": long_sql(1) })).await.ok(202);
+    drop(open);
+}
+
+/// Found by the red team run: Prometheus computes an increase only from a second value on, so the
+/// first wave of an attack is invisible when a counter does not exist before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn aud_16_counters_behind_alerts_exist_before_the_first_event() {
+    let s = Stack::start(0).await;
+    sleep(Duration::from_secs(1)).await; // until the first round of housekeeping
+    let metrics = s.metrics().await;
+    let alerts = include_str!("../../../deploy/alerts.yml");
+    let used: std::collections::BTreeSet<_> = alerts
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| w.starts_with("aqs_") && w.ends_with("_total") && *w != "aqs_http_requests_total")
+        .collect();
+    let missing: Vec<_> = used.iter().filter(|n| !metrics.contains(&format!("\n{n}"))).collect();
+    println!("AUD-16: {} of {} counters are missing at the start: {missing:?}", missing.len(), used.len());
+    assert!(used.len() > 8 && missing.is_empty());
+}

@@ -5,7 +5,7 @@ mod datasets;
 mod queries;
 
 use crate::{
-    app::{App, Pass, part_of},
+    app::{App, Pass, SMALL_BODY, part_of},
     paced,
 };
 use aqs_core::{AqsError, ErrorCode, Role};
@@ -36,6 +36,9 @@ const MAX_JSON_BODY: usize = 2 << 20;
 /// A JSON body has this long to arrive, and a second more for every `BODY_RATE` bytes.
 const BODY_GRACE: Duration = Duration::from_secs(15);
 const BODY_RATE: usize = 64 << 10;
+
+/// Statuses that many requests get when someone looks for what a key may not see.
+pub const DENIED: [&str; 2] = ["403", "404"];
 
 /// Most entries of a list in one answer.
 const MAX_LIST: i64 = 1000;
@@ -101,7 +104,11 @@ impl<T: DeserializeOwned> FromRequest<App> for Body<T> {
         let length = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok());
         // Larger ones are refused before they are read.
         let length = length.unwrap_or(MAX_JSON_BODY).min(MAX_JSON_BODY);
-        let _place = app.bodies.enter(owner, part_of(length, MAX_JSON_BODY)).await?;
+        let _place = if length > SMALL_BODY {
+            app.bodies.enter(owner, part_of(length, MAX_JSON_BODY)).await?
+        } else {
+            app.small_bodies.enter(owner, part_of(length, SMALL_BODY)).await?
+        };
         let limit = BODY_GRACE + Duration::from_secs((length / BODY_RATE) as u64);
         let Ok(body) = tokio::time::timeout(limit, Json::<T>::from_request(req, app)).await else {
             counter!("aqs_slow_bodies_total").increment(1);
@@ -386,7 +393,11 @@ async fn observe(State(app): State<App>, mut req: Request, next: Next) -> Respon
         organization = who.map(|w| tracing::field::display(w.org_id)),
         "request"
     );
-    counter!("aqs_http_requests_total", "method" => method, "route" => route.clone(), "status" => status).increment(1);
+    counter!("aqs_http_requests_total", "method" => method, "route" => route.clone(), "status" => status.clone())
+        .increment(1);
+    if let Some(status) = DENIED.iter().find(|s| **s == status) {
+        counter!("aqs_denied_requests_total", "status" => *status).increment(1);
+    }
     histogram!("aqs_http_request_seconds", "method" => method, "route" => route)
         .record(started.elapsed().as_secs_f64());
     res

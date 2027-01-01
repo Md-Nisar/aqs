@@ -145,7 +145,7 @@ The internal listener is on the loopback address of the server's container. To s
 | Do clients open too much at once? | `aqs_busy_rejections_total{what}`, `aqs_rate_limited_total{who}`, `aqs_slow_bodies_total`, `aqs_slow_downloads_total` |
 | Do projects reach their quotas? | `aqs_quota_projects{quota,level}`: `warning` from 80%, `reached` from 100%; `aqs_quota_rejections_total{what}` |
 | Is memory close to the limit? | `aqs_worker_peak_rss_bytes` next to `aqs_worker_engine_memory_bytes` |
-| Is someone probing? | `aqs_auth_failures_total`, `aqs_http_requests_total{status="403"}`, `aqs_policy_refusals_total`; then see [Attacks](#attacks) |
+| Is someone probing? | `aqs_auth_failures_total`, `aqs_denied_requests_total{status}`, `aqs_policy_refusals_total`; then see [Attacks](#attacks) |
 
 Metrics carry no project or query IDs. Logs do: search for `request_id` or `query`.
 

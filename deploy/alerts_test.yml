@@ -25,9 +25,9 @@ tests:
   - name: AqsAccessProbing fires
     interval: 1m
     input_series:
-      - series: 'aqs_http_requests_total{status="403",route="/v1/keys"}'
+      - series: 'aqs_denied_requests_total{status="403"}'
         values: '0+10x20'
-      - series: 'aqs_http_requests_total{status="404",route="/v1/queries/{id}"}'
+      - series: 'aqs_denied_requests_total{status="404"}'
         values: '0+40x20'
     alert_rule_test:
       - eval_time: 10m
@@ -38,9 +38,9 @@ tests:
   - name: AqsAccessProbing stays quiet in normal use
     interval: 1m
     input_series:
-      - series: 'aqs_http_requests_total{status="403",route="/v1/keys"}'
+      - series: 'aqs_denied_requests_total{status="403"}'
         values: '0+5x20'
-      - series: 'aqs_http_requests_total{status="404",route="/v1/queries/{id}"}'
+      - series: 'aqs_denied_requests_total{status="404"}'
         values: '0+5x20'
     alert_rule_test:
       - eval_time: 10m

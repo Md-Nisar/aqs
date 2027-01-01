@@ -44,9 +44,14 @@ impl Job {
 const STRANGER_RATE: i32 = 10;
 const STRANGER_BURST: i32 = 100;
 
-/// Places for JSON bodies of the full size, which are 2 MB.
-const BODIES: usize = 64;
-const BODIES_PER_PROJECT: usize = 16;
+/// Places for JSON bodies of the full size, which are 2 MB. It takes 16 projects to fill them.
+const BODIES: usize = 96;
+const BODIES_PER_PROJECT: usize = 6;
+/// Bodies up to 64 KB, which is nearly all of them, have their own places, so that long ones
+/// cannot block them. Together they can have 128 MB, and 8 MB in one project.
+pub const SMALL_BODY: usize = 64 << 10;
+const SMALL_BODIES: usize = 2048;
+const SMALL_BODIES_PER_PROJECT: usize = 128;
 const REPORTS: usize = 4;
 
 /// SQL up to this size is accepted when the storage of a project is full, so that it can still
@@ -105,6 +110,7 @@ pub struct Pass(#[allow(dead_code)] OwnedSemaphorePermit, #[allow(dead_code)] Ow
 
 impl Gate {
     fn new(what: &'static str, all: usize, per_project: usize) -> Self {
+        counter!("aqs_busy_rejections_total", "what" => what).increment(0);
         let projects =
             moka::sync::Cache::builder().max_capacity(10_000).time_to_idle(Duration::from_secs(3600)).build();
         Self { what, all: Arc::new(Semaphore::new(all * WHOLE as usize)), per_project, projects }
@@ -158,8 +164,9 @@ pub struct AppState {
     /// Answers from inline results. Apart from `reads`, so that slow downloads of large
     /// results do not hold up ordinary queries.
     pub small_reads: Gate,
-    /// JSON bodies that are being received.
+    /// JSON bodies that are being received, above and up to [`SMALL_BODY`].
     pub bodies: Gate,
+    pub small_bodies: Gate,
     /// Requests that add up everything a project has. So few that the connections to the
     /// database are never all busy with them.
     pub reports: Gate,
@@ -205,6 +212,7 @@ impl AppState {
                 cfg.results.max_concurrent_reads_per_project,
             ),
             bodies: Gate::new("request bodies", BODIES, BODIES_PER_PROJECT),
+            small_bodies: Gate::new("small request bodies", SMALL_BODIES, SMALL_BODIES_PER_PROJECT),
             reports: Gate::new("reports", REPORTS, 1),
             deps_tx,
             deps_rx,
