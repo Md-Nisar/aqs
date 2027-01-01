@@ -245,12 +245,26 @@ async fn sec_05_downloads_that_are_not_read_lose_their_place() {
     }
     let arrow = || Api::finish(a.request(Method::GET, &path).header("accept", ARROW));
     assert_eq!(arrow().await.status, 429);
-    let freed = async { while arrow().await.status != 200 {} };
+    // A place also comes back when a client was sent everything, so wait for the server's count.
+    let none = |m: &str| !m.lines().any(|l| l.starts_with("aqs_slow_downloads_total ") && !l.ends_with(" 0"));
+    let freed = async {
+        while none(&s.metrics().await) {
+            sleep(Duration::from_millis(200)).await;
+        }
+        while arrow().await.status != 200 {}
+    };
     tokio::time::timeout(Duration::from_secs(40), freed).await.expect("the places stay taken");
-    // The client sees that the answer is not complete.
-    let mut rest = vec![];
-    let _ = open[0].read_to_end(&mut rest).await;
-    assert!(rest.len() < 15_000_000, "{}", rest.len());
+    // The clients that lost their place see that the answer is not complete. One that was sent
+    // more may still have its place: it gets everything, and its connection stays open.
+    let mut cut = 0;
+    for c in &mut open {
+        let mut rest = vec![];
+        let mut answer = c.take(15_000_000);
+        let read = tokio::time::timeout(Duration::from_secs(20), answer.read_to_end(&mut rest));
+        let _ = read.await.expect("neither more data nor an end");
+        cut += usize::from(rest.len() < 15_000_000);
+    }
+    assert!(cut > 0, "every client got the whole answer");
 }
 
 /// Four projects keep every place for uploads with one byte per second each.

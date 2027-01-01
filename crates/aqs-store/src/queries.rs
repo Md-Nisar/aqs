@@ -38,6 +38,7 @@ pub enum Submitted {
     Replay(Uuid),
 }
 
+/// A query without its SQL, which can be 2 MB: see [`Db::query_text`].
 #[derive(Debug, Clone)]
 pub struct QueryRow {
     pub id: Uuid,
@@ -45,7 +46,6 @@ pub struct QueryRow {
     pub api_key_id: Uuid,
     pub state: String,
     pub attempt: i32,
-    pub sql_encrypted: Option<Vec<u8>>,
     pub sql_fingerprint: Vec<u8>,
     pub timeout_ms: i64,
     pub max_result_bytes: i64,
@@ -58,6 +58,14 @@ pub struct QueryRow {
     pub error_message: Option<String>,
     pub retryable: bool,
     pub dataset_versions: Json<Vec<UsedVersion>>,
+}
+
+/// What the queue needs to know about a query.
+#[derive(Debug, Clone)]
+pub struct WaitingQuery {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub deadline: OffsetDateTime,
 }
 
 impl QueryRow {
@@ -212,9 +220,9 @@ impl Db {
             }
         }
         sqlx::query!(
-            "INSERT INTO queries (id, created_at, project_id, api_key_id, state, sql_encrypted, sql_fingerprint,
-               timeout_ms, max_result_bytes, deadline)
-             VALUES ($1, $2, $3, $4, 'QUEUED', $5, $6, $7, $8, $9)",
+            "INSERT INTO queries (id, created_at, project_id, api_key_id, state, sql_encrypted, sql_bytes,
+               sql_fingerprint, timeout_ms, max_result_bytes, deadline)
+             VALUES ($1, $2, $3, $4, 'QUEUED', $5, octet_length($5::bytea), $6, $7, $8, $9)",
             q.id,
             partition_time(q.id)?,
             q.project_id,
@@ -375,7 +383,7 @@ impl Db {
         let mut tx = self.begin(Scope::Project(project)).await?;
         sqlx::query_as!(
             QueryRow,
-            r#"SELECT id, project_id, api_key_id, state, attempt, sql_encrypted, sql_fingerprint, timeout_ms,
+            r#"SELECT id, project_id, api_key_id, state, attempt, sql_fingerprint, timeout_ms,
                  max_result_bytes, deadline, created_at, started_at, finished_at, cancel_requested_at, error_code,
                  error_message, retryable, dataset_versions AS "dataset_versions: Json<Vec<UsedVersion>>"
                FROM queries WHERE id = $1 AND created_at = $2 AND project_id = $3"#,
@@ -386,6 +394,20 @@ impl Db {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| AqsError::not_found("query").into())
+    }
+
+    /// The encrypted SQL and parameters, until they are purged.
+    pub async fn query_text(&self, project: Uuid, id: Uuid) -> StoreResult<Option<Vec<u8>>> {
+        let mut tx = self.begin(Scope::Project(project)).await?;
+        Ok(sqlx::query_scalar!(
+            "SELECT sql_encrypted FROM queries WHERE id = $1 AND created_at = $2 AND project_id = $3",
+            id,
+            partition_time(id)?,
+            project
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten())
     }
 
     /// Newest first. `key` limits the list to queries submitted by that key.
@@ -401,7 +423,7 @@ impl Db {
         let before_time = before.map(partition_time).transpose()?;
         Ok(sqlx::query_as!(
             QueryRow,
-            r#"SELECT id, project_id, api_key_id, state, attempt, sql_encrypted, sql_fingerprint, timeout_ms,
+            r#"SELECT id, project_id, api_key_id, state, attempt, sql_fingerprint, timeout_ms,
                  max_result_bytes, deadline, created_at, started_at, finished_at, cancel_requested_at, error_code,
                  error_message, retryable, dataset_versions AS "dataset_versions: Json<Vec<UsedVersion>>"
                FROM queries
@@ -483,7 +505,7 @@ impl Db {
 
     /// Start-up recovery: whatever was running is failed as retryable, and the queries
     /// still queued are returned in submission order.
-    pub async fn recover_queries(&self, write_grace: time::Duration) -> StoreResult<(u64, Vec<QueryRow>)> {
+    pub async fn recover_queries(&self, write_grace: time::Duration) -> StoreResult<(u64, Vec<WaitingQuery>)> {
         let mut tx = self.begin(Scope::System).await?;
         let error = AqsError::new(ErrorCode::ServerRestarted, "the server restarted while the query was running");
         let failed = sqlx::query_scalar!(
@@ -507,11 +529,8 @@ impl Db {
         .fetch_one(&mut *tx)
         .await? as u64;
         let queued = sqlx::query_as!(
-            QueryRow,
-            r#"SELECT id, project_id, api_key_id, state, attempt, sql_encrypted, sql_fingerprint, timeout_ms,
-                 max_result_bytes, deadline, created_at, started_at, finished_at, cancel_requested_at, error_code,
-                 error_message, retryable, dataset_versions AS "dataset_versions: Json<Vec<UsedVersion>>"
-               FROM queries WHERE state = 'QUEUED' ORDER BY created_at, id"#
+            WaitingQuery,
+            "SELECT id, project_id, deadline FROM queries WHERE state = 'QUEUED' ORDER BY created_at, id"
         )
         .fetch_all(&mut *tx)
         .await?;

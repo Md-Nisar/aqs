@@ -26,6 +26,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 const ROWS_PER_BATCH: usize = 16 * 1024;
+const MANIFEST_CACHE: u64 = 16 << 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Segment {
@@ -282,11 +283,19 @@ impl ResultReader {
         let segments = moka::future::Cache::builder()
             .max_capacity(cache_bytes)
             .weigher(|_, s: &SegmentRows| {
-                s.1.iter().map(|b| b.get_array_memory_size()).sum::<usize>().try_into().unwrap_or(u32::MAX)
+                let rows = s.1.iter().map(|b| b.get_array_memory_size()).sum::<usize>();
+                u32::try_from(rows + s.0.fields().size()).unwrap_or(u32::MAX)
             })
             .time_to_idle(std::time::Duration::from_secs(300))
             .build();
-        Self { objects, secrets, segments, manifests: moka::future::Cache::new(1000) }
+        let manifests = moka::future::Cache::builder()
+            .max_capacity(MANIFEST_CACHE)
+            .weigher(|_, m: &Arc<Manifest>| {
+                let bytes = aqs_core::columns_size(&m.columns) + 200 * (1 + m.segments.len());
+                u32::try_from(bytes).unwrap_or(u32::MAX)
+            })
+            .build();
+        Self { objects, secrets, segments, manifests }
     }
 
     async fn segment(&self, key: &str) -> Result<SegmentRows, AqsError> {

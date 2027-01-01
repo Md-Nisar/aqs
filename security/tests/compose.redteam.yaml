@@ -1,0 +1,15 @@
+# Used by red_team.py on top of compose.yaml and compose.https.yaml, never in production.
+services:
+  server:
+    environment:
+      AQS_INTERNAL_LISTEN: 0.0.0.0:9090
+    # A way around the proxy, for attacks that its limits per address would hide.
+    ports: ["${DIRECT_BIND:?}:8080"]
+
+  prometheus:
+    image: prom/prometheus@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
+    volumes:
+      - ./security/tests/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/alerts.yml:/etc/prometheus/alerts.yml:ro
+    networks: [metadata]
+    depends_on: [server]

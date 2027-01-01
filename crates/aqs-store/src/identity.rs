@@ -46,6 +46,25 @@ pub struct ApiKey {
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339::option")]
     pub revoked_at: Option<OffsetDateTime>,
+    /// When its last secret ends. `null` if that has no end, or if there is none.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub expires_at: Option<OffsetDateTime>,
+}
+
+/// A key that manages an organization, as the operator sees it.
+#[derive(Debug, Clone)]
+pub struct OrgKey {
+    pub org_id: Uuid,
+    pub organization: String,
+    pub id: Uuid,
+    pub name: String,
+    pub created_at: OffsetDateTime,
+    pub revoked_at: Option<OffsetDateTime>,
+}
+
+/// When a secret ends that is made now.
+fn end_of(lifetime_secs: Option<i64>) -> Option<OffsetDateTime> {
+    lifetime_secs.map(|s| OffsetDateTime::now_utc() + time::Duration::seconds(s))
 }
 
 fn role(s: &str) -> StoreResult<Role> {
@@ -58,24 +77,27 @@ async fn insert_key(
     project: Option<Uuid>,
     name: &str,
     role: Role,
+    lifetime_secs: Option<i64>,
     secret: &NewSecret<'_>,
 ) -> StoreResult<Uuid> {
     let id = new_id();
     sqlx::query!(
-        "INSERT INTO api_keys (id, org_id, project_id, name, role) VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO api_keys (id, org_id, project_id, name, role, lifetime_secs) VALUES ($1, $2, $3, $4, $5, $6)",
         id,
         org,
         project,
         name,
-        role.as_str()
+        role.as_str(),
+        lifetime_secs
     )
     .execute(&mut **tx)
     .await?;
     sqlx::query!(
-        "INSERT INTO api_key_secrets (prefix, api_key_id, digest) VALUES ($1, $2, $3)",
+        "INSERT INTO api_key_secrets (prefix, api_key_id, digest, expires_at) VALUES ($1, $2, $3, $4)",
         secret.prefix,
         id,
-        secret.digest
+        secret.digest,
+        end_of(lifetime_secs)
     )
     .execute(&mut **tx)
     .await?;
@@ -130,7 +152,7 @@ impl Db {
         let mut tx = self.begin(Scope::System).await?;
         let org = new_id();
         sqlx::query!("INSERT INTO organizations (id, name) VALUES ($1, $2)", org, name).execute(&mut *tx).await?;
-        insert_key(&mut tx, org, None, "bootstrap", Role::OrgAdmin, &secret).await?;
+        insert_key(&mut tx, org, None, "bootstrap", Role::OrgAdmin, None, &secret).await?;
         tx.commit().await?;
         Ok(org)
     }
@@ -139,16 +161,23 @@ impl Db {
     pub async fn create_project(&self, org: Uuid, name: &str, secret: NewSecret<'_>) -> StoreResult<(Uuid, Uuid)> {
         let mut tx = self.begin(Scope::System).await?;
         let project = insert_project(&mut tx, org, name).await?;
-        let key = insert_key(&mut tx, org, Some(project), "admin", Role::Admin, &secret).await?;
+        let key = insert_key(&mut tx, org, Some(project), "admin", Role::Admin, None, &secret).await?;
         tx.commit().await?;
         Ok((project, key))
     }
 
-    pub async fn list_projects(&self, org: Uuid) -> StoreResult<Vec<Project>> {
+    pub async fn list_projects(&self, org: Uuid, after: Option<Uuid>, limit: i64) -> StoreResult<Vec<Project>> {
         let mut tx = self.begin(Scope::System).await?;
-        Ok(sqlx::query_as!(Project, "SELECT id, name, created_at FROM projects WHERE org_id = $1 ORDER BY id", org)
-            .fetch_all(&mut *tx)
-            .await?)
+        Ok(sqlx::query_as!(
+            Project,
+            "SELECT id, name, created_at FROM projects WHERE org_id = $1 AND ($2::uuid IS NULL OR id > $2)
+             ORDER BY id LIMIT $3",
+            org,
+            after,
+            limit
+        )
+        .fetch_all(&mut *tx)
+        .await?)
     }
 
     /// Fails unless the project belongs to the organization.
@@ -209,23 +238,28 @@ impl Db {
         project: Uuid,
         name: &str,
         role: Role,
+        lifetime_secs: Option<i64>,
         secret: NewSecret<'_>,
     ) -> StoreResult<Uuid> {
         let mut tx = self.begin(Scope::System).await?;
-        let id = insert_key(&mut tx, org, Some(project), name, role, &secret).await?;
+        let id = insert_key(&mut tx, org, Some(project), name, role, lifetime_secs, &secret).await?;
         tx.commit().await?;
         Ok(id)
     }
 
-    pub async fn list_keys(&self, project: Uuid) -> StoreResult<Vec<ApiKey>> {
+    pub async fn list_keys(&self, project: Uuid, after: Option<Uuid>, limit: i64) -> StoreResult<Vec<ApiKey>> {
         let mut tx = self.begin(Scope::System).await?;
         Ok(sqlx::query_as!(
             ApiKey,
             r#"SELECT k.id, k.name, k.role, k.created_at, k.revoked_at,
                  (SELECT count(*) FROM api_key_secrets s WHERE s.api_key_id = k.id
-                    AND k.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at > now())) AS "live_secrets!"
-               FROM api_keys k WHERE k.project_id = $1 ORDER BY k.id"#,
-            project
+                    AND k.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at > now())) AS "live_secrets!",
+                 (SELECT CASE WHEN bool_and(s.expires_at IS NOT NULL) THEN max(s.expires_at) END
+                  FROM api_key_secrets s WHERE s.api_key_id = k.id) AS expires_at
+               FROM api_keys k WHERE k.project_id = $1 AND ($2::uuid IS NULL OR k.id > $2) ORDER BY k.id LIMIT $3"#,
+            project,
+            after,
+            limit
         )
         .fetch_all(&mut *tx)
         .await?)
@@ -240,8 +274,8 @@ impl Db {
         overlap: time::Duration,
     ) -> StoreResult<OffsetDateTime> {
         let mut tx = self.begin(Scope::System).await?;
-        sqlx::query_scalar!(
-            "SELECT id FROM api_keys WHERE id = $1 AND project_id = $2 AND revoked_at IS NULL FOR UPDATE",
+        let lifetime_secs = sqlx::query_scalar!(
+            "SELECT lifetime_secs FROM api_keys WHERE id = $1 AND project_id = $2 AND revoked_at IS NULL FOR UPDATE",
             key,
             project
         )
@@ -262,14 +296,22 @@ impl Db {
             .into());
         }
         let old_expires = OffsetDateTime::now_utc() + overlap;
-        sqlx::query!("UPDATE api_key_secrets SET expires_at = $2 WHERE api_key_id = $1", key, old_expires)
-            .execute(&mut *tx)
-            .await?;
+        // Never later than it would have ended anyway.
+        let old_expires = sqlx::query_scalar!(
+            r#"UPDATE api_key_secrets SET expires_at = least(expires_at, $2) WHERE api_key_id = $1
+               RETURNING expires_at AS "t!""#,
+            key,
+            old_expires
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(old_expires);
         sqlx::query!(
-            "INSERT INTO api_key_secrets (prefix, api_key_id, digest) VALUES ($1, $2, $3)",
+            "INSERT INTO api_key_secrets (prefix, api_key_id, digest, expires_at) VALUES ($1, $2, $3, $4)",
             secret.prefix,
             key,
-            secret.digest
+            secret.digest,
+            end_of(lifetime_secs)
         )
         .execute(&mut *tx)
         .await?;
@@ -293,5 +335,44 @@ impl Db {
         sqlx::query!("DELETE FROM api_key_secrets WHERE api_key_id = $1", key).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// The keys of all organizations. For the operator: no API request can ask for them.
+    pub async fn list_org_keys(&self) -> StoreResult<Vec<OrgKey>> {
+        let mut tx = self.begin(Scope::System).await?;
+        Ok(sqlx::query_as!(
+            OrgKey,
+            "SELECT o.id AS org_id, o.name AS organization, k.id, k.name, k.created_at, k.revoked_at
+             FROM api_keys k JOIN organizations o ON o.id = k.org_id WHERE k.role = 'org_admin' ORDER BY o.id, k.id"
+        )
+        .fetch_all(&mut *tx)
+        .await?)
+    }
+
+    pub async fn create_org_key(&self, org: Uuid, name: &str, secret: NewSecret<'_>) -> StoreResult<Uuid> {
+        let mut tx = self.begin(Scope::System).await?;
+        sqlx::query_scalar!("SELECT id FROM organizations WHERE id = $1", org)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| AqsError::not_found("organization"))?;
+        let id = insert_key(&mut tx, org, None, name, Role::OrgAdmin, None, &secret).await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// Returns the organization. A running server notices within 10 seconds.
+    pub async fn revoke_org_key(&self, key: Uuid) -> StoreResult<Uuid> {
+        let mut tx = self.begin(Scope::System).await?;
+        let org = sqlx::query_scalar!(
+            "UPDATE api_keys SET revoked_at = now() WHERE id = $1 AND role = 'org_admin' AND revoked_at IS NULL
+             RETURNING org_id",
+            key
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AqsError::not_found("organization key"))?;
+        sqlx::query!("DELETE FROM api_key_secrets WHERE api_key_id = $1", key).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(org)
     }
 }

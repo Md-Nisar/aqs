@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO queries (id, created_at, project_id, api_key_id, state, sql_encrypted, sql_bytes,\n               sql_fingerprint, timeout_ms, max_result_bytes, deadline)\n             VALUES ($1, $2, $3, $4, 'QUEUED', $5, octet_length($5::bytea), $6, $7, $8, $9)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Bytea",
+        "Int8",
+        "Int8",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "64f6cebbb4d24cca34f6160a7923462af21891e0f99558caf37443ce03a6029e"
+}

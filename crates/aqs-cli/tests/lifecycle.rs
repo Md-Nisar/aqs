@@ -633,7 +633,8 @@ async fn storage_quota_holds_and_keeps_data_readable() {
         ))
         .await;
     let q = quotas().await;
-    assert_eq!(q["stored_bytes"], json!({ "current": sizes[1], "replaced": sizes[0], "uploads": 0, "results": 0 }));
+    let expected = json!({ "current": sizes[1], "replaced": sizes[0], "uploads": 0, "results": 0, "sql": 0 });
+    assert_eq!(q["stored_bytes"], expected);
 
     // A full project can still read, but not store a large result.
     s.set_limits(&a, json!({ "max_stored_bytes": 1 })).await;

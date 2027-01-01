@@ -20,6 +20,7 @@ pub use config::ServerConfig;
 use crate::{app::AppState, secrets::Secrets};
 use anyhow::Context;
 use aqs_store::{Db, Objects};
+use metrics::counter;
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
 use std::{net::SocketAddr, time::Duration};
 use tokio::{net::TcpListener, signal::unix};
@@ -28,12 +29,38 @@ use tokio_util::sync::CancellationToken;
 const SECONDS: &[f64] = &[0.005, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0, 1800.0];
 const BYTES: &[f64] = &[1e6, 1e7, 1e8, 2.5e8, 5e8, 1e9, 2e9, 4e9, 8e9, 1.6e10, 6.4e10];
 
+/// Makes the counters behind alerts exist. Prometheus sees an increase only from the second
+/// value on, so otherwise the first wave of an attack after a start would raise no alert.
+/// Those of gates and of housekeeping steps start where they are used.
+fn start_counters() {
+    for name in [
+        "aqs_auth_failures_total",
+        "aqs_policy_refusals_total",
+        "aqs_queue_rejections_total",
+        "aqs_slow_bodies_total",
+        "aqs_slow_downloads_total",
+        "aqs_worker_kills_total",
+    ] {
+        counter!(name).increment(0);
+    }
+    for who in ["stranger", "project", "organization"] {
+        counter!("aqs_rate_limited_total", "who" => who).increment(0);
+    }
+    for status in api::DENIED {
+        counter!("aqs_denied_requests_total", "status" => status).increment(0);
+    }
+    for reason in ["out_of_memory", "killed", "exited", "guard_lost"] {
+        counter!("aqs_worker_exits_total", "reason" => reason).increment(0);
+    }
+}
+
 pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
     let metrics = PrometheusBuilder::new()
         .set_buckets_for_metric(Matcher::Suffix("_seconds".into()), SECONDS)?
         .set_buckets_for_metric(Matcher::Suffix("_bytes".into()), BYTES)?
         .set_buckets_for_metric(Matcher::Full("aqs_files_per_query".into()), &[1.0, 5.0, 20.0, 100.0, 500.0, 2000.0])?
         .install_recorder()?;
+    start_counters();
     let secrets = Secrets::new(&cfg.secrets.master_key)?;
     let objects = Objects::new(&cfg.storage)?;
     let db = Db::connect(&cfg.database.url, cfg.database.max_connections).await.context("PostgreSQL")?;

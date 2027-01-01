@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, version, state, mode, schema AS \"schema: Json<Vec<ColumnInfo>>\", row_count, byte_count,\n                 warnings AS \"warnings: Json<Vec<String>>\", error_code, error_message, created_at, finished_at,\n                 replaced_at, purged_at\n               FROM dataset_versions WHERE project_id = $1 AND dataset_id = $2 ORDER BY version DESC",
+  "query": "SELECT id, version, state, mode, schema AS \"schema: Json<Vec<ColumnInfo>>\", row_count, byte_count,\n                     warnings AS \"warnings: Json<Vec<String>>\", error_code, error_message, created_at, finished_at,\n                     replaced_at, purged_at\n                   FROM dataset_versions\n                   WHERE project_id = $1 AND dataset_id = $2 AND ($3::int IS NULL OR version < $3)\n                   ORDER BY version DESC LIMIT $4",
   "describe": {
     "columns": [
       {
@@ -161,7 +161,9 @@
     "parameters": {
       "Left": [
         "Uuid",
-        "Uuid"
+        "Uuid",
+        "Int4",
+        "Int8"
       ]
     },
     "nullable": [
@@ -181,5 +183,5 @@
       true
     ]
   },
-  "hash": "8dca78407340a4a467161b37a4dbaba3c77c3838949712406fc25fa5f5bfac44"
+  "hash": "682873502abd5abe50b17a15cc71b81f68414aea6ec655ca64c7d8daeee92882"
 }

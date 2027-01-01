@@ -66,6 +66,21 @@ pub struct ColumnInfo {
     pub data_type: String,
 }
 
+/// At least what the columns take as JSON.
+#[must_use]
+pub fn columns_size(columns: &[ColumnInfo]) -> usize {
+    let text = |s: &str| -> usize {
+        s.chars()
+            .map(|c| match c {
+                c if c.is_control() => 6,
+                '"' | '\\' => 2,
+                c => c.len_utf8(),
+            })
+            .sum()
+    };
+    columns.iter().map(|c| 24 + text(&c.name) + text(&c.data_type)).sum()
+}
+
 /// Dataset names become view names, so keep them to plain lower-case identifiers.
 pub fn validate_dataset_name(name: &str) -> Result<()> {
     let mut chars = name.chars();

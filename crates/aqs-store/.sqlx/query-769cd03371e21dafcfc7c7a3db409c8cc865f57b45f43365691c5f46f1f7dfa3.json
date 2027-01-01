@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT sql_encrypted FROM queries WHERE id = $1 AND created_at = $2 AND project_id = $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "sql_encrypted",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "queries",
+            "name": "sql_encrypted"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "769cd03371e21dafcfc7c7a3db409c8cc865f57b45f43365691c5f46f1f7dfa3"
+}

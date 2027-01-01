@@ -112,8 +112,8 @@ async fn drain<F: Future<Output = StoreResult<u64>>>(mut step: impl FnMut() -> F
 }
 
 fn report(step: &'static str, r: StoreResult<()>) {
+    counter!("aqs_housekeeping_failures_total", "step" => step).increment(r.is_err().into());
     if let Err(e) = r {
-        counter!("aqs_housekeeping_failures_total", "step" => step).increment(1);
         tracing::warn!(step, error = %e, "housekeeping failed, trying again later");
     }
 }

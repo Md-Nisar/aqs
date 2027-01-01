@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, name, created_at FROM projects WHERE org_id = $1 ORDER BY id",
+  "query": "SELECT id, project_id, deadline FROM queries WHERE state = 'QUEUED' ORDER BY created_at, id",
   "describe": {
     "columns": [
       {
@@ -9,38 +9,36 @@
         "type_info": "Uuid",
         "origin": {
           "Table": {
-            "table": "projects",
+            "table": "queries",
             "name": "id"
           }
         }
       },
       {
         "ordinal": 1,
-        "name": "name",
-        "type_info": "Text",
+        "name": "project_id",
+        "type_info": "Uuid",
         "origin": {
           "Table": {
-            "table": "projects",
-            "name": "name"
+            "table": "queries",
+            "name": "project_id"
           }
         }
       },
       {
         "ordinal": 2,
-        "name": "created_at",
+        "name": "deadline",
         "type_info": "Timestamptz",
         "origin": {
           "Table": {
-            "table": "projects",
-            "name": "created_at"
+            "table": "queries",
+            "name": "deadline"
           }
         }
       }
     ],
     "parameters": {
-      "Left": [
-        "Uuid"
-      ]
+      "Left": []
     },
     "nullable": [
       false,
@@ -48,5 +46,5 @@
       false
     ]
   },
-  "hash": "6d4425b0fb349e82de61905855c029a48d29b1eb70265bc44e269ec36cfe8502"
+  "hash": "132d265aa56fddbb01870add8b32f69d229a73ccec874a2840c4d4fe6d394971"
 }
