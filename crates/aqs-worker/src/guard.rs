@@ -31,7 +31,9 @@ pub async fn run(cfg: WorkerConfig) -> anyhow::Result<()> {
     let mut waiting = false;
     loop {
         clean_spill(&cfg.spill_dir)?;
-        memory_released().await;
+        if alone() {
+            memory_released().await;
+        }
         let started = Instant::now();
         let ordered = match generation(&cfg).await {
             Ok(ordered) => {
@@ -92,7 +94,7 @@ async fn generation(cfg: &WorkerConfig) -> anyhow::Result<bool> {
             (child.wait().await?, order.is_ok())
         }
     };
-    if std::process::id() == 1 {
+    if alone() {
         // Everything else in the container's PID namespace.
         let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(-1), nix::sys::signal::Signal::SIGKILL);
     }
@@ -115,6 +117,12 @@ fn clean_spill(dir: &Path) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether this container has nothing but the guard and its engines. Otherwise, as in tests, other
+/// processes and their memory are none of its business.
+fn alone() -> bool {
+    std::process::id() == 1
 }
 
 /// Waits until the kernel has taken back the memory of the last engine. A monitoring program that
