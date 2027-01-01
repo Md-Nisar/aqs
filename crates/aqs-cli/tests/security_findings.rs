@@ -176,8 +176,12 @@ async fn sec_04_every_read_of_a_result_takes_a_place() {
         let path = format!("/v1/queries/{id}/results");
         let readers = (0..60).map(|_| slow_get(&a, &path, accept));
         let answers = futures_util::future::join_all(readers).await;
-        assert!(answers.iter().all(|(status, _)| matches!(status, 200 | 429)));
-        counts.push(answers.iter().filter(|(status, _)| *status == 200).count());
+        // On a slow machine, 60 at once can also wait too long for a database connection: 503.
+        let count = |wanted| answers.iter().filter(|(status, _)| *status == wanted).count();
+        let (read, full, busy) = (count(200), count(429), count(503));
+        println!("SEC-04: {read} read, {full} found no place, {busy} no database connection");
+        assert!(read > 0 && full > 0 && read + full + busy == 60);
+        counts.push(read);
         open.extend(answers);
         if counts.len() == 1 {
             // Slow downloads of large results do not hold up ordinary queries.

@@ -75,11 +75,11 @@ Scanners (`cargo audit`, Trivy, gitleaks, Semgrep) found none of these. What the
 
 | Release build | Original | Fixed |
 | --- | --- | --- |
-| Checks that held | 87 of 103 | 105 of 105 |
+| Checks that held | 87 of 103 | 107 of 107 |
 | Server memory during 24 lists of 80 long queries | 1,810 and 2,066 MB | 178 and 190 MB |
 | Slow requests still open after the attack | 300 of 300 | 0 |
 
-The original has fewer checks because two steps end early without the new functions. Its run used the new Compose and alert files, so the missing log limits do not show there. Several of its 16 broken checks have the same cause. Full lists: [before](evidence/red-team-before.md), [after](evidence/red-team-after.md).
+The original has fewer checks because two steps end early without the new functions, and two checks were added later. Its run used the new Compose and alert files, so the missing log limits do not show there. Several of its 16 broken checks have the same cause. Full lists: [before](evidence/red-team-before.md), [after](evidence/red-team-after.md).
 
 **What the victim did notice:** with both workers busy with the attacker's heavy queries, one of its queries waited 4 seconds. That is missing capacity, not a flaw; the default is 4 workers.
 
@@ -116,16 +116,16 @@ The original has fewer checks because two steps end early without the new functi
 | Test | Covers | In CI |
 | --- | --- | --- |
 | [`audit_findings.rs`](../crates/aqs-cli/tests/audit_findings.rs) | AUD-01 to AUD-08, AUD-10 to AUD-13, AUD-15, AUD-16 | Each commit |
-| [`red_team.py`](tests/red_team.py) | 105 attacks, alerts and drills against the image, about 3 minutes | Each commit |
+| [`red_team.py`](tests/red_team.py) | 107 attacks, alerts and drills against the image, about 3 minutes | Each commit |
 | [`alerts_test.yml`](../deploy/alerts_test.yml) | AUD-09: each alert fires, and stays quiet in normal use | Each commit |
 | `isolation.rs` | Who may call each of the 33 operations | Each commit |
 
 ```sh
-scripts/test.sh                                   # 138 tests, needs Docker
+scripts/test.sh                                   # 141 tests, needs Docker
 docker build -t aqs:local . && python3 security/tests/red_team.py
 ```
 
-All passed here. On GitHub, the jobs `test`, `supply-chain` and `image` passed for commit `6aa4882`, with the red team at 105 held and 0 broken. The `coverage` job of that run was stopped by its time limit, because of a race in an older test: [PROGRESS.md](PROGRESS.md#tests-that-depend-on-the-speed-of-the-machine). Measurements: [audit-findings.txt](evidence/audit-findings.txt).
+All passed here and run on GitHub for each commit. Some tests failed there at first, because they depended on the speed of the machine: [PROGRESS.md](PROGRESS.md#tests-that-depend-on-the-speed-of-the-machine). Measurements: [audit-findings.txt](evidence/audit-findings.txt).
 
 ## 8. Remaining risks
 

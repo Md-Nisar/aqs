@@ -636,6 +636,23 @@ def exhaustion(w):
             s.close()
     v.report("60 readers that never read", "closed after 8 s")
     with Victim(w) as v:
+        # Results in the database are read before they take a place: 200 at once, 5 MB each as JSON.
+        q = sql(w.b, "SELECT repeat(chr(1), 900000) AS a").v["id"]
+        readers, statuses = [], collections.Counter()
+        for _ in range(200):
+            s = socket.create_connection(("127.0.0.1", DIRECT), 10)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            s.sendall(f"GET /v1/queries/{q}/results HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {w.b}\r\nAccept: application/json\r\n\r\n".encode())
+            readers.append(s)
+        for s in readers:
+            s.settimeout(20)
+            statuses[s.recv(12)[9:].decode()] += 1
+        for s in readers:
+            s.close()
+    v.report("200 readers of a small result that is large as JSON", f"answers {dict(statuses)}")
+    # Not how many succeed: the network buffers a whole answer, so places come back quickly.
+    attack("...and they do not use up the database connections", statuses["429"] > 0 and set(statuses) <= {"200", "429"}, dict(statuses))
+    with Victim(w) as v:
         names = ", ".join("'" + "\x01" * 200 + f"{i}' := {i}" for i in range(4))
         wide = "WITH a0 AS (SELECT {" + ", ".join(f"'{'x' * 900}{i}': 1" for i in range(2)) + "} AS s)"
         for i in range(1, 11):
