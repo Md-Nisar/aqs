@@ -1,11 +1,11 @@
-use super::{ApiResult, Body, Caller, ErrorBody, Params, Path, audited};
+use super::{ApiResult, Body, Caller, ErrorBody, Params, Path, audited, encode, held, sized_json};
 use crate::{
     app::{App, Pass, WHOLE, part_of},
-    json, paced,
+    json,
     results::{Page, arrow_stream, batch_bytes},
     scheduler::SavedRequest,
 };
-use aqs_core::{AqsError, ColumnInfo, ErrorCode, QueryState, id::new_id};
+use aqs_core::{AqsError, ColumnInfo, ErrorCode, QueryState, columns_size, id::new_id};
 use aqs_protocol::Param;
 use aqs_store::{
     queries::{Cancel, Idempotency, NewQuery, QueryRow, ResultRow, Submitted, UsedVersion},
@@ -15,7 +15,7 @@ use arrow::array::RecordBatch;
 use axum::{
     Json,
     extract::State,
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,7 @@ use time::OffsetDateTime;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
+const JSON: &str = "application/json";
 const ARROW: &str = "application/vnd.apache.arrow.stream";
 const DEFAULT_PAGE: u64 = 1000;
 const MAX_PAGE: u64 = 100_000;
@@ -143,20 +144,17 @@ fn param(raw: &RawValue) -> Result<Param, AqsError> {
     })
 }
 
-fn view(
-    app: &App,
-    caller: &Caller,
-    q: &QueryRow,
-    r: Option<&ResultRow>,
-    with_sql: bool,
-) -> Result<QueryView, AqsError> {
-    let sql = q
-        .sql_encrypted
-        .as_deref()
-        .filter(|_| with_sql && (caller.is_admin() || caller.principal.key_id == q.api_key_id))
-        .and_then(|d| app.secrets.decrypt(q.id, d))
-        .and_then(|d| serde_json::from_slice::<SavedRequest>(&d).ok())
-        .map(|s| s.sql);
+/// The SQL of a query, for those who may see it.
+async fn sql_text(app: &App, caller: &Caller, q: &QueryRow) -> Result<Option<String>, AqsError> {
+    if !caller.is_admin() && caller.principal.key_id != q.api_key_id {
+        return Ok(None);
+    }
+    let text = app.db.query_text(q.project_id, q.id).await?;
+    let request = text.and_then(|d| app.secrets.decrypt(q.id, &d));
+    Ok(request.and_then(|d| serde_json::from_slice::<SavedRequest>(&d).ok()).map(|s| s.sql))
+}
+
+fn view(q: &QueryRow, r: Option<&ResultRow>, sql: Option<String>) -> Result<QueryView, AqsError> {
     Ok(QueryView {
         id: q.id,
         state: q.state()?,
@@ -206,7 +204,8 @@ async fn load_page(
     }
     // Inline results are small, but not always as an answer.
     let page = app.results.page(q.id, r, cursor, limit).await?;
-    let parts = part_of(size(&page.batches), app.cfg.results.segment_bytes);
+    let bytes = size(&page.batches).saturating_add(columns_size(&r.schema.0));
+    let parts = part_of(bytes, app.cfg.results.segment_bytes);
     let pass = app.small_reads.enter(q.project_id, parts).await?;
     Ok((page, pass))
 }
@@ -240,7 +239,7 @@ async fn json_page(
 #[utoipa::path(post, path = "/v1/queries", tag = "queries", request_body = SubmitQuery,
     params(("Idempotency-Key" = Option<String>, Header, description = "Up to 128 characters. Repeating a request with the same key returns the first query.")),
     responses((status = 202, body = QueryView), (status = 200, body = QueryView),
-        (status = 403, description = "`QUOTA_EXCEEDED`: no compute time is left this month", body = ErrorBody),
+        (status = 403, description = "`QUOTA_EXCEEDED`: no compute time is left this month, or no storage for the text of a long query", body = ErrorBody),
         (status = 422, description = "The idempotency key was used with a different request", body = ErrorBody),
         (status = 429, description = "Queue full or too many requests; see Retry-After", body = ErrorBody),
         (status = 503, description = "A dependency is down. The query may have been saved: repeat the request with the same Idempotency-Key", body = ErrorBody)))]
@@ -306,6 +305,7 @@ pub async fn submit(
                 return Ok::<_, AqsError>(old);
             }
             app.check_compute(project).await?;
+            app.room_for_text(project, q.sql_encrypted.len()).await?;
             let reservation = app.admit(project, &limits)?;
             let detail = serde_json::json!({ "timeout_ms": timeout_ms });
             match app.db.submit_query(&q, idem()).await? {
@@ -344,7 +344,8 @@ async fn finished(app: &App, project: Uuid, id: Uuid) {
 async fn respond(app: &App, caller: &Caller, id: Uuid, with_page: bool) -> ApiResult<Response> {
     let q = load(app, caller, id).await?;
     let result = app.db.result(q.project_id, id).await?;
-    let mut v = view(app, caller, &q, result.as_ref(), !with_page)?;
+    let sql = if with_page { None } else { sql_text(app, caller, &q).await? };
+    let mut v = view(&q, result.as_ref(), sql)?;
     let mut place = None;
     if with_page && let Some(r) = &result {
         match json_page(app, &q, r, None, DEFAULT_PAGE).await {
@@ -359,28 +360,10 @@ async fn respond(app: &App, caller: &Caller, id: Uuid, with_page: bool) -> ApiRe
         }
     }
     let status = if v.state.is_final() { StatusCode::OK } else { StatusCode::ACCEPTED };
-    held_json(app, status, &v, place)
-}
-
-fn held_json(app: &App, status: StatusCode, v: &impl Serialize, pass: Option<Pass>) -> ApiResult<Response> {
-    let body = serde_json::to_vec(v).map_err(|e| {
-        tracing::error!(error = %e, "cannot encode an answer");
-        AqsError::internal()
-    })?;
-    let mut res = held(app, "application/json", body, pass);
-    *res.status_mut() = status;
-    Ok(res)
-}
-
-/// An answer that keeps its place until the client has received it.
-fn held(app: &App, content_type: &'static str, body: Vec<u8>, pass: Option<Pass>) -> Response {
-    let cfg = &app.cfg.results;
-    let length = body.len();
-    let body = paced::body(body, pass, Duration::from_secs(cfg.read_grace_secs), cfg.min_bytes_per_second);
-    let mut res = body.into_response();
-    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    res.headers_mut().insert(header::CONTENT_LENGTH, length.into());
-    res
+    match place {
+        Some(_) => Ok(held(app, status, JSON, encode(&v)?, place)),
+        None => sized_json(app, caller, status, &v).await,
+    }
 }
 
 async fn record_read(app: &App, q: &QueryRow, bytes: usize) {
@@ -408,22 +391,23 @@ pub struct ListParams {
 /// List queries, newest first
 #[utoipa::path(get, path = "/v1/queries", tag = "queries", params(ListParams),
     responses((status = 200, body = QueryList), (status = 404, description = "`before` is not the ID of a query", body = ErrorBody)))]
-pub async fn list(State(app): State<App>, caller: Caller, Params(p): Params<ListParams>) -> ApiResult<Json<QueryList>> {
+pub async fn list(State(app): State<App>, caller: Caller, Params(p): Params<ListParams>) -> ApiResult<Response> {
     let limit = p.limit.unwrap_or(50).clamp(1, 200);
     let key = (!caller.is_admin()).then_some(caller.principal.key_id);
     let rows = app.db.list_queries(caller.project()?, key, p.state, p.before, limit).await?;
     let next = (rows.len() as i64 == limit).then(|| rows.last().map(|q| q.id)).flatten();
-    let queries = rows.iter().map(|q| view(&app, &caller, q, None, false)).collect::<Result<_, _>>()?;
-    Ok(Json(QueryList { queries, next }))
+    let queries = rows.iter().map(|q| view(q, None, None)).collect::<Result<_, _>>()?;
+    sized_json(&app, &caller, StatusCode::OK, &QueryList { queries, next }).await
 }
 
 /// Get a query
 #[utoipa::path(get, path = "/v1/queries/{id}", tag = "queries", params(("id" = Uuid, Path)),
     responses((status = 200, body = QueryView), (status = 404, body = ErrorBody)))]
-pub async fn get(State(app): State<App>, caller: Caller, Path(id): Path<Uuid>) -> ApiResult<Json<QueryView>> {
+pub async fn get(State(app): State<App>, caller: Caller, Path(id): Path<Uuid>) -> ApiResult<Response> {
     let q = load(&app, &caller, id).await?;
     let result = app.db.result(q.project_id, id).await?;
-    Ok(Json(view(&app, &caller, &q, result.as_ref(), true)?))
+    let sql = sql_text(&app, &caller, &q).await?;
+    sized_json(&app, &caller, StatusCode::OK, &view(&q, result.as_ref(), sql)?).await
 }
 
 /// Cancel a query
@@ -524,7 +508,7 @@ pub async fn results(
         let body =
             tokio::task::spawn_blocking(move || arrow_stream(&page)).await.map_err(|_| AqsError::internal())??;
         record_read(&app, &q, body.len()).await;
-        let mut res = held(&app, ARROW, body, Some(pass));
+        let mut res = held(&app, StatusCode::OK, ARROW, body, Some(pass));
         if let Some(c) = next_cursor.and_then(|c| c.parse().ok()) {
             res.headers_mut().insert("aqs-next-cursor", c);
         }
@@ -532,5 +516,5 @@ pub async fn results(
     }
     let (page, pass) = json_page(&app, &q, &r, p.cursor.as_deref(), limit).await?;
     record_read(&app, &q, page.rows.get().len()).await;
-    held_json(&app, StatusCode::OK, &page, Some(pass))
+    Ok(held(&app, StatusCode::OK, JSON, encode(&page)?, Some(pass)))
 }

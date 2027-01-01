@@ -25,6 +25,7 @@ jobs:
       - run: cargo fmt --check
       - run: scripts/check-boundary.sh
       - run: docker run --rm --entrypoint promtool -v "$PWD/deploy:/deploy:ro" prom/prometheus@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c check rules /deploy/alerts.yml
+      - run: docker run --rm --entrypoint promtool -v "$PWD/deploy:/deploy:ro" prom/prometheus@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c test rules /deploy/alerts_test.yml
       - run: . .dev/env && cargo clippy --workspace --all-targets --no-default-features -- -D warnings
       - run: scripts/test.sh
 
@@ -82,6 +83,7 @@ jobs:
       - run: python3 scripts/deployment_test.py
       - run: python3 scripts/aws_test.py --local
       - run: python3 scripts/https_test.py
+      - run: python3 security/tests/red_team.py
       # Not on every commit: a new finding is no reason to hold back an unrelated change.
       - if: ${{ !cancelled() && github.event_name != 'push' }}
         run: scripts/scan_images.sh

@@ -6,7 +6,7 @@ use crate::{
     results::{ResultSink, columns},
     stream,
 };
-use aqs_core::{AqsError, ErrorCode, QueryState};
+use aqs_core::{AqsError, ErrorCode, QueryState, columns_size};
 use aqs_protocol::{DatasetView, Param, ToEngine};
 use aqs_store::{
     datasets::BoundDataset,
@@ -24,6 +24,10 @@ use uuid::Uuid;
 
 /// How long state changes are retried while PostgreSQL is away.
 const SAVE_RETRY: Duration = Duration::from_secs(60);
+
+/// Names and types of the columns of a result. They are in every answer about the query and stay
+/// in the database, and a short query can make them as large as a message from a worker may be.
+const MAX_COLUMNS: usize = 1 << 20;
 
 /// What is encrypted in `queries.sql_encrypted`.
 #[derive(Serialize, Deserialize)]
@@ -193,8 +197,14 @@ async fn run_query(app: &App, project: Uuid, id: Uuid, slot: Slot) {
         }
     };
     let deadline = instant_of(q.deadline);
-    let Some(request) = q
-        .sql_encrypted
+    let text = match retry(SAVE_RETRY, || app.db.query_text(project, id)).await {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!(query = %id, error = %e, "cannot load the SQL of a queued query");
+            return end(app, &q, q.attempt, &e.into()).await;
+        }
+    };
+    let Some(request) = text
         .as_deref()
         .and_then(|d| app.secrets.decrypt(id, d))
         .and_then(|d| serde_json::from_slice::<SavedRequest>(&d).ok())
@@ -319,6 +329,12 @@ async fn finish(
     let Some(schema) = out.schema else {
         return Err((AqsError::new(ErrorCode::WorkerLost, "the worker sent no result"), wrote));
     };
+    let columns = columns(&schema);
+    let columns_bytes = columns_size(&columns);
+    if columns_bytes > MAX_COLUMNS {
+        let message = "the names and types of the columns are too large: together they may have at most 1 MB";
+        return Err((AqsError::new(ErrorCode::ResultTooLarge, message), wrote));
+    }
     let written = tokio::time::timeout(Duration::from_secs(120), sink.finish(id, &schema))
         .await
         .unwrap_or_else(|_| Err(AqsError::new(ErrorCode::StorageUnavailable, "the result could not be saved in time")))
@@ -330,9 +346,10 @@ async fn finish(
         .collect();
     let files: usize = datasets.iter().filter(|d| out.datasets.contains(&d.name)).map(|d| d.files.len()).sum();
     let result = NewResult {
-        schema: columns(&schema),
+        schema: columns,
         row_count: written.rows as i64,
-        byte_count: written.bytes as i64,
+        // The columns are stored too, and one row can have many.
+        byte_count: (written.bytes + columns_bytes as u64) as i64,
         segment_count: written.segments as i32,
         body: written.body,
         expires_at: OffsetDateTime::now_utc() + Duration::from_secs(app.cfg.results.ttl_secs),

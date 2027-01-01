@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT size_bytes FROM dataset_uploads\n             WHERE project_id = $1 AND dataset_id = $2 AND version_id IS NULL AND filename = $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "size_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "dataset_uploads",
+            "name": "size_bytes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f18423b61d67dd97be586bb7089081f50f797bdce1f2f312cf8b10eb9cc88135"
+}

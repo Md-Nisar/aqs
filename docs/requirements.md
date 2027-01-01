@@ -35,6 +35,7 @@ Paths are under `crates/`. Suites in `aqs-cli/tests` drive the real binary again
 | --- | --- | --- |
 | API keys: 256 bits, digest and prefix, two live secrets | Done | `isolation.rs` `roles_and_grants`; `secrets.rs` |
 | Roles and dataset grants to a role or a key | Done | `roles_and_grants` |
+| Keys with an end; organization keys replaced by the operator | Done | `audit_findings.rs` `aud_11…`, `aud_12…` |
 | Row-level security as a backstop | Done | `row_level_security_hides_other_projects_even_without_a_filter` |
 | Monthly partitions | Done | `aqs-store/tests/postgres.rs` |
 | Append-only audit with outcome, address, request ID | Done | `audit_and_usage_are_append_only_and_versions_are_frozen` |
@@ -53,10 +54,10 @@ Paths are under `crates/`. Suites in `aqs-cli/tests` drive the real binary again
 | Failures leave no objects behind; retention keeps pace | Done | `failed_and_interrupted_uploads_leave_nothing_behind`, `retention_keeps_pace` |
 | Audit survives a client that disconnects | Done | `disconnecting_does_not_avoid_the_audit_log` |
 | Worker, database and storage failures | Done | `aqs-cli/tests/faults.rs` |
-| Hardened containers, network rules, no Docker socket | Done | Deployment test |
+| Hardened containers, network rules, no Docker socket | Done | Deployment test; `security/tests/red_team.py` |
 | HTTPS with limits per address | Done | `scripts/https_test.py` |
 | Known vulnerabilities in images | Done | `scripts/scan_images.sh`, nightly in CI |
-| Metrics, structured logs, basic alerts | Done | `deploy/alerts.yml`, checked with `promtool` |
+| Metrics, structured logs, basic alerts | Done | `deploy/alerts.yml`, checked and tested with `promtool` |
 | Daily backup, restore tested once | Done | Deployment test; you schedule `deploy/backup.sh` |
 | OpenAPI and examples | Done | `aqs-server/tests/openapi.rs`, README |
 | Load test and baseline | Done | [Baseline](operations.md#measured-baseline) |

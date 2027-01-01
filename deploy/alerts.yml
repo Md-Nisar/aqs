@@ -70,3 +70,32 @@ groups:
         for: 2h
         labels: { severity: ticket }
         annotations: { summary: "Expired results, SQL text or files are not deleted in time" }
+
+  # Attacks and abuse. Metrics name no key or project; the access log of the server does, with
+  # `source`, `api_key` and `project` in each line. See "Attacks" in docs/operations.md.
+  - name: aqs-security
+    rules:
+      - alert: AqsKeyGuessing
+        expr: sum(increase(aqs_auth_failures_total[10m])) > 100
+        labels: { severity: ticket }
+        annotations: { summary: "Many requests with an unknown or revoked key; the access log has their source" }
+      - alert: AqsAccessProbing
+        expr: sum(increase(aqs_denied_requests_total[10m])) > 300
+        labels: { severity: ticket }
+        annotations: { summary: "Many requests for things that a key may not see; the access log names the key" }
+      - alert: AqsRateLimited
+        expr: sum by (who) (increase(aqs_rate_limited_total[10m])) > 1000
+        labels: { severity: ticket }
+        annotations: { summary: "Rate limits refuse many requests ({{ $labels.who }}); the access log has status 429" }
+      - alert: AqsPlacesTaken
+        expr: sum by (what) (increase(aqs_busy_rejections_total[10m])) > 50
+        labels: { severity: ticket }
+        annotations: { summary: "Too many {{ $labels.what }} at once; one project may hold all its places" }
+      - alert: AqsQueueFull
+        expr: increase(aqs_queue_rejections_total[10m]) > 100
+        labels: { severity: ticket }
+        annotations: { summary: "Queues are full and refuse queries; lower max_running of the project that fills them" }
+      - alert: AqsSlowClients
+        expr: increase(aqs_slow_downloads_total[10m]) + increase(aqs_slow_bodies_total[10m]) > 50
+        labels: { severity: ticket }
+        annotations: { summary: "Many clients send or read too slowly, which can be an attempt to hold connections" }

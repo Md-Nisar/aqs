@@ -1,0 +1,44 @@
+Measurements printed by crates/aqs-cli/tests/audit_findings.rs (debug build), 1 January 2027.
+
+== Original code, commit 1aa87d6
+AUD-01: 6 lists of 60 queries, 20 KB each: server 135 MB idle, 759 MB at its peak
+AUD-02: start with 150 waiting queries of 1.9 MB: server 351 MB at its peak
+AUD-03: 300 unfinished bodies of 2 MB: server 59 MB idle, 658 MB at its peak
+AUD-05: GET /v1/datasets: 80946 KB in one answer
+AUD-06: quota of 20 MB, 40 of 40 long queries accepted, 76 MB of text stored
+AUD-07: another project during 100 reports: 4 of 10 requests failed, slowest 3.005285108s; 0 reports got 429
+AUD-08: {"timestamp":"2027-01-01T02:56:35.402637Z","level":"INFO","message":"request","request_id":"8f067c95-e6a1-4d55-8de3-f6d04a77e277","method":"GET","route":"/v1/keys","status":"403","ms":7,"target":"aqs_server::api"}
+AUD-08: {"timestamp":"2027-01-01T02:56:35.424861Z","level":"INFO","message":"request","request_id":"f007151a-9237-4eb3-a984-b844eea85426","method":"GET","route":"/v1/queries","status":"401","ms":2,"target":"aqs_server::api"}
+AUD-10: project log: ["dataset.upload", "dataset.create"]
+AUD-10: organization log: 403 Forbidden {"error":{"code":"PERMISSION_DENIED","message":"this key's role does not allow the operation","retryable":false}}
+AUD-13: /v1/queries: None
+AUD-04: 20373 bytes of SQL, state "SUCCEEDED": 12297517 bytes of columns in the database, 12418296 in each answer
+AUD-11: error: unrecognized subcommand 'org-key'
+AUD-12: 400 unknown field `expires_in_secs`
+AUD-16: 4 of 4 counters are missing at the start
+
+== After the first version of the fix of AUD-03
+AUD-15: a short request while 6 projects send 120 long ones: 202 Accepted in 4.539189131s
+AUD-16: 10 of 10 counters are missing at the start
+
+== After all fixes
+AUD-01: 6 lists of 60 queries, 20 KB each: server 134 MB idle, 134 MB at its peak
+AUD-02: start with 150 waiting queries of 1.9 MB: server 56 MB at its peak
+AUD-03: 300 unfinished bodies of 2 MB: server 59 MB idle, 74 MB at its peak
+AUD-04: 20373 bytes of SQL, state "FAILED": 0 bytes of columns in the database, 120812 in each answer
+AUD-05: GET /v1/datasets/first/versions: 4884 KB in one answer
+AUD-05: GET /v1/datasets: 4047 KB in one answer
+AUD-05: server 59 MB idle, 78 MB at its peak
+AUD-06: quota of 20 MB, 10 of 40 long queries accepted, 19 MB of text stored
+AUD-07: another project during 100 reports: 0 of 10 requests failed, slowest 14.071329ms; 99 reports got 429
+AUD-08: {"timestamp":"2027-01-01T03:58:11.682616Z","level":"INFO","message":"request","request_id":"451b6c87-3677-4724-8a30-ece93af7e7f4","method":"GET","route":"/v1/keys","status":"403","ms":10,"source":"127.0.0.1","api_key":"01a2cf65-e64b-7304-a8df-a2e61c801bf9","project":"01a2cf65-e615-73b3-9384-81dd18b0c92d","organization":"01a2cf65-e587-722c-b0d5-55b221609142","target":"aqs_server::api"}
+AUD-08: {"timestamp":"2027-01-01T03:58:11.697053Z","level":"INFO","message":"request","request_id":"5433b1b5-e149-4338-934b-ce57ddef8888","method":"GET","route":"/v1/queries","status":"401","ms":1,"source":"127.0.0.1","target":"aqs_server::api"}
+AUD-10: organization log: 200 OK {"entries":[{"id":"01a2cf66-6b76-7407-9717-544a630d946a","created_at":"2027-01-01T03:58:45.62135Z","api_key_id":"01a2cf66-6b26-71f5-9c5f-85ef5b6bd4c0","action":"project.create","target":"a","outcome":"success","source_addr":"127.0.0.1","request_id":"05225ce4-51ba-41d5-bd4a-ce5339f824bb","detail":{}}],"next":null}
+AUD-10: project log: ["dataset.delete_file", "dataset.upload", "dataset.create"]
+AUD-11: the leaked key is refused 10.100793496s after it was revoked
+AUD-12: a key for 5 s after 6 s: old secret 401 Unauthorized, new secret 401 Unauthorized
+AUD-13: /nothing: Some("default-src 'none'; frame-ancestors 'none'")
+AUD-13: /v1/openapi.json: Some("default-src 'none'; frame-ancestors 'none'")
+AUD-13: /v1/queries: Some("default-src 'none'; frame-ancestors 'none'")
+AUD-15: a short request while 6 projects send 120 long ones: 202 Accepted in 23.651206ms
+AUD-16: 0 of 11 counters are missing at the start: []

@@ -4,7 +4,10 @@ mod admin;
 mod datasets;
 mod queries;
 
-use crate::app::App;
+use crate::{
+    app::{App, Pass, SMALL_BODY, part_of},
+    paced,
+};
 use aqs_core::{AqsError, ErrorCode, Role};
 use aqs_store::{Principal, StoreError, records::AuditEntry};
 use axum::{
@@ -15,17 +18,32 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use metrics::{counter, histogram};
-use serde::Serialize;
-use std::{net::SocketAddr, time::Instant};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 use tracing::Instrument;
 use utoipa::{
-    Modify, OpenApi, ToSchema,
+    IntoParams, Modify, OpenApi, ToSchema,
     openapi::security::{Http, HttpAuthScheme, SecurityScheme},
 };
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 const MAX_JSON_BODY: usize = 2 << 20;
+/// A JSON body has this long to arrive, and a second more for every `BODY_RATE` bytes.
+const BODY_GRACE: Duration = Duration::from_secs(15);
+const BODY_RATE: usize = 64 << 10;
+
+/// Statuses that many requests get when someone looks for what a key may not see.
+pub const DENIED: [&str; 2] = ["403", "404"];
+
+/// Most entries of a list in one answer.
+const MAX_LIST: i64 = 1000;
+/// Answers up to this size are sent without taking a place.
+const SMALL_ANSWER: usize = 64 << 10;
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ErrorBody {
@@ -74,11 +92,33 @@ impl IntoResponse for ApiError {
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
-/// `axum::Json` and friends, with errors in the API's own format.
-#[derive(FromRequest)]
-#[from_request(via(axum::Json), rejection(ApiError))]
+/// A JSON body. While it arrives it takes a place according to its size, and only for a
+/// limited time: otherwise one client could fill the memory with bodies that never end.
 pub struct Body<T>(pub T);
 
+impl<T: DeserializeOwned> FromRequest<App> for Body<T> {
+    type Rejection = ApiError;
+    async fn from_request(req: Request, app: &App) -> Result<Self, ApiError> {
+        let caller = req.extensions().get::<Caller>().ok_or_else(AqsError::internal)?;
+        let owner = caller.principal.project_id.unwrap_or(caller.principal.org_id);
+        let length = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok());
+        // Larger ones are refused before they are read.
+        let length = length.unwrap_or(MAX_JSON_BODY).min(MAX_JSON_BODY);
+        let _place = if length > SMALL_BODY {
+            app.bodies.enter(owner, part_of(length, MAX_JSON_BODY)).await?
+        } else {
+            app.small_bodies.enter(owner, part_of(length, SMALL_BODY)).await?
+        };
+        let limit = BODY_GRACE + Duration::from_secs((length / BODY_RATE) as u64);
+        let Ok(body) = tokio::time::timeout(limit, Json::<T>::from_request(req, app)).await else {
+            counter!("aqs_slow_bodies_total").increment(1);
+            return Err(AqsError::invalid("the request body arrived too slowly").into());
+        };
+        Ok(Self(body?.0))
+    }
+}
+
+/// `axum::extract::Path` and `Query`, with errors in the API's own format.
 #[derive(FromRequestParts)]
 #[from_request(via(axum::extract::Path), rejection(ApiError))]
 pub struct Path<T>(pub T);
@@ -177,6 +217,78 @@ pub async fn audited<T>(
     result
 }
 
+/// A JSON answer. One that is not small takes a place until the client has received it.
+async fn sized_json(app: &App, caller: &Caller, status: StatusCode, v: &impl Serialize) -> ApiResult<Response> {
+    let body = encode(v)?;
+    let pass = if body.len() > SMALL_ANSWER {
+        let owner = caller.principal.project_id.unwrap_or(caller.principal.org_id);
+        Some(app.small_reads.enter(owner, part_of(body.len(), app.cfg.results.segment_bytes)).await?)
+    } else {
+        None
+    };
+    Ok(held(app, status, "application/json", body, pass))
+}
+
+fn encode(v: &impl Serialize) -> Result<Vec<u8>, AqsError> {
+    serde_json::to_vec(v).map_err(|e| {
+        tracing::error!(error = %e, "cannot encode an answer");
+        AqsError::internal()
+    })
+}
+
+/// An answer that keeps its place until the client has received it.
+fn held(app: &App, status: StatusCode, content_type: &'static str, body: Vec<u8>, pass: Option<Pass>) -> Response {
+    let cfg = &app.cfg.results;
+    let length = body.len();
+    let body = paced::body(body, pass, Duration::from_secs(cfg.read_grace_secs), cfg.min_bytes_per_second);
+    let mut res = (status, body).into_response();
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    res.headers_mut().insert(header::CONTENT_LENGTH, length.into());
+    res
+}
+
+/// The entries of a list that fit into one answer. One more was read, to see whether any follow.
+fn first_page<T, C>(mut all: Vec<T>, limit: i64, cursor: impl Fn(&T) -> C) -> (Vec<T>, Option<C>) {
+    let more = all.len() as i64 > limit;
+    all.truncate(limit as usize);
+    let next = all.last().filter(|_| more).map(cursor);
+    (all, next)
+}
+
+fn list_limit(asked: Option<i64>) -> i64 {
+    asked.unwrap_or(MAX_LIST).clamp(1, MAX_LIST)
+}
+
+/// For lists in the order of their IDs.
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct AfterId {
+    /// From `next`. Omit it for the first page.
+    after: Option<Uuid>,
+    /// At most 1,000, which is also the default.
+    limit: Option<i64>,
+}
+
+/// For lists in the order of their names.
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct AfterName {
+    /// From `next`. Omit it for the first page.
+    after: Option<String>,
+    /// At most 1,000, which is also the default.
+    limit: Option<i64>,
+}
+
+impl AfterName {
+    fn after(&self) -> Result<&str, AqsError> {
+        let after = self.after.as_deref().unwrap_or_default();
+        if after.contains('\0') {
+            return Err(AqsError::invalid("after must not contain NUL characters"));
+        }
+        Ok(after)
+    }
+}
+
 async fn authenticate(State(app): State<App>, mut req: Request, next: Next) -> ApiResult<Response> {
     let token = req
         .headers()
@@ -192,6 +304,7 @@ async fn authenticate(State(app): State<App>, mut req: Request, next: Next) -> A
             counter!("aqs_auth_failures_total").increment(1);
         }
     })?;
+    let _ = ids.who.set(principal.clone());
     match principal.project_id {
         Some(project) => app.check_rate(project).await?,
         None => app.check_org_rate(principal.org_id)?,
@@ -216,6 +329,8 @@ async fn authenticate(State(app): State<App>, mut req: Request, next: Next) -> A
 struct RequestInfo {
     id: String,
     addr: String,
+    /// Filled in once the key is known, for the log.
+    who: Arc<OnceLock<Principal>>,
 }
 
 /// HTTP allows any word as a method. Used as a label as it is, each one would take memory
@@ -253,7 +368,8 @@ async fn observe(State(app): State<App>, mut req: Request, next: Next) -> Respon
         .and_then(|v| v.to_str().ok())
         .filter(|v| v.len() <= 64 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
         .map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
-    req.extensions_mut().insert(RequestInfo { id: id.clone(), addr });
+    let who = Arc::default();
+    req.extensions_mut().insert(RequestInfo { id: id.clone(), addr: addr.clone(), who: Arc::clone(&who) });
     // At the level of errors, so that no log filter takes the request ID out of a message.
     let span = tracing::error_span!("http_request", request_id = %id, %method, %route);
     let mut res = next.run(req).instrument(span).await;
@@ -262,10 +378,26 @@ async fn observe(State(app): State<App>, mut req: Request, next: Next) -> Respon
     }
     let headers = res.headers_mut();
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
+    );
     headers.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
     let status = res.status().as_u16().to_string();
-    tracing::info!(request_id = %id, method, route, status, ms = started.elapsed().as_millis() as u64, "request");
-    counter!("aqs_http_requests_total", "method" => method, "route" => route.clone(), "status" => status).increment(1);
+    // Who did it, also when it was refused. The audit log has only changes.
+    let who: Option<&Principal> = who.get();
+    tracing::info!(
+        request_id = %id, method, route, status, ms = started.elapsed().as_millis() as u64, source = addr,
+        api_key = who.map(|w| tracing::field::display(w.key_id)),
+        project = who.and_then(|w| w.project_id).map(tracing::field::display),
+        organization = who.map(|w| tracing::field::display(w.org_id)),
+        "request"
+    );
+    counter!("aqs_http_requests_total", "method" => method, "route" => route.clone(), "status" => status.clone())
+        .increment(1);
+    if let Some(status) = DENIED.iter().find(|s| **s == status) {
+        counter!("aqs_denied_requests_total", "status" => *status).increment(1);
+    }
     histogram!("aqs_http_request_seconds", "method" => method, "route" => route)
         .record(started.elapsed().as_secs_f64());
     res

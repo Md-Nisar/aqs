@@ -1,4 +1,6 @@
-use super::{ApiResult, Body, Caller, ErrorBody, Path, audited};
+use super::{
+    AfterId, AfterName, ApiResult, Body, Caller, ErrorBody, Params, Path, audited, first_page, list_limit, sized_json,
+};
 use crate::{
     app::{App, WHOLE},
     ingest::IngestJob,
@@ -15,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 #[derive(Deserialize, ToSchema)]
@@ -33,6 +35,8 @@ pub struct CreateDataset {
 #[derive(Serialize, ToSchema)]
 pub struct DatasetList {
     datasets: Vec<Dataset>,
+    /// Pass it as `after` for more. `null` on the last page.
+    next: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -53,6 +57,8 @@ impl From<Upload> for FileView {
 #[derive(Serialize, ToSchema)]
 pub struct FileList {
     files: Vec<FileView>,
+    /// Pass it as `after` for more. `null` on the last page.
+    next: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Default, Clone, Copy, PartialEq, ToSchema)]
@@ -140,7 +146,21 @@ impl VersionView {
 #[derive(Serialize, ToSchema)]
 pub struct VersionList {
     versions: Vec<VersionView>,
+    /// Pass it as `before` for older versions. `null` on the last page.
+    next: Option<i32>,
 }
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct VersionParams {
+    /// Only versions older than this one.
+    before: Option<i32>,
+    /// At most 100, which is also the default. Pages are shorter when versions have very many columns.
+    limit: Option<i64>,
+}
+
+/// Together, the columns of the versions in one answer may have about this size.
+const MAX_VERSION_COLUMNS: usize = 2 << 20;
 
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -154,6 +174,8 @@ pub struct PutGrant {
 #[derive(Serialize, ToSchema)]
 pub struct GrantList {
     grants: Vec<Grant>,
+    /// Pass it as `after` for more. `null` on the last page.
+    next: Option<Uuid>,
 }
 
 /// Create a dataset
@@ -183,9 +205,13 @@ pub async fn create(
 }
 
 /// List the datasets this key can read
-#[utoipa::path(get, path = "/v1/datasets", tag = "datasets", responses((status = 200, body = DatasetList)))]
-pub async fn list(State(app): State<App>, caller: Caller) -> ApiResult<Json<DatasetList>> {
-    Ok(Json(DatasetList { datasets: app.db.list_datasets(&caller.principal).await? }))
+#[utoipa::path(get, path = "/v1/datasets", tag = "datasets", params(AfterName),
+    responses((status = 200, body = DatasetList)))]
+pub async fn list(State(app): State<App>, caller: Caller, Params(p): Params<AfterName>) -> ApiResult<Response> {
+    let limit = list_limit(p.limit);
+    let all = app.db.list_datasets(&caller.principal, p.after()?, limit + 1).await?;
+    let (datasets, next) = first_page(all, limit, |d| d.name.clone());
+    sized_json(&app, &caller, StatusCode::OK, &DatasetList { datasets, next }).await
 }
 
 /// Get a dataset
@@ -280,16 +306,20 @@ pub async fn upload(
 }
 
 /// List uploaded files that no version uses yet
-#[utoipa::path(get, path = "/v1/datasets/{name}/files", tag = "datasets", params(("name" = String, Path)),
+#[utoipa::path(get, path = "/v1/datasets/{name}/files", tag = "datasets", params(("name" = String, Path), AfterName),
     responses((status = 200, body = FileList)))]
 pub async fn pending_files(
     State(app): State<App>,
     caller: Caller,
     Path(name): Path<String>,
-) -> ApiResult<Json<FileList>> {
+    Params(p): Params<AfterName>,
+) -> ApiResult<Response> {
     let d = app.db.dataset(&caller.principal, &name, Permission::Write).await?;
-    let files = app.db.pending_uploads(caller.project()?, d.id).await?.into_iter().map(Into::into).collect();
-    Ok(Json(FileList { files }))
+    let limit = list_limit(p.limit);
+    let all = app.db.pending_uploads(caller.project()?, d.id, p.after()?, limit + 1).await?;
+    let (files, next) = first_page(all, limit, |u| u.filename.clone());
+    let files = files.into_iter().map(Into::into).collect();
+    sized_json(&app, &caller, StatusCode::OK, &FileList { files, next }).await
 }
 
 /// Discard an uploaded file that no version uses yet
@@ -301,8 +331,11 @@ pub async fn delete_file(
     caller: Caller,
     Path((name, filename)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
-    let d = app.db.dataset(&caller.principal, &name, Permission::Write).await?;
-    app.db.delete_upload(caller.project()?, d.id, &filename).await?;
+    audited(&app, &caller, "dataset.delete_file", format!("{name}/{filename}"), json!({}), async {
+        let d = app.db.dataset(&caller.principal, &name, Permission::Write).await?;
+        Ok(app.db.delete_upload(caller.project()?, d.id, &filename).await?)
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -356,17 +389,21 @@ pub async fn commit(
 }
 
 /// List versions, newest first
-#[utoipa::path(get, path = "/v1/datasets/{name}/versions", tag = "datasets", params(("name" = String, Path)),
+#[utoipa::path(get, path = "/v1/datasets/{name}/versions", tag = "datasets", params(("name" = String, Path), VersionParams),
     responses((status = 200, body = VersionList)))]
 pub async fn versions(
     State(app): State<App>,
     caller: Caller,
     Path(name): Path<String>,
-) -> ApiResult<Json<VersionList>> {
+    Params(p): Params<VersionParams>,
+) -> ApiResult<Response> {
     let d = app.db.dataset(&caller.principal, &name, Permission::Read).await?;
-    let versions = app.db.versions(caller.project()?, d.id).await?;
+    let limit = p.limit.unwrap_or(100).clamp(1, 100);
+    let versions = app.db.versions(caller.project()?, d.id, p.before, limit, MAX_VERSION_COLUMNS).await?;
+    // Numbers start at 1 and have no gaps.
+    let next = versions.last().map(|v| v.version).filter(|v| *v > 1);
     let versions = versions.into_iter().map(|v| VersionView::new(&app, v)).collect();
-    Ok(Json(VersionList { versions }))
+    sized_json(&app, &caller, StatusCode::OK, &VersionList { versions, next }).await
 }
 
 /// Get one version with its files
@@ -377,7 +414,7 @@ pub async fn version(
     State(app): State<App>,
     caller: Caller,
     Path((name, number)): Path<(String, i32)>,
-) -> ApiResult<Json<VersionView>> {
+) -> ApiResult<Response> {
     let project = caller.project()?;
     let d = app.db.dataset(&caller.principal, &name, Permission::Read).await?;
     let v = app.db.version(project, d.id, number).await?;
@@ -394,7 +431,7 @@ pub async fn version(
             })
             .collect(),
     );
-    Ok(Json(view))
+    sized_json(&app, &caller, StatusCode::OK, &view).await
 }
 
 /// Make an earlier version the current one again
@@ -422,12 +459,20 @@ pub async fn restore(
 }
 
 /// List grants on a dataset
-#[utoipa::path(get, path = "/v1/datasets/{name}/grants", tag = "datasets", params(("name" = String, Path)),
+#[utoipa::path(get, path = "/v1/datasets/{name}/grants", tag = "datasets", params(("name" = String, Path), AfterId),
     responses((status = 200, body = GrantList)))]
-pub async fn grants(State(app): State<App>, caller: Caller, Path(name): Path<String>) -> ApiResult<Json<GrantList>> {
+pub async fn grants(
+    State(app): State<App>,
+    caller: Caller,
+    Path(name): Path<String>,
+    Params(p): Params<AfterId>,
+) -> ApiResult<Response> {
     caller.require(&[Role::Admin])?;
     let d = app.db.dataset(&caller.principal, &name, Permission::Read).await?;
-    Ok(Json(GrantList { grants: app.db.list_grants(caller.project()?, d.id).await? }))
+    let limit = list_limit(p.limit);
+    let all = app.db.list_grants(caller.project()?, d.id, p.after, limit + 1).await?;
+    let (grants, next) = first_page(all, limit, |g| g.id);
+    sized_json(&app, &caller, StatusCode::OK, &GrantList { grants, next }).await
 }
 
 /// Grant access to a role or a key

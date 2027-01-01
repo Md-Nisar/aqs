@@ -30,7 +30,7 @@ async fn versions_csv_and_bad_files() {
         a.rows("SELECT * FROM t ORDER BY id").await,
         json!([["1", "one", "2026-01-01", 1.5], ["2", "two, too", "2026-01-02", null]])
     );
-    assert_eq!(a.get("/v1/datasets/t/files").await.ok(200), json!({ "files": [] }));
+    assert_eq!(a.get("/v1/datasets/t/files").await.ok(200), json!({ "files": [], "next": null }));
 
     // Append keeps old files; replace drops them. Old and new versions stay listed.
     a.upload("t", "b.csv", "id,label,day,price\n3,x,2026-01-03,3\n".into()).await.ok(201);
