@@ -1,12 +1,16 @@
 use super::{
-    AfterId, AfterName, ApiResult, Body, Caller, ErrorBody, Params, Path, audited, first_page, list_limit, sized_json,
+    AfterId, AfterName, ApiResult, Body, Caller, ErrorBody, Params, Path, audited, first_page, fitting, list_limit,
+    read_list, sized_json,
 };
 use crate::{
     app::{App, WHOLE},
     ingest::IngestJob,
 };
-use aqs_core::{AqsError, ColumnInfo, ErrorCode, Permission, Role, id::new_id, validate_dataset_name};
-use aqs_store::datasets::{Dataset, Grant, Upload, Version};
+use aqs_core::{AqsError, ColumnInfo, ErrorCode, Permission, Role, id::new_id, text_size, validate_dataset_name};
+use aqs_store::{
+    Db,
+    datasets::{Dataset, Grant, Upload, Version},
+};
 use axum::{
     Json,
     extract::{Request, State},
@@ -161,6 +165,8 @@ pub struct VersionParams {
 
 /// Together, the columns of the versions in one answer may have about this size.
 const MAX_VERSION_COLUMNS: usize = 2 << 20;
+/// The same for the datasets of one answer.
+const MAX_DATASET_PAGE: usize = 2 << 20;
 
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -205,11 +211,16 @@ pub async fn create(
 }
 
 /// List the datasets this key can read
+///
+/// Pages end early when descriptions are long; only `next` says which is the last.
 #[utoipa::path(get, path = "/v1/datasets", tag = "datasets", params(AfterName),
     responses((status = 200, body = DatasetList)))]
 pub async fn list(State(app): State<App>, caller: Caller, Params(p): Params<AfterName>) -> ApiResult<Response> {
     let limit = list_limit(p.limit);
-    let all = app.db.list_datasets(&caller.principal, p.after()?, limit + 1).await?;
+    let (principal, after) = (caller.principal.clone(), p.after()?.to_owned());
+    let read = move |db: Db| async move { db.list_datasets(&principal, &after, limit + 1).await };
+    let (all, _place) = read_list(&app, &caller, read).await?;
+    let limit = fitting(&all, limit, MAX_DATASET_PAGE, |d| 200 + text_size(&d.description));
     let (datasets, next) = first_page(all, limit, |d| d.name.clone());
     sized_json(&app, &caller, StatusCode::OK, &DatasetList { datasets, next }).await
 }
@@ -316,7 +327,9 @@ pub async fn pending_files(
 ) -> ApiResult<Response> {
     let d = app.db.dataset(&caller.principal, &name, Permission::Write).await?;
     let limit = list_limit(p.limit);
-    let all = app.db.pending_uploads(caller.project()?, d.id, p.after()?, limit + 1).await?;
+    let (project, after) = (caller.project()?, p.after()?.to_owned());
+    let read = move |db: Db| async move { db.pending_uploads(project, d.id, &after, limit + 1).await };
+    let (all, _place) = read_list(&app, &caller, read).await?;
     let (files, next) = first_page(all, limit, |u| u.filename.clone());
     let files = files.into_iter().map(Into::into).collect();
     sized_json(&app, &caller, StatusCode::OK, &FileList { files, next }).await
@@ -399,7 +412,9 @@ pub async fn versions(
 ) -> ApiResult<Response> {
     let d = app.db.dataset(&caller.principal, &name, Permission::Read).await?;
     let limit = p.limit.unwrap_or(100).clamp(1, 100);
-    let versions = app.db.versions(caller.project()?, d.id, p.before, limit, MAX_VERSION_COLUMNS).await?;
+    let project = caller.project()?;
+    let read = move |db: Db| async move { db.versions(project, d.id, p.before, limit, MAX_VERSION_COLUMNS).await };
+    let (versions, _place) = read_list(&app, &caller, read).await?;
     // Numbers start at 1 and have no gaps.
     let next = versions.last().map(|v| v.version).filter(|v| *v > 1);
     let versions = versions.into_iter().map(|v| VersionView::new(&app, v)).collect();
@@ -417,8 +432,12 @@ pub async fn version(
 ) -> ApiResult<Response> {
     let project = caller.project()?;
     let d = app.db.dataset(&caller.principal, &name, Permission::Read).await?;
-    let v = app.db.version(project, d.id, number).await?;
-    let files = app.db.version_files(project, v.id).await?;
+    let read = move |db: Db| async move {
+        let v = db.version(project, d.id, number).await?;
+        let files = db.version_files(project, v.id).await?;
+        Ok((v, files))
+    };
+    let ((v, files), _place) = read_list(&app, &caller, read).await?;
     let mut view = VersionView::new(&app, v);
     view.files = Some(
         files
@@ -470,7 +489,9 @@ pub async fn grants(
     caller.require(&[Role::Admin])?;
     let d = app.db.dataset(&caller.principal, &name, Permission::Read).await?;
     let limit = list_limit(p.limit);
-    let all = app.db.list_grants(caller.project()?, d.id, p.after, limit + 1).await?;
+    let project = caller.project()?;
+    let read = move |db: Db| async move { db.list_grants(project, d.id, p.after, limit + 1).await };
+    let (all, _place) = read_list(&app, &caller, read).await?;
     let (grants, next) = first_page(all, limit, |g| g.id);
     sized_json(&app, &caller, StatusCode::OK, &GrantList { grants, next }).await
 }

@@ -172,6 +172,52 @@ async fn aud_05_lists_come_in_pages() {
     println!("AUD-05: server {idle} MB idle, {peak} MB at its peak");
 }
 
+/// Sends a request for a client that does not read the answer.
+async fn unread_get(api: &Api, path: &str) -> TcpStream {
+    let addr = api.base.trim_start_matches("http://");
+    let mut c = TcpStream::connect(addr).await.unwrap();
+    let head = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\n\r\n", api.key);
+    c.write_all(head.as_bytes()).await.unwrap();
+    c
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn aud_05_lists_at_the_same_time_are_bounded_in_bytes() {
+    let s = Stack::start(0).await;
+    let a = s.project("a").await;
+    // In JSON each of these characters takes six.
+    s.execute(&format!(
+        "INSERT INTO datasets (id, project_id, name, description, created_by)
+         SELECT gen_random_uuid(), '{0}', 'd' || n, repeat(chr(1), 4000), (SELECT id FROM api_keys WHERE project_id = '{0}')
+         FROM generate_series(1, 1000) n",
+        a.project
+    ))
+    .await;
+    // Pages end early, and together they still have every dataset once.
+    let (mut names, mut path) = (vec![], "/v1/datasets".to_owned());
+    loop {
+        let r = a.get(&path).await;
+        assert!(r.body.len() < 3 * MB, "{} MB in one answer", r.body.len() / MB);
+        let v = r.ok(200);
+        names.extend(v["datasets"].as_array().unwrap().iter().map(|d| d["name"].as_str().unwrap().to_owned()));
+        let Some(next) = v["next"].as_str() else { break };
+        path = format!("/v1/datasets?after={next}");
+    }
+    let mut all: Vec<_> = (1..=1000).map(|n| format!("d{n}")).collect();
+    all.sort();
+    names.sort();
+    assert_eq!(names, all);
+
+    let idle = reset_peak(&s);
+    let open = join_all((0..40).map(|_| unread_get(&a, "/v1/datasets"))).await;
+    sleep(Duration::from_secs(6)).await;
+    let peak = peak_mb(&s);
+    println!("AUD-05: 40 lists at the same time: server {idle} MB idle, {peak} MB at its peak");
+    assert!(peak - idle < 120, "{idle} MB, then {peak} MB");
+    drop(open);
+    a.get("/v1/keys").await.ok(200);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn aud_06_sql_text_counts_against_the_storage_quota() {
     let s = Stack::start(0).await;
@@ -211,12 +257,7 @@ async fn aud_07_reports_of_one_project_do_not_take_every_database_connection() {
         async move { a.get("/v1/usage?days=366").await.status.as_u16() }
     })));
     sleep(Duration::from_millis(1500)).await;
-    let (mut worst, mut failed) = (Duration::ZERO, 0);
-    for _ in 0..10 {
-        let started = Instant::now();
-        failed += usize::from(b.get("/v1/queries").await.status != 200);
-        worst = worst.max(started.elapsed());
-    }
+    let (failed, worst) = ten_requests(&b).await;
     let statuses = attack.await.unwrap();
     let refused = statuses.iter().filter(|s| **s == 429).count();
     println!(
@@ -224,6 +265,82 @@ async fn aud_07_reports_of_one_project_do_not_take_every_database_connection() {
     );
     assert!(failed == 0 && worst < Duration::from_secs(1), "{failed} failed, slowest {worst:?}");
     assert!(statuses.contains(&200));
+}
+
+/// How many of 10 requests of a project fail, and the time of the slowest.
+async fn ten_requests(b: &Api) -> (usize, Duration) {
+    let (mut worst, mut failed) = (Duration::ZERO, 0);
+    for _ in 0..10 {
+        let started = Instant::now();
+        failed += usize::from(b.get("/v1/queries").await.status != 200);
+        worst = worst.max(started.elapsed());
+    }
+    (failed, worst)
+}
+
+/// How many connections are busy with a statement that contains `text`.
+async fn running(s: &Stack, text: &str) -> i64 {
+    s.sql::<i64>(&format!(
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'active'
+           AND query LIKE '%{text}%' AND pid <> pg_backend_pid() AND leader_pid IS NULL"
+    ))
+    .await[0]
+}
+
+/// PostgreSQL goes on with a statement when the client of the API has left.
+#[tokio::test(flavor = "multi_thread")]
+async fn aud_07_a_report_keeps_its_place_when_the_client_leaves() {
+    let s = Stack::start(0).await;
+    let (a, b) = (s.project("a").await, s.project("b").await);
+    b.get("/v1/queries").await.ok(200);
+    s.execute(&format!(
+        "INSERT INTO usage_events (id, project_id, kind, subject_id, bytes_returned)
+         SELECT gen_random_uuid(), '{}', 'result_read', gen_random_uuid(), 1 FROM generate_series(1, 3000000)",
+        a.project
+    ))
+    .await;
+    for _ in 0..50 {
+        let c = unread_get(&a, "/v1/usage?days=366").await;
+        sleep(Duration::from_millis(40)).await;
+        drop(c);
+    }
+    let running = running(&s, "FROM usage_events").await;
+    let (failed, worst) = ten_requests(&b).await;
+    println!(
+        "AUD-07: after 50 reports that nobody waits for: {running} still run; of another project, {failed} of 10 requests failed, slowest {worst:?}"
+    );
+    assert!(running <= 1, "{running} reports of one project");
+    assert!(failed == 0 && worst < Duration::from_secs(1), "{failed} failed, slowest {worst:?}");
+}
+
+/// A filter that matches nothing makes PostgreSQL read all queries of the project.
+#[tokio::test(flavor = "multi_thread")]
+async fn aud_07_lists_of_one_project_do_not_take_every_database_connection() {
+    let s = Stack::start(0).await;
+    let (a, b) = (s.project("a").await, s.project("b").await);
+    b.get("/v1/queries").await.ok(200);
+    s.execute(&format!(
+        "INSERT INTO queries (id, created_at, project_id, api_key_id, state, sql_fingerprint, timeout_ms,
+           max_result_bytes, deadline)
+         SELECT gen_random_uuid(), now(), '{0}', (SELECT id FROM api_keys WHERE project_id = '{0}'), 'SUCCEEDED', '', 1, 1,
+           now() FROM generate_series(1, 1500000)",
+        a.project
+    ))
+    .await;
+    let attack = tokio::spawn(join_all((0..100).map(|_| {
+        let a = a.clone();
+        async move { a.get("/v1/queries?state=FAILED").await.status.as_u16() }
+    })));
+    sleep(Duration::from_millis(300)).await;
+    let running = running(&s, "FROM queries").await;
+    let (failed, worst) = ten_requests(&b).await;
+    let statuses = attack.await.unwrap();
+    println!(
+        "AUD-07: during 100 slow lists: {running} run at once; of another project, {failed} of 10 requests failed, slowest {worst:?}"
+    );
+    assert!((1..=2).contains(&running), "{running} lists of one project");
+    assert!(failed == 0 && worst < Duration::from_secs(1), "{failed} failed, slowest {worst:?}");
+    assert!(statuses.contains(&200) && statuses.iter().all(|s| matches!(s, 200 | 429)), "{statuses:?}");
 }
 
 /// Starts the server again with its log in a file.

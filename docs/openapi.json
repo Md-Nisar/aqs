@@ -117,6 +117,7 @@
           "datasets"
         ],
         "summary": "List the datasets this key can read",
+        "description": "Pages end early when descriptions are long; only `next` says which is the last.",
         "operationId": "list",
         "parameters": [
           {

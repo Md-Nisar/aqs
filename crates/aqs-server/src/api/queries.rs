@@ -1,4 +1,4 @@
-use super::{ApiResult, Body, Caller, ErrorBody, Params, Path, audited, encode, held, sized_json};
+use super::{ApiResult, Body, Caller, ErrorBody, Params, Path, audited, encode, held, read_list, sized_json};
 use crate::{
     app::{App, Pass, WHOLE, part_of},
     json,
@@ -8,6 +8,7 @@ use crate::{
 use aqs_core::{AqsError, ColumnInfo, ErrorCode, QueryState, columns_size, id::new_id};
 use aqs_protocol::Param;
 use aqs_store::{
+    Db,
     queries::{Cancel, Idempotency, NewQuery, QueryRow, ResultRow, Submitted, UsedVersion},
     records::Usage,
 };
@@ -414,7 +415,9 @@ pub struct ListParams {
 pub async fn list(State(app): State<App>, caller: Caller, Params(p): Params<ListParams>) -> ApiResult<Response> {
     let limit = p.limit.unwrap_or(50).clamp(1, 200);
     let key = (!caller.is_admin()).then_some(caller.principal.key_id);
-    let rows = app.db.list_queries(caller.project()?, key, p.state, p.before, limit).await?;
+    let project = caller.project()?;
+    let read = move |db: Db| async move { db.list_queries(project, key, p.state, p.before, limit).await };
+    let (rows, _place) = read_list(&app, &caller, read).await?;
     let next = (rows.len() as i64 == limit).then(|| rows.last().map(|q| q.id)).flatten();
     let queries = rows.iter().map(|q| view(q, None, None)).collect::<Result<_, _>>()?;
     sized_json(&app, &caller, StatusCode::OK, &QueryList { queries, next }).await
