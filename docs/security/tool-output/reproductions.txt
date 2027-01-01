@@ -1,0 +1,28 @@
+# All reproductions, unmodified code (each test states the wanted behaviour, so FAILED = finding open)
+SEC-01: 500 method labels, /metrics has 35832 KB
+SEC-02: stored 13 KB, one Arrow page is 195 MB
+SEC-02: server used 74 MB idle, 2029 MB with 8 slow readers of one project
+SEC-03: state "SUCCEEDED", response 228 MB, server 58 MB idle, 561 MB at its peak
+SEC-04: 60 downloads at once in one project, server 65 MB idle, 952 MB now
+SEC-05: after 20 s, more than 6 idle timeouts, the upload of another project: 429 Too Many Requests
+SEC-06: 1000 wrong keys: 1262 transactions, 0 answers were 429
+SEC-07: limits without bounds: 200 OK
+SEC-08: [("tgkill", 0), ("rt_sigqueueinfo", 0), ("rt_tgsigqueueinfo", 0)], where 0 means that the signal would have been sent
+thread 'tokio-rt-worker' (18947) panicked at crates/aqs-store/src/records.rs:108:77:
+SEC-09: Err(reqwest::Error { kind: Request, url: "http://127.0.0.1:15614/v1/audit-logs?before=e677d21f-d430-7000-8000-000000000000", source: hyper_util::client::legacy::Error(SendRequest, hyper::Error(IncompleteMessage)) })
+test result: FAILED. 0 passed; 8 failed; 0 ignored; 0 measured; 0 filtered out; finished in 68.61s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+# SEC-02 and SEC-03 with the server in a 2 GB memory cgroup, like mem_limit in compose.yaml:91
+Seven slow Arrow readers of SELECT repeat('x', 120000) FROM range(2048): peak MB before each request
+0 State:	S (sleeping) peak 325
+1 State:	S (sleeping) peak 537
+2 State:	S (sleeping) peak 772
+3 State:	S (sleeping) peak 1006
+4 State:	S (sleeping) peak 1240
+5 State:	S (sleeping) peak 1711
+6 State:	S (sleeping) peak 1711
+The seventh request got no answer. Kernel log: Memory cgroup out of memory: Killed process 28100 (aqs) total-vm:4137608kB, anon-rss:2101568kB
+One JSON read of SELECT repeat(chr(1), 160000000):
+JSON answer Ok(200)
+JSON after: State:	S (sleeping) peak 2055

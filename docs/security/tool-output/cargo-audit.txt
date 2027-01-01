@@ -1,0 +1,73 @@
+Crate:     atomic-polyfill
+Version:   1.0.3
+Warning:   unmaintained
+Title:     atomic-polyfill is unmaintained
+ID:        RUSTSEC-2023-0089
+Solution:  No fixed upgrade is available!
+Crate:     chrono
+Version:   0.4.46
+Warning:   unmaintained
+Title:     chrono is unmaintained
+ID:        RUSTSEC-2026-0543
+Solution:  No fixed upgrade is available!
+Crate:     chrono-tz
+Version:   0.10.4
+Warning:   unmaintained
+Title:     chrono-tz is unmaintained
+ID:        RUSTSEC-2026-0555
+Solution:  No fixed upgrade is available!
+Crate:     heapless
+Version:   0.7.17
+Warning:   unsound
+Title:     `SortedLinkedList::zeroize` lead to an inconsistent state
+ID:        RUSTSEC-2026-0578
+Solution:  Upgrade to >=0.9.4 (patched)
+Crate:     heapless
+Version:   0.7.17
+Warning:   unsound
+Title:     `IndexMap::truncate` could lead to an inconsistent state
+ID:        RUSTSEC-2026-0576
+Solution:  Upgrade to >=0.9.4 (patched)
+Crate:     heapless
+Version:   0.7.17
+Warning:   unsound
+Title:     `FindMutView::pop` after mutating the value would lead to a use after free
+ID:        RUSTSEC-2026-0574
+Solution:  Upgrade to >=0.9.4 (patched)
+Crate:     heapless
+Version:   0.7.17
+Warning:   unsound
+Title:     `Deque::make_contiguous` could lead to broken invariants
+ID:        RUSTSEC-2026-0581
+Solution:  Upgrade to >=0.9.4 (patched)
+Crate:     heapless
+Version:   0.7.17
+Warning:   unsound
+Title:     The treiber stack implementation in heapless had a race condition
+ID:        RUSTSEC-2026-0580
+Solution:  Upgrade to >=0.9.4 (patched)
+Crate:     heapless
+Version:   0.7.17
+Warning:   unsound
+Title:     `Spsc::peek` used `Relaxed` ordering where it should have use `Acquire`
+ID:        RUSTSEC-2026-0575
+Solution:  Upgrade to >=0.9.4 (patched)
+Crate:     heapless
+Version:   0.7.17
+Warning:   unsound
+Title:     On maps of `u16::MAX` elements, `IndexMap::insert` could lead to a broken invariant
+ID:        RUSTSEC-2026-0582
+Solution:  Upgrade to >=0.9.4 (patched)
+Crate:     heapless
+Version:   0.7.17
+Warning:   unsound
+Title:     Panicking `Drop` implementation could lead to UB
+ID:        RUSTSEC-2026-0577
+Solution:  Upgrade to >=0.9.4 (patched)
+Crate:     heapless
+Version:   0.7.17
+Warning:   unsound
+Title:     The `Deque` implementation from `TryFrom` was wrong when the `Deque` ended up full
+ID:        RUSTSEC-2026-0579
+Solution:  Upgrade to >=0.9.4 (patched)
+warning: 12 allowed warnings found
