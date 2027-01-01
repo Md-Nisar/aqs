@@ -1,6 +1,8 @@
 # AQS: managed analytical query service
 
-Customers upload Parquet or CSV files, then run SQL over them through an HTTP API. DuckDB does the analytics. AQS adds what DuckDB leaves out: tenants, API keys, isolation, scheduling, stored results, limits and audit.
+Application services upload Parquet or CSV files, then run SQL over them through an HTTP API. DuckDB does the analytics. AQS adds what DuckDB leaves out: tenants, API keys, isolation, scheduling, stored results, limits and audit.
+
+**Scope for now: our own internal services only.** Customers get no keys and no access to the API. See [what this means for setup](docs/operations.md#use-by-internal-services) and [what has to change first](docs/requirements.md#known-limitations) if that changes.
 
 It implements the MVP of the *Managed Analytical Query Service: architecture review* (December 2026). [docs/requirements.md](docs/requirements.md) maps each requirement to its code and test.
 
@@ -13,7 +15,7 @@ It implements the MVP of the *Managed Analytical Query Service: architecture rev
                      PostgreSQL     object storage ◀─────────────┘
 ```
 
-**The server never parses or runs customer SQL.** Workers have no secrets, no write access to storage, and no route to PostgreSQL or the internet.
+**The server never parses or runs the SQL it receives.** Workers have no secrets, no write access to storage, and no route to PostgreSQL or the internet.
 
 ## Quick start
 
@@ -27,7 +29,7 @@ docker compose exec server /usr/local/bin/aqs bootstrap --organization acme   # 
 
 Objects go into a bundled store. To use AWS S3 instead, see [docs/operations.md](docs/operations.md#aws-s3) before the first start.
 
-The API is reachable from this host only. To offer it to others, [turn on HTTPS](docs/operations.md#https).
+The API is reachable from this host only. To offer it to services on other hosts, [turn on HTTPS](docs/operations.md#https).
 
 ```sh
 export AQS=http://127.0.0.1:8080 ORG_KEY=aqs_...

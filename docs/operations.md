@@ -1,5 +1,17 @@
 # Operations
 
+## Use by internal services
+
+For now, only your own application services use AQS. Customers get no keys.
+
+- **Keep the API off the internet.** By default only the same host can reach it. For services on other hosts, use a private network and [HTTPS](#https) with your own certificate.
+- **Give each service a project and a key of its own.** It then cannot read the data of another service or use up its limits, and a leaked key can be replaced alone.
+- **Give a key the smallest role that works:** `reader` with grants to query, `writer` to load data. Keep `org_admin` keys to yourself.
+- **Never put input from users into the text of a query.** Whoever controls the SQL can read everything that the service's key can read. Send values in `params`, and choose names of datasets and columns from a fixed list.
+- **Set limits and quotas for each project,** so that one faulty service does not take all workers.
+
+If a service lets strangers write SQL, this is no longer internal use: [more isolation](requirements.md#known-limitations) has to come first.
+
 ## Settings
 
 The server reads a TOML file (`--config` or `AQS_CONFIG`), then environment variables. `AQS_RESULTS__TTL_SECS=3600` sets `results.ttl_secs`. Unknown names are refused at start.
@@ -32,7 +44,7 @@ Workers read `AQS_WORKER__MEMORY_MB`, `__THREADS`, `__SPILL_MB`, `__SPILL_DIR`, 
 
 ### The most an organization may set
 
-**Keep `org_admin` keys to yourself and give customers the `admin` key of their project.** An `org_admin` key creates projects and sets their limits, up to the maximums of the installation. Lower these before you give such a key to a customer:
+**Keep `org_admin` keys to yourself and give each service a key of its own project.** An `org_admin` key creates projects and sets their limits, up to the maximums of the installation. Lower these before you give such a key to anyone else:
 
 | `AQS_MAX_LIMITS__…` | Default |
 | --- | --- |
@@ -58,7 +70,7 @@ Spill space is on the Docker data disk, up to `SPILL_MB` per worker.
 - Give PostgreSQL its own host or a managed service if you can. Run `aqs migrate --service-role aqs_app` as the owner role, then point `AQS_DATABASE__URL` at the service role.
 - **Check that the kernel has Landlock:** `cat /sys/kernel/security/lsm` should list it. Without it, workers start anyway and log that one layer is missing. Set `REQUIRE_LANDLOCK=true` in `.env` to refuse that.
 - **Workers reach the store only through `s3-gateway`,** which passes on reads of objects in the one bucket.
-- **Results from before the limit of 16 MB per row** can need much more memory to read. They expire after 24 hours. Delete them earlier if customers do not trust each other.
+- **Results from before the limit of 16 MB per row** can need much more memory to read. They expire after 24 hours. Delete them earlier if the projects do not trust each other.
 - Images are pinned by digest. Update the digests when you want their security fixes.
 - Add bucket lifecycle rules. **Abort incomplete multipart uploads after 1 day:** after a crash, nothing else removes them. As a safety net, also expire `*/q/*` after a few days if the store can match it.
 
@@ -175,7 +187,7 @@ deploy/restore.sh aqs-2026-12-28.dump     # replaces the metadata
 
 - **A backup that cannot be restored changes nothing.** It goes into a second database first; the server only stops for the exchange. If the server then does not start, the old metadata is still in the database `aqs_replaced`.
 
-- `scripts/deployment_test.py` runs both: with a damaged file, over live metadata, and on an empty volume. Still, restore a real backup once before the first customer.
+- `scripts/deployment_test.py` runs both: with a damaged file, over live metadata, and on an empty volume. Still, restore a real backup once before the first service depends on it.
 - **Datasets live only in object storage.** Turn on bucket versioning or replication. Deleted datasets keep their files for 2 hours and replaced versions for 7 days, so an older database can point to files that are gone.
 - **Without the master key,** stored SQL text is unreadable and queued queries cannot resume. Datasets, keys and results still work.
 

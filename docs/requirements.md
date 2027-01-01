@@ -66,7 +66,8 @@ Left out, as the review says: result cache, JSON as a source format, exports, ex
 
 ## Known limitations
 
-- **Not for open sign-up yet.** A kernel exploit could leave the container. The review requires gVisor or microVMs and a penetration test first.
+- **For internal services only, for now.** That is the current scope; the isolation between projects stays as the review asks.
+- **Not for open sign-up.** A kernel exploit could leave the container. The review requires gVisor or microVMs and a penetration test first. The same holds if an internal service lets its own users write SQL and they are strangers.
 - **One server.** Upgrades and host failures mean downtime.
 - **HTTPS is not yet run against Let's Encrypt itself,** only against its test server. That needs a public domain.
 - **Not yet run against AWS S3 itself.** The AWS setup is tested against RustFS under the AWS host name, with TLS. `scripts/aws_test.py` runs the same test with an AWS account.
