@@ -2,6 +2,8 @@
 
 Written on 2026-12-31 for commit `97da2ad`; controls and states updated on 2027-01-01 after the fixes. Line numbers are those of the reviewed commit. Weaknesses have IDs like `SEC-01`; see [SECURITY_FINDINGS.md](SECURITY_FINDINGS.md). Paths are under `crates/` unless they start with another folder.
 
+**Scope since 2027-01-01:** only internal services use AQS, so a "tenant" below is one of them. An attacker then needs a stolen key, a compromised service, or a service that puts input from outside into its SQL. The ratings of the findings still assume hostile tenants.
+
 ## What is protected, and from whom
 
 | Asset | Where it is |

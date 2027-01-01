@@ -141,9 +141,9 @@ The rule was to build only what no maintained component does.
 
 ## Assumptions
 
-The review leaves these open. They are choices, not facts; check them with the first customers.
+The review leaves these open. They are choices, not facts; check them with the first users.
 
-- Outside customers write SQL and may be hostile. They are known to you; sign-up is not open.
+- Whoever writes SQL may be hostile. For now [only internal services](operations.md#use-by-internal-services) use AQS, but one of them can have a bug, lose its key or pass on input from outside. Sign-up is not open.
 - Any S3-compatible store works. Compose uses RustFS; AWS S3 needs only other settings.
 - Data may live in one region that you choose. AQS does nothing about residency.
 - SQL text is kept for 30 days and results for 24 hours. Both are settings.
