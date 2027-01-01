@@ -171,7 +171,7 @@ Memory is that of a debug build; a release build can differ somewhat. "After" is
 
 - **Results stored before the fix** keep their size. Reading them can take as much memory as before. They expire after 24 hours; delete them earlier if customers do not trust each other.
 - **Keys of four projects can still take all 32 places** for uploads or large downloads, but only by really moving data, at about 2 MB per second together.
-- **`AQS_MAX_LIMITS__…` has generous defaults.** Set `MAX_RUNNING`, `WEIGHT` and the quotas if customers get `org_admin` keys. They count for each project, and the number of projects is not limited.
+- **`AQS_MAX_LIMITS__…` has generous defaults.** So `org_admin` keys are for the operator, and customers get the `admin` key of a project ([operations](../operations.md#the-most-an-organization-may-set)). Set `MAX_RUNNING`, `WEIGHT` and the quotas before that changes. They count for each project, and the number of projects is not limited.
 - **Without `AQS_TRUST_FORWARDED_FOR` behind a proxy,** all clients share one address. A flood of wrong keys can then delay keys that the server has not seen since its start.
 - **`seccompiler` is archived, and the filter is a list of refused calls.** An allowlist is the next step for the sandbox. gVisor or microVMs stay required before open sign-up.
 

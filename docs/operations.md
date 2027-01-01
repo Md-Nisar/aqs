@@ -32,7 +32,7 @@ Workers read `AQS_WORKER__MEMORY_MB`, `__THREADS`, `__SPILL_MB`, `__SPILL_DIR`, 
 
 ### The most an organization may set
 
-An `org_admin` key sets the limits of its projects, up to the maximums of the installation. Change them if customers hold such keys:
+**Keep `org_admin` keys to yourself and give customers the `admin` key of their project.** An `org_admin` key creates projects and sets their limits, up to the maximums of the installation. Lower these before you give such a key to a customer:
 
 | `AQS_MAX_LIMITS__…` | Default |
 | --- | --- |
