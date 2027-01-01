@@ -41,7 +41,7 @@ def project(n):
     status, v = call(args.org_key, "POST", "/v1/projects", {"name": f"load-{int(time.time())}-{n}"})
     assert status == 201, v
     limits = call(args.org_key, "GET", f"/v1/projects/{v['id']}/limits")[1]
-    limits |= {"max_running": args.max_running, "max_queued": 1000, "requests_per_second": 10000, "request_burst": 10000}
+    limits |= {"max_running": args.max_running, "max_queued": 1000, "requests_per_second": 1000, "request_burst": 1000}
     assert call(args.org_key, "PUT", f"/v1/projects/{v['id']}/limits", limits)[0] == 200
     key = v["admin_key"]
     rnd = random.Random(n)
