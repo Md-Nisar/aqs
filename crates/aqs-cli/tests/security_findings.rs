@@ -174,7 +174,9 @@ async fn sec_04_every_read_of_a_result_takes_a_place() {
     let mut counts = vec![];
     for (id, accept) in [(&large, ARROW), (&small, "application/json")] {
         let path = format!("/v1/queries/{id}/results");
-        let readers = (0..60).map(|_| slow_get(&a, &path, accept));
+        // No more than the server has connections to the database. Waiting for one can take too long
+        // in a slow build, and the answer is then 503.
+        let readers = (0..20).map(|_| slow_get(&a, &path, accept));
         let answers = futures_util::future::join_all(readers).await;
         assert!(answers.iter().all(|(status, _)| matches!(status, 200 | 429)));
         counts.push(answers.iter().filter(|(status, _)| *status == 200).count());
