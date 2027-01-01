@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
 
 #[derive(Parser)]
 #[command(name = "aqs", version, about = "Managed analytical query service")]
@@ -51,6 +52,14 @@ enum Command {
         #[arg(long)]
         organization: String,
     },
+    /// List, create or revoke the keys of organizations. Nobody can do this through the API.
+    OrgKey {
+        /// The server's own database URL.
+        #[arg(long, env = "AQS_DATABASE__URL", hide_env_values = true, global = true, default_value = "")]
+        database_url: String,
+        #[command(subcommand)]
+        action: OrgKeyAction,
+    },
     /// Development only: create the bucket named in the `AQS_STORAGE__*` settings.
     CreateBucket,
     /// Print the OpenAPI specification.
@@ -63,6 +72,25 @@ enum Command {
     /// Started by a worker for its child process.
     #[command(hide = true)]
     WorkerEngine { config: String },
+}
+
+#[derive(Subcommand)]
+enum OrgKeyAction {
+    /// List the keys of all organizations.
+    List,
+    /// Create another key for an organization and print it.
+    Create {
+        /// ID of the organization, as listed.
+        #[arg(long)]
+        organization: Uuid,
+        #[arg(long, default_value = "operator")]
+        name: String,
+    },
+    /// Revoke a key. A running server refuses it after 10 seconds at most.
+    Revoke {
+        /// ID of the key, as listed.
+        id: Uuid,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -117,6 +145,12 @@ async fn run(command: Command) -> anyhow::Result<()> {
             println!("{}", key.token);
             Ok(())
         }
+        Command::OrgKey { database_url, action } => {
+            anyhow::ensure!(!database_url.is_empty(), "--database-url or AQS_DATABASE__URL is not set");
+            let db = Db::connect(&database_url, 1).await.context("PostgreSQL")?;
+            db.check_schema().await?;
+            org_key(&db, action).await
+        }
         Command::CreateBucket => {
             let env = config::Environment::with_prefix("AQS_STORAGE").prefix_separator("__").ignore_empty(true);
             let cfg = config::Config::builder().add_source(env).build()?.try_deserialize()?;
@@ -130,6 +164,31 @@ async fn run(command: Command) -> anyhow::Result<()> {
         Command::Healthcheck { internal_listen } => healthcheck(internal_listen),
         Command::WorkerEngine { .. } => unreachable!("handled before the runtime starts"),
     }
+}
+
+async fn org_key(db: &Db, action: OrgKeyAction) -> anyhow::Result<()> {
+    match action {
+        OrgKeyAction::List => {
+            for k in db.list_org_keys().await? {
+                let state = k.revoked_at.map_or("live".into(), |t| format!("revoked {}", t.date()));
+                println!("{}  {}  {}  {}  {}  {state}", k.org_id, k.organization, k.id, k.name, k.created_at.date());
+            }
+        }
+        OrgKeyAction::Create { organization, name } => {
+            let key = new_key();
+            let secret = NewSecret { prefix: &key.prefix, digest: &key.digest };
+            let id = db.create_org_key(organization, &name, secret).await?;
+            db.audit_operator(organization, "org_key.create", id).await?;
+            eprintln!("Organization key {id}, shown only once:");
+            println!("{}", key.token);
+        }
+        OrgKeyAction::Revoke { id } => {
+            let organization = db.revoke_org_key(id).await?;
+            db.audit_operator(organization, "org_key.revoke", id).await?;
+            println!("revoked; a running server refuses it after 10 seconds at most");
+        }
+    }
+    Ok(())
 }
 
 async fn worker_pool(count: usize) -> anyhow::Result<()> {

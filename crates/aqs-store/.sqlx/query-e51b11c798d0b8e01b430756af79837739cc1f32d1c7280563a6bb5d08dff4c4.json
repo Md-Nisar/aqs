@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, role, api_key_id, permission, created_at FROM dataset_grants\n             WHERE project_id = $1 AND dataset_id = $2 ORDER BY id",
+  "query": "SELECT id, role, api_key_id, permission, created_at FROM dataset_grants\n             WHERE project_id = $1 AND dataset_id = $2 AND ($3::uuid IS NULL OR id > $3) ORDER BY id LIMIT $4",
   "describe": {
     "columns": [
       {
@@ -62,7 +62,9 @@
     "parameters": {
       "Left": [
         "Uuid",
-        "Uuid"
+        "Uuid",
+        "Uuid",
+        "Int8"
       ]
     },
     "nullable": [
@@ -73,5 +75,5 @@
       false
     ]
   },
-  "hash": "13d761d7f2cf7bcbb2bc1b9cc5fd4e4206787f682c3169bbb613f1358fb17913"
+  "hash": "e51b11c798d0b8e01b430756af79837739cc1f32d1c7280563a6bb5d08dff4c4"
 }

@@ -199,7 +199,7 @@ async fn audit_and_usage_are_append_only_and_versions_are_frozen() {
     // Failing gives the uploads back, except one that was replaced meanwhile.
     record(up("f")).await.unwrap();
     db.fail_version(p, v.id, &AqsError::invalid("bad")).await.unwrap();
-    assert_eq!(db.pending_uploads(p, d.id).await.unwrap().len(), 2);
+    assert_eq!(db.pending_uploads(p, d.id, "", 10).await.unwrap().len(), 2);
     assert_eq!(db.due_deletions().await.unwrap().len(), 2, "the replaced upload is discarded");
     let v = db.begin_version(&a, d.id, false).await.unwrap();
     assert_eq!(v.version, 2);
@@ -335,7 +335,7 @@ async fn clean_up_races_with_commits_and_restores() {
     let restore = async {
         let mut n = 0;
         while busy() {
-            let newest = db.versions(p, d).await.unwrap().first().map_or(1, |v| v.version);
+            let newest = db.versions(p, d, None, 1, 1).await.unwrap().first().map_or(1, |v| v.version);
             for v in (newest - 2).max(1)..=newest {
                 n += u32::from(db.restore_version(p, d, v).await.is_ok());
             }
@@ -442,7 +442,7 @@ async fn grants_decide_what_a_key_sees() {
     let key = |prefix: &'static str, role| {
         let (db, org) = (db.clone(), a.org_id);
         async move {
-            let id = db.create_key(org, p, prefix, role, NewSecret { prefix, digest: &[1; 32] }).await.unwrap();
+            let id = db.create_key(org, p, prefix, role, None, NewSecret { prefix, digest: &[1; 32] }).await.unwrap();
             Principal { key_id: id, org_id: org, project_id: Some(p), role }
         }
     };
@@ -454,11 +454,11 @@ async fn grants_decide_what_a_key_sees() {
     db.put_grant(p, d.id, None, Some(reader.key_id), Permission::Read).await.unwrap();
     assert!(db.dataset(&reader, "sales", Permission::Read).await.is_ok());
     assert_eq!(code(db.dataset(&reader, "sales", Permission::Write).await), ErrorCode::PermissionDenied);
-    assert!(db.list_datasets(&other).await.unwrap().is_empty());
+    assert!(db.list_datasets(&other, "", 10).await.unwrap().is_empty());
     let g = db.put_grant(p, d.id, Some(Role::Reader), None, Permission::Read).await.unwrap();
     let again = db.put_grant(p, d.id, Some(Role::Reader), None, Permission::Write).await.unwrap();
     assert_eq!((g.id, again.permission.as_str()), (again.id, "write"));
-    assert_eq!(db.list_datasets(&other).await.unwrap().len(), 1);
+    assert_eq!(db.list_datasets(&other, "", 10).await.unwrap().len(), 1);
 
     // Rotation: two live secrets at most, then revocation ends both.
     let hour = Duration::hours(1);
@@ -526,7 +526,7 @@ async fn idempotency_and_recovery() {
     assert_eq!(db.expire_results().await.unwrap(), 1);
     assert!(db.result(p, done.id).await.unwrap().unwrap().purged_at.is_some());
     assert_eq!(db.purge_sql_text(Duration::seconds(-60)).await.unwrap(), 4);
-    assert!(db.query(p, done.id).await.unwrap().sql_encrypted.is_none());
+    assert!(db.query_text(p, done.id).await.unwrap().is_none());
     db.delete_query(p, done.id, "x/").await.unwrap();
     assert_eq!(code(db.query(p, done.id).await), ErrorCode::NotFound);
 }
@@ -631,4 +631,44 @@ async fn unsafe_roles_and_unknown_schemas_are_refused() {
         .await
         .unwrap();
     assert_eq!(code(db.check_schema().await), ErrorCode::InvalidRequest);
+}
+
+#[tokio::test]
+async fn keys_end_when_they_should_and_operators_manage_those_of_organizations() {
+    let db = database().await;
+    let a = project(&db, "a").await;
+    let p = a.project_id.unwrap();
+    let soon = |t: Option<OffsetDateTime>, secs: i64| {
+        let left = t.expect("an end") - OffsetDateTime::now_utc();
+        assert!((left - Duration::seconds(secs)).abs() < Duration::seconds(30), "{left}");
+    };
+    let secret = |prefix, digest| NewSecret { prefix, digest };
+    let id = db.create_key(a.org_id, p, "ci", Role::Reader, Some(3600), secret("e1", &[1; 32])).await.unwrap();
+    let end = async || db.list_keys(p, None, 10).await.unwrap().into_iter().find(|k| k.id == id).unwrap().expires_at;
+    soon(end().await, 3600);
+    assert_eq!(db.list_keys(p, None, 10).await.unwrap()[0].expires_at, None, "the admin key has no end");
+
+    // A rotation must not let the old secret live longer than it would have, and the new one ends too.
+    let old = db.rotate_key(p, id, secret("e2", &[2; 32]), Duration::days(7)).await.unwrap();
+    soon(Some(old), 3600);
+    soon(end().await, 3600);
+
+    // Keys of organizations: a project's administrator cannot touch them, the operator can.
+    let keys = db.list_org_keys().await.unwrap();
+    let org_key = keys.iter().find(|k| k.org_id == a.org_id).unwrap().id;
+    assert_eq!(code(db.revoke_key(p, org_key).await), ErrorCode::NotFound);
+    assert_eq!(code(db.revoke_org_key(a.key_id).await), ErrorCode::NotFound, "only keys of organizations");
+    let new = db.create_org_key(a.org_id, "new", secret("o2", &[3; 32])).await.unwrap();
+    assert_eq!(db.revoke_org_key(org_key).await.unwrap(), a.org_id);
+    assert!(db.find_secret("orga").await.unwrap().is_none(), "revoked");
+    assert_eq!(db.find_secret("o2").await.unwrap().unwrap().principal.key_id, new);
+    assert_eq!(code(db.create_org_key(Uuid::new_v4(), "x", secret("o3", &[4; 32])).await), ErrorCode::NotFound);
+
+    // Changes to an organization are visible to it, and to no other.
+    let b = project(&db, "b").await;
+    db.audit_operator(a.org_id, "org_key.revoke", org_key).await.unwrap();
+    let log = db.list_org_audit(a.org_id, None, 10).await.unwrap();
+    assert_eq!(log.iter().map(|e| e.action.as_str()).collect::<Vec<_>>(), ["org_key.revoke"]);
+    assert!(db.list_org_audit(b.org_id, None, 10).await.unwrap().is_empty());
+    assert!(db.list_audit(p, None, 10).await.unwrap().is_empty(), "not in the log of a project");
 }

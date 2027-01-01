@@ -221,20 +221,23 @@ impl Db {
         authorize(&mut tx, p, name, need).await
     }
 
-    pub async fn list_datasets(&self, p: &Principal) -> StoreResult<Vec<Dataset>> {
+    /// By name, from the one after `after`.
+    pub async fn list_datasets(&self, p: &Principal, after: &str, limit: i64) -> StoreResult<Vec<Dataset>> {
         let project = project_of(p)?;
         let mut tx = self.begin(Scope::Project(project)).await?;
         Ok(sqlx::query_as!(
             Dataset,
             "SELECT id, name, description, current_version, created_at FROM datasets d
-             WHERE project_id = $1 AND deleted_at IS NULL
+             WHERE project_id = $1 AND deleted_at IS NULL AND name > $5
                AND ($2 OR EXISTS (SELECT 1 FROM dataset_grants g
                      WHERE g.dataset_id = d.id AND (g.role = $3 OR g.api_key_id = $4)))
-             ORDER BY name",
+             ORDER BY name LIMIT $6",
             project,
             p.role == Role::Admin,
             p.role.as_str(),
-            p.key_id
+            p.key_id,
+            after,
+            limit
         )
         .fetch_all(&mut *tx)
         .await?)
@@ -313,16 +316,40 @@ impl Db {
         Ok(())
     }
 
-    pub async fn pending_uploads(&self, project: Uuid, dataset: Uuid) -> StoreResult<Vec<Upload>> {
+    /// By file name, from the one after `after`.
+    pub async fn pending_uploads(
+        &self,
+        project: Uuid,
+        dataset: Uuid,
+        after: &str,
+        limit: i64,
+    ) -> StoreResult<Vec<Upload>> {
         let mut tx = self.begin(Scope::Project(project)).await?;
         Ok(sqlx::query_as!(
             Upload,
             "SELECT id, filename, format, object_key, size_bytes, etag, created_at FROM dataset_uploads
-             WHERE project_id = $1 AND dataset_id = $2 AND version_id IS NULL ORDER BY filename",
+             WHERE project_id = $1 AND dataset_id = $2 AND version_id IS NULL AND filename > $3
+             ORDER BY filename LIMIT $4",
             project,
-            dataset
+            dataset,
+            after,
+            limit
         )
         .fetch_all(&mut *tx)
+        .await?)
+    }
+
+    /// The size of one pending upload.
+    pub async fn pending_size(&self, project: Uuid, dataset: Uuid, filename: &str) -> StoreResult<Option<i64>> {
+        let mut tx = self.begin(Scope::Project(project)).await?;
+        Ok(sqlx::query_scalar!(
+            "SELECT size_bytes FROM dataset_uploads
+             WHERE project_id = $1 AND dataset_id = $2 AND version_id IS NULL AND filename = $3",
+            project,
+            dataset,
+            filename
+        )
+        .fetch_optional(&mut *tx)
         .await?)
     }
 
@@ -516,19 +543,45 @@ impl Db {
         Ok(())
     }
 
-    pub async fn versions(&self, project: Uuid, dataset: Uuid) -> StoreResult<Vec<Version>> {
+    /// Newest first, from the one before `before`. Columns can take 1 MB for each version, so
+    /// the list also ends early when they take more than `max_bytes` together.
+    pub async fn versions(
+        &self,
+        project: Uuid,
+        dataset: Uuid,
+        before: Option<i32>,
+        limit: i64,
+        max_bytes: usize,
+    ) -> StoreResult<Vec<Version>> {
         let mut tx = self.begin(Scope::Project(project)).await?;
-        Ok(sqlx::query_as!(
-            Version,
-            r#"SELECT id, version, state, mode, schema AS "schema: Json<Vec<ColumnInfo>>", row_count, byte_count,
-                 warnings AS "warnings: Json<Vec<String>>", error_code, error_message, created_at, finished_at,
-                 replaced_at, purged_at
-               FROM dataset_versions WHERE project_id = $1 AND dataset_id = $2 ORDER BY version DESC"#,
-            project,
-            dataset
-        )
-        .fetch_all(&mut *tx)
-        .await?)
+        let mut all: Vec<Version> = vec![];
+        let (mut before, mut bytes) = (before, 0);
+        while (all.len() as i64) < limit && bytes < max_bytes {
+            let step = (limit - all.len() as i64).min(10);
+            let some = sqlx::query_as!(
+                Version,
+                r#"SELECT id, version, state, mode, schema AS "schema: Json<Vec<ColumnInfo>>", row_count, byte_count,
+                     warnings AS "warnings: Json<Vec<String>>", error_code, error_message, created_at, finished_at,
+                     replaced_at, purged_at
+                   FROM dataset_versions
+                   WHERE project_id = $1 AND dataset_id = $2 AND ($3::int IS NULL OR version < $3)
+                   ORDER BY version DESC LIMIT $4"#,
+                project,
+                dataset,
+                before,
+                step
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            let last = (some.len() as i64) < step;
+            before = some.last().map(|v| v.version);
+            bytes += some.iter().flat_map(|v| &v.schema).map(|s| aqs_core::columns_size(&s.0)).sum::<usize>();
+            all.extend(some);
+            if last {
+                break;
+            }
+        }
+        Ok(all)
     }
 
     pub async fn version(&self, project: Uuid, dataset: Uuid, number: i32) -> StoreResult<Version> {
@@ -635,14 +688,22 @@ impl Db {
         ))
     }
 
-    pub async fn list_grants(&self, project: Uuid, dataset: Uuid) -> StoreResult<Vec<Grant>> {
+    pub async fn list_grants(
+        &self,
+        project: Uuid,
+        dataset: Uuid,
+        after: Option<Uuid>,
+        limit: i64,
+    ) -> StoreResult<Vec<Grant>> {
         let mut tx = self.begin(Scope::Project(project)).await?;
         Ok(sqlx::query_as!(
             Grant,
             "SELECT id, role, api_key_id, permission, created_at FROM dataset_grants
-             WHERE project_id = $1 AND dataset_id = $2 ORDER BY id",
+             WHERE project_id = $1 AND dataset_id = $2 AND ($3::uuid IS NULL OR id > $3) ORDER BY id LIMIT $4",
             project,
-            dataset
+            dataset,
+            after,
+            limit
         )
         .fetch_all(&mut *tx)
         .await?)

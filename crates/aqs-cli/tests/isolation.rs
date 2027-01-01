@@ -218,7 +218,7 @@ async fn every_operation_checks_the_role() {
         ("GET", "/v1/quotas", ANYONE),
         ("GET", "/v1/projects/{id}/quotas", &["org"]),
         ("GET", "/v1/usage", &["admin"]),
-        ("GET", "/v1/audit-logs", &["admin"]),
+        ("GET", "/v1/audit-logs", &["admin", "org"]),
         ("GET", "/v1/projects", &["org"]),
         ("POST", "/v1/projects", &["org"]),
         ("GET", "/v1/projects/{id}/limits", &["org"]),

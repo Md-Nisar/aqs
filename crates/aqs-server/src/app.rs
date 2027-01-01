@@ -44,6 +44,15 @@ impl Job {
 const STRANGER_RATE: i32 = 10;
 const STRANGER_BURST: i32 = 100;
 
+/// Places for JSON bodies of the full size, which are 2 MB.
+const BODIES: usize = 64;
+const BODIES_PER_PROJECT: usize = 16;
+const REPORTS: usize = 4;
+
+/// SQL up to this size is accepted when the storage of a project is full, so that it can still
+/// read its data.
+const SMALL_SQL: usize = 64 << 10;
+
 const GATE_WAIT: Duration = Duration::from_secs(5);
 
 /// A place for a full-sized request. Smaller ones take a part of it, so that many of them can
@@ -126,9 +135,9 @@ pub struct Live {
 /// Requests per second, burst, and the limiter built from them.
 type Rate = (i32, i32, Arc<DefaultDirectRateLimiter>);
 
-fn check(limiter: &DefaultDirectRateLimiter, message: &str) -> Result<(), AqsError> {
+fn check(limiter: &DefaultDirectRateLimiter, who: &'static str, message: &str) -> Result<(), AqsError> {
     limiter.check().map_err(|_| {
-        counter!("aqs_rate_limited_total").increment(1);
+        counter!("aqs_rate_limited_total", "who" => who).increment(1);
         AqsError::new(ErrorCode::RateLimited, message).retry_after(1)
     })
 }
@@ -149,6 +158,11 @@ pub struct AppState {
     /// Answers from inline results. Apart from `reads`, so that slow downloads of large
     /// results do not hold up ordinary queries.
     pub small_reads: Gate,
+    /// JSON bodies that are being received.
+    pub bodies: Gate,
+    /// Requests that add up everything a project has. So few that the connections to the
+    /// database are never all busy with them.
+    pub reports: Gate,
     deps_tx: watch::Sender<(bool, bool)>,
     deps_rx: watch::Receiver<(bool, bool)>,
     /// Counts revocations, so that a lookup that began before one is not cached after it.
@@ -190,6 +204,8 @@ impl AppState {
                 cfg.results.max_concurrent_reads,
                 cfg.results.max_concurrent_reads_per_project,
             ),
+            bodies: Gate::new("request bodies", BODIES, BODIES_PER_PROJECT),
+            reports: Gate::new("reports", REPORTS, 1),
             deps_tx,
             deps_rx,
             revocations: AtomicU64::new(0),
@@ -227,7 +243,7 @@ impl AppState {
                     None
                 } else {
                     let limiter = self.strangers.get_with_by_ref(addr, || new_limiter(STRANGER_RATE, STRANGER_BURST));
-                    check(&limiter, "too many requests with unknown API keys")?;
+                    check(&limiter, "stranger", "too many requests with unknown API keys")?;
                     Some(self.stranger_lookups.acquire().await.map_err(|_| AqsError::internal())?)
                 };
                 let before = self.revocations.load(Ordering::SeqCst);
@@ -301,8 +317,7 @@ impl AppState {
     /// How large this upload may be. `None` without a limit. A file that it replaces makes room.
     pub async fn room_for_upload(&self, project: Uuid, dataset: Uuid, filename: &str) -> Result<Option<u64>, AqsError> {
         let Some(limit) = self.limits(project).await?.max_stored_bytes else { return Ok(None) };
-        let pending = self.db.pending_uploads(project, dataset).await?;
-        let old = pending.iter().find(|u| u.filename == filename).map_or(0, |u| u.size_bytes);
+        let old = self.db.pending_size(project, dataset, filename).await?.unwrap_or(0);
         let left = limit.saturating_sub(self.db.stored(project).await?.total() - old);
         if left > 0 { Ok(Some(left as u64)) } else { Err(self.storage_full(limit)) }
     }
@@ -311,16 +326,29 @@ impl AppState {
     /// project can still read its data.
     pub async fn room_for_result(&self, project: Uuid) -> Result<Option<u64>, AqsError> {
         let Some(limit) = self.limits(project).await?.max_stored_bytes else { return Ok(None) };
-        let total = match self.stored.get(&project).await {
-            Some(t) => t,
-            None => {
-                let t = self.db.stored(project).await?.total();
-                self.stored.insert(project, t).await;
-                t
-            }
-        };
+        let total = self.stored(project).await?;
         let left = u64::try_from(limit.saturating_sub(total)).unwrap_or(0);
         Ok(Some(left.max(self.cfg.results.inline_bytes as u64)))
+    }
+
+    /// What a project stores, up to 10 seconds old. Requests at the same time share one look.
+    async fn stored(&self, project: Uuid) -> Result<i64, AqsError> {
+        let load = async { Ok(self.db.stored(project).await?.total()) };
+        self.stored.try_get_with(project, load).await.map_err(|e: Arc<AqsError>| (*e).clone())
+    }
+
+    /// Fails when the text of a query does not fit into what the project may store.
+    pub async fn room_for_text(&self, project: Uuid, bytes: usize) -> Result<(), AqsError> {
+        let Some(limit) = self.limits(project).await?.max_stored_bytes.filter(|_| bytes > SMALL_SQL) else {
+            return Ok(());
+        };
+        let total = self.stored(project).await?.saturating_add(bytes as i64);
+        if total > limit {
+            return Err(self.storage_full(limit));
+        }
+        // Until the next look, so that queries that come quickly do not all fit into the same room.
+        self.stored.insert(project, total).await;
+        Ok(())
     }
 
     pub fn storage_full(&self, limit: i64) -> AqsError {
@@ -334,14 +362,14 @@ impl AppState {
         // One step, so that requests arriving together share one limiter.
         let new = || (key.0, key.1, new_limiter(key.0, key.1));
         let (_, _, limiter) = self.rates.entry(project).or_insert_with_if(new, |r| (r.0, r.1) != key).into_value();
-        check(&limiter, "too many requests for this project")
+        check(&limiter, "project", "too many requests for this project")
     }
 
     /// Organization keys have no project, and so no limits that could be changed.
     pub fn check_org_rate(&self, org: Uuid) -> Result<(), AqsError> {
         let l = ProjectLimits::default();
         let new = || (l.requests_per_second, l.request_burst, new_limiter(l.requests_per_second, l.request_burst));
-        check(&self.rates.get_with(org, new).2, "too many requests for this organization")
+        check(&self.rates.get_with(org, new).2, "organization", "too many requests for this organization")
     }
 
     pub fn queue_gauge(&self) {

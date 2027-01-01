@@ -122,6 +122,40 @@ impl Db {
         .await?)
     }
 
+    /// Changes to the organization itself, which belong to no project.
+    pub async fn list_org_audit(&self, org: Uuid, before: Option<Uuid>, limit: i64) -> StoreResult<Vec<AuditRow>> {
+        let mut tx = self.begin(Scope::System).await?;
+        Ok(sqlx::query_as!(
+            AuditRow,
+            "SELECT id, created_at, api_key_id, action, target, outcome, source_addr, request_id, detail
+             FROM audit_logs
+             WHERE org_id = $1 AND project_id IS NULL AND ($2::uuid IS NULL OR id < $2)
+             ORDER BY id DESC LIMIT $3",
+            org,
+            before,
+            limit
+        )
+        .fetch_all(&mut *tx)
+        .await?)
+    }
+
+    /// Records what an operator did on the command line.
+    pub async fn audit_operator(&self, org: Uuid, action: &str, target: Uuid) -> StoreResult<()> {
+        let mut tx = self.begin(Scope::System).await?;
+        sqlx::query!(
+            "INSERT INTO audit_logs (id, org_id, action, target, outcome, source_addr, request_id, detail)
+             VALUES ($1, $2, $3, $4, 'success', '', '', '{\"by\": \"operator\"}')",
+            new_id(),
+            org,
+            action,
+            target.to_string()
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn write_usage(&self, u: Usage) -> StoreResult<()> {
         let mut tx = self.begin(Scope::Project(u.project)).await?;
         sqlx::query!(

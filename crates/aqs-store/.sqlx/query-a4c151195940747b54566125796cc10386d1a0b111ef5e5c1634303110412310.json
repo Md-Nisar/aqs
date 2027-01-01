@@ -1,23 +1,22 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id FROM api_keys WHERE id = $1 AND project_id = $2 AND revoked_at IS NULL FOR UPDATE",
+  "query": "UPDATE api_keys SET revoked_at = now() WHERE id = $1 AND role = 'org_admin' AND revoked_at IS NULL\n             RETURNING org_id",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "id",
+        "name": "org_id",
         "type_info": "Uuid",
         "origin": {
           "Table": {
             "table": "api_keys",
-            "name": "id"
+            "name": "org_id"
           }
         }
       }
     ],
     "parameters": {
       "Left": [
-        "Uuid",
         "Uuid"
       ]
     },
@@ -25,5 +24,5 @@
       false
     ]
   },
-  "hash": "cd185aaa6b977e45da08dcfea403aa32795f491169e3b8b9e47332f5af1ad6c5"
+  "hash": "a4c151195940747b54566125796cc10386d1a0b111ef5e5c1634303110412310"
 }

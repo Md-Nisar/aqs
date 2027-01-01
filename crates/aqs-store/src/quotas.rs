@@ -16,11 +16,13 @@ pub struct Stored {
     pub uploads: i64,
     /// Results of queries, until they expire.
     pub results: i64,
+    /// Text of queries, until it is purged or the query is deleted.
+    pub sql: i64,
 }
 
 impl Stored {
     pub fn total(&self) -> i64 {
-        [self.replaced, self.uploads, self.results].iter().fold(self.current, |a, b| a.saturating_add(*b))
+        [self.replaced, self.uploads, self.results, self.sql].iter().fold(self.current, |a, b| a.saturating_add(*b))
     }
 }
 
@@ -46,7 +48,9 @@ pub(crate) async fn stored(tx: &mut Tx, project: Uuid) -> StoreResult<Stored> {
                 LEFT JOIN dataset_versions v ON v.id = u.version_id
               WHERE d.project_id = $1 AND d.purged_at IS NULL AND (v.id IS NULL OR v.state = 'PENDING')) AS "uploads!",
              (SELECT coalesce(sum(byte_count), 0)::bigint FROM query_results
-              WHERE project_id = $1 AND purged_at IS NULL) AS "results!""#,
+              WHERE project_id = $1 AND purged_at IS NULL) AS "results!",
+             (SELECT coalesce(sum(sql_bytes), 0)::bigint FROM queries
+              WHERE project_id = $1 AND sql_encrypted IS NOT NULL) AS "sql!""#,
         project
     )
     .fetch_one(&mut **tx)

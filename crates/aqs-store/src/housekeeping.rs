@@ -19,7 +19,7 @@ impl Db {
     }
 
     /// Drops expired results and queues their objects for deletion. The record that the
-    /// query succeeded stays.
+    /// query succeeded stays, with its columns unless they take a lot of space.
     pub async fn expire_results(&self) -> StoreResult<u64> {
         let mut tx = self.begin(Scope::System).await?;
         let n = sqlx::query!(
@@ -32,7 +32,8 @@ impl Db {
                FROM due JOIN storage_connections c ON c.project_id = due.project_id AND c.provider = 'managed'
                WHERE due.manifest_key IS NOT NULL
                ON CONFLICT DO NOTHING)
-             UPDATE query_results r SET purged_at = now(), inline_data = NULL, manifest_key = NULL
+             UPDATE query_results r SET purged_at = now(), inline_data = NULL, manifest_key = NULL,
+               schema = CASE WHEN pg_column_size(schema) > 65536 THEN '[]' ELSE schema END
              FROM due WHERE r.query_id = due.query_id",
             BATCH
         )

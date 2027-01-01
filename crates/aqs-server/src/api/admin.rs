@@ -1,6 +1,6 @@
-use super::{ApiResult, Body, Caller, ErrorBody, Params, Path, audited};
+use super::{AfterId, ApiResult, Body, Caller, ErrorBody, Params, Path, audited, first_page, list_limit, sized_json};
 use crate::{
-    app::{App, next_month},
+    app::{App, WHOLE, next_month},
     secrets::new_key,
 };
 use aqs_core::{AqsError, ProjectLimits, Role};
@@ -9,7 +9,7 @@ use aqs_store::{
     quotas::Stored,
     records::{AuditRow, UsageDay},
 };
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{Json, extract::State, http::StatusCode, response::Response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use time::OffsetDateTime;
@@ -23,7 +23,14 @@ pub struct CreateKey {
     name: String,
     /// `admin`, `writer` or `reader`.
     role: Role,
+    /// How long a secret of this key works, up to 10 years. No end when missing. A rotation
+    /// gives the key a new secret that works as long again.
+    #[serde(default)]
+    #[schema(minimum = 1, maximum = 315_360_000)]
+    expires_in_secs: Option<i64>,
 }
+
+const MAX_KEY_LIFETIME: i64 = 10 * 365 * 24 * 3600;
 
 #[derive(Serialize, ToSchema)]
 pub struct KeyCreated {
@@ -35,6 +42,8 @@ pub struct KeyCreated {
 #[derive(Serialize, ToSchema)]
 pub struct KeyList {
     keys: Vec<ApiKey>,
+    /// Pass it as `after` for more. `null` on the last page.
+    next: Option<Uuid>,
 }
 
 #[derive(Deserialize, Default, ToSchema)]
@@ -72,6 +81,8 @@ pub struct ProjectCreated {
 #[derive(Serialize, ToSchema)]
 pub struct ProjectList {
     projects: Vec<Project>,
+    /// Pass it as `after` for more. `null` on the last page.
+    next: Option<Uuid>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -102,24 +113,31 @@ pub async fn create_key(
     Body(req): Body<CreateKey>,
 ) -> ApiResult<(StatusCode, Json<KeyCreated>)> {
     let key = new_key();
-    let id = audited(&app, &caller, "key.create", req.name.clone(), json!({ "role": req.role }), async {
+    let detail = json!({ "role": req.role, "expires_in_secs": req.expires_in_secs });
+    let id = audited(&app, &caller, "key.create", req.name.clone(), detail, async {
         caller.require(&[Role::Admin])?;
         check_name(&req.name)?;
         if req.role == Role::OrgAdmin {
             return Err(AqsError::denied("a project key cannot create organization keys"));
         }
+        if req.expires_in_secs.is_some_and(|s| !(1..=MAX_KEY_LIFETIME).contains(&s)) {
+            return Err(AqsError::invalid("expires_in_secs must be between 1 and 315360000"));
+        }
         let secret = NewSecret { prefix: &key.prefix, digest: &key.digest };
-        Ok(app.db.create_key(caller.principal.org_id, caller.project()?, &req.name, req.role, secret).await?)
+        let (org, project) = (caller.principal.org_id, caller.project()?);
+        Ok(app.db.create_key(org, project, &req.name, req.role, req.expires_in_secs, secret).await?)
     })
     .await?;
     Ok((StatusCode::CREATED, Json(KeyCreated { id, key: key.token })))
 }
 
 /// List API keys
-#[utoipa::path(get, path = "/v1/keys", tag = "project", responses((status = 200, body = KeyList)))]
-pub async fn list_keys(State(app): State<App>, caller: Caller) -> ApiResult<Json<KeyList>> {
+#[utoipa::path(get, path = "/v1/keys", tag = "project", params(AfterId), responses((status = 200, body = KeyList)))]
+pub async fn list_keys(State(app): State<App>, caller: Caller, Params(p): Params<AfterId>) -> ApiResult<Response> {
     caller.require(&[Role::Admin])?;
-    Ok(Json(KeyList { keys: app.db.list_keys(caller.project()?).await? }))
+    let limit = list_limit(p.limit);
+    let (keys, next) = first_page(app.db.list_keys(caller.project()?, p.after, limit + 1).await?, limit, |k| k.id);
+    sized_json(&app, &caller, StatusCode::OK, &KeyList { keys, next }).await
 }
 
 /// Give a key a new secret
@@ -186,6 +204,7 @@ pub struct QuotaView {
 
 async fn quota_view(app: &App, project: Uuid) -> Result<QuotaView, AqsError> {
     let limits = app.limits(project).await?;
+    let _place = app.reports.enter(project, WHOLE).await?;
     let stored = app.db.stored(project).await?;
     Ok(QuotaView {
         stored_bytes: stored,
@@ -235,8 +254,9 @@ pub async fn usage(
     Params(p): Params<UsageParams>,
 ) -> ApiResult<Json<UsageList>> {
     caller.require(&[Role::Admin])?;
-    let days = p.days.unwrap_or(30).clamp(1, 366);
-    Ok(Json(UsageList { days: app.db.usage_by_day(caller.project()?, days).await? }))
+    let (project, days) = (caller.project()?, p.days.unwrap_or(30).clamp(1, 366));
+    let _place = app.reports.enter(project, WHOLE).await?;
+    Ok(Json(UsageList { days: app.db.usage_by_day(project, days).await? }))
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -248,17 +268,19 @@ pub struct AuditParams {
 }
 
 /// Read the audit log, newest first
+///
+/// An `admin` key reads that of its project. An `org_admin` key reads the changes to the
+/// organization itself, such as new projects and limits, but not the logs of its projects.
 #[utoipa::path(get, path = "/v1/audit-logs", tag = "project", params(AuditParams), responses((status = 200, body = AuditList)))]
-pub async fn audit_logs(
-    State(app): State<App>,
-    caller: Caller,
-    Params(p): Params<AuditParams>,
-) -> ApiResult<Json<AuditList>> {
-    caller.require(&[Role::Admin])?;
+pub async fn audit_logs(State(app): State<App>, caller: Caller, Params(p): Params<AuditParams>) -> ApiResult<Response> {
+    caller.require(&[Role::Admin, Role::OrgAdmin])?;
     let limit = p.limit.unwrap_or(100).clamp(1, 500);
-    let entries = app.db.list_audit(caller.project()?, p.before, limit).await?;
+    let entries = match caller.principal.project_id {
+        Some(project) => app.db.list_audit(project, p.before, limit).await?,
+        None => app.db.list_org_audit(caller.principal.org_id, p.before, limit).await?,
+    };
     let next = (entries.len() as i64 == limit).then(|| entries.last().map(|e| e.id)).flatten();
-    Ok(Json(AuditList { entries, next }))
+    sized_json(&app, &caller, StatusCode::OK, &AuditList { entries, next }).await
 }
 
 /// Create a project with its first admin key
@@ -281,10 +303,14 @@ pub async fn create_project(
 }
 
 /// List projects
-#[utoipa::path(get, path = "/v1/projects", tag = "organization", responses((status = 200, body = ProjectList)))]
-pub async fn list_projects(State(app): State<App>, caller: Caller) -> ApiResult<Json<ProjectList>> {
+#[utoipa::path(get, path = "/v1/projects", tag = "organization", params(AfterId),
+    responses((status = 200, body = ProjectList)))]
+pub async fn list_projects(State(app): State<App>, caller: Caller, Params(p): Params<AfterId>) -> ApiResult<Response> {
     caller.require(&[Role::OrgAdmin])?;
-    Ok(Json(ProjectList { projects: app.db.list_projects(caller.principal.org_id).await? }))
+    let limit = list_limit(p.limit);
+    let all = app.db.list_projects(caller.principal.org_id, p.after, limit + 1).await?;
+    let (projects, next) = first_page(all, limit, |p| p.id);
+    sized_json(&app, &caller, StatusCode::OK, &ProjectList { projects, next }).await
 }
 
 /// Get a project's limits

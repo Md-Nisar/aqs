@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, name, description, current_version, created_at FROM datasets d\n             WHERE project_id = $1 AND deleted_at IS NULL\n               AND ($2 OR EXISTS (SELECT 1 FROM dataset_grants g\n                     WHERE g.dataset_id = d.id AND (g.role = $3 OR g.api_key_id = $4)))\n             ORDER BY name",
+  "query": "SELECT id, name, description, current_version, created_at FROM datasets d\n             WHERE project_id = $1 AND deleted_at IS NULL AND name > $5\n               AND ($2 OR EXISTS (SELECT 1 FROM dataset_grants g\n                     WHERE g.dataset_id = d.id AND (g.role = $3 OR g.api_key_id = $4)))\n             ORDER BY name LIMIT $6",
   "describe": {
     "columns": [
       {
@@ -64,7 +64,9 @@
         "Uuid",
         "Bool",
         "Text",
-        "Uuid"
+        "Uuid",
+        "Text",
+        "Int8"
       ]
     },
     "nullable": [
@@ -75,5 +77,5 @@
       false
     ]
   },
-  "hash": "ab841755e8cb93a2ffaf327e8134187b0adc6695b1c439143dfc7db525dc33a5"
+  "hash": "547a15624fa36eef674117588ad5f8e9f4b7bfd7bfe94d9f3a91f5f8ff114c00"
 }

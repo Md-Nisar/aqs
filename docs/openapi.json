@@ -15,6 +15,7 @@
           "project"
         ],
         "summary": "Read the audit log, newest first",
+        "description": "An `admin` key reads that of its project. An `org_admin` key reads the changes to the\norganization itself, such as new projects and limits, but not the logs of its projects.",
         "operationId": "audit_logs",
         "parameters": [
           {
@@ -117,12 +118,43 @@
         ],
         "summary": "List the datasets this key can read",
         "operationId": "list",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "description": "From `next`. Omit it for the first page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "At most 1,000, which is also the default.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/DatasetList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is not valid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -482,6 +514,25 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "From `next`. Omit it for the first page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "At most 1,000, which is also the default.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
           }
         ],
         "responses": {
@@ -812,6 +863,26 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "From `next`. Omit it for the first page.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "At most 1,000, which is also the default.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
           }
         ],
         "responses": {
@@ -1119,6 +1190,26 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Only versions older than this one.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "At most 100, which is also the default. Pages are shorter when versions have very many columns.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
             }
           }
         ],
@@ -1567,12 +1658,44 @@
         ],
         "summary": "List API keys",
         "operationId": "list_keys",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "description": "From `next`. Omit it for the first page.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "At most 1,000, which is also the default.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/KeyList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is not valid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -2008,12 +2131,44 @@
         ],
         "summary": "List projects",
         "operationId": "list_projects",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "description": "From `next`. Omit it for the first page.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "At most 1,000, which is also the default.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProjectList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is not valid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -2666,7 +2821,7 @@
             }
           },
           "403": {
-            "description": "`QUOTA_EXCEEDED`: no compute time is left this month",
+            "description": "`QUOTA_EXCEEDED`: no compute time is left this month, or no storage for the text of a long query",
             "content": {
               "application/json": {
                 "schema": {
@@ -3361,6 +3516,14 @@
             "type": "string",
             "format": "date-time"
           },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When its last secret ends. `null` if that has no end, or if there is none."
+          },
           "id": {
             "type": "string",
             "format": "uuid"
@@ -3539,6 +3702,16 @@
           "role"
         ],
         "properties": {
+          "expires_in_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long a secret of this key works, up to 10 years. No end when missing. A rotation\ngives the key a new secret that works as long again.",
+            "maximum": 315360000,
+            "minimum": 1
+          },
           "name": {
             "type": "string",
             "maxLength": 100,
@@ -3608,6 +3781,13 @@
             "items": {
               "$ref": "#/components/schemas/Dataset"
             }
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass it as `after` for more. `null` on the last page."
           }
         }
       },
@@ -3654,6 +3834,13 @@
             "items": {
               "$ref": "#/components/schemas/FileView"
             }
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass it as `after` for more. `null` on the last page."
           }
         }
       },
@@ -3727,6 +3914,14 @@
             "items": {
               "$ref": "#/components/schemas/Grant"
             }
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Pass it as `after` for more. `null` on the last page."
           }
         }
       },
@@ -3758,6 +3953,14 @@
             "items": {
               "$ref": "#/components/schemas/ApiKey"
             }
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Pass it as `after` for more. `null` on the last page."
           }
         }
       },
@@ -3939,6 +4142,14 @@
           "projects"
         ],
         "properties": {
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Pass it as `after` for more. `null` on the last page."
+          },
           "projects": {
             "type": "array",
             "items": {
@@ -4235,7 +4446,8 @@
           "current",
           "replaced",
           "uploads",
-          "results"
+          "results",
+          "sql"
         ],
         "properties": {
           "current": {
@@ -4252,6 +4464,11 @@
             "type": "integer",
             "format": "int64",
             "description": "Results of queries, until they expire."
+          },
+          "sql": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Text of queries, until it is purged or the query is deleted."
           },
           "uploads": {
             "type": "integer",
@@ -4400,6 +4617,14 @@
           "versions"
         ],
         "properties": {
+          "next": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Pass it as `before` for older versions. `null` on the last page."
+          },
           "versions": {
             "type": "array",
             "items": {

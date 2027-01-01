@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, filename, format, object_key, size_bytes, etag, created_at FROM dataset_uploads\n             WHERE project_id = $1 AND dataset_id = $2 AND version_id IS NULL ORDER BY filename",
+  "query": "SELECT id, filename, format, object_key, size_bytes, etag, created_at FROM dataset_uploads\n             WHERE project_id = $1 AND dataset_id = $2 AND version_id IS NULL AND filename > $3\n             ORDER BY filename LIMIT $4",
   "describe": {
     "columns": [
       {
@@ -84,7 +84,9 @@
     "parameters": {
       "Left": [
         "Uuid",
-        "Uuid"
+        "Uuid",
+        "Text",
+        "Int8"
       ]
     },
     "nullable": [
@@ -97,5 +99,5 @@
       false
     ]
   },
-  "hash": "d16943e3417b98ef87cd6275ea6f5af38fc4c42c9f70e03dce488a12c8995472"
+  "hash": "cc8a1e10c5600e925fe8ff300bede4f8a58847140e59bb221a8329d746392916"
 }
