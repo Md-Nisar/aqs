@@ -28,13 +28,15 @@ The `[SEC-01]` in `deny.toml` is from an earlier review and has nothing to do wi
 
 ## Regression tests
 
-SEC-01 to SEC-09 have tests named after them that failed before the fix. They run with all others in `scripts/test.sh` and so in CI:
+SEC-01 to SEC-11 have tests named after them that fail without the fix. They run with all others in `scripts/test.sh` and so in CI:
 
 - `crates/aqs-cli/tests/security_findings.rs`: the real server, worker, database and store
+- `crates/aqs-cli/tests/hostile_worker.rs`: a worker that lies about its time (SEC-10)
 - `crates/aqs-worker/tests/security_findings.rs`: the sandbox (SEC-08)
+- `crates/aqs-worker/tests/landlock.rs`: an engine in a kernel without Landlock (SEC-11)
 - `scripts/deployment_test.py`: the gateway and the read-only containers (SEC-12)
 
-Forbidden SQL, file access, extensions and access to other tenants held during the review. Their tests are `isolation.rs`, `functions.rs`, `sandbox.rs` and `fuzz.rs` in `aqs-worker`, and `isolation.rs` in `aqs-cli`. SEC-10 and SEC-11 have no test of their own.
+Forbidden SQL, file access, extensions and access to other tenants held during the review. Their tests are `isolation.rs`, `functions.rs`, `sandbox.rs` and `fuzz.rs` in `aqs-worker`, and `isolation.rs` in `aqs-cli`.
 
 | Measured | Before | After |
 | --- | --- | --- |
@@ -181,8 +183,8 @@ Changes that users notice: a row above 16 MB now fails its query or import, a ro
 
 - `x-request-id` from the client goes into the audit log, limited to 64 safe characters.
 - Idempotency keys are shared by the keys of a project, so one key can learn that another has used a value.
-- `deploy/postgres-roles.sh:5` passes passwords as arguments of `psql`, visible to processes in that container while it is set up.
-- Row counts from Parquet files are summed without a check (`crates/aqs-store/src/datasets.rs`, `finish_version`). At worst a wrong number is shown. Not reproduced.
+- **Fixed:** `deploy/postgres-roles.sh:5` passed passwords as arguments of `psql`, visible to processes in that container while it is set up. It now reads them from the environment.
+- **Fixed:** row counts from Parquet files were summed without a check (`crates/aqs-store/src/datasets.rs`, `finish_version`). At worst a wrong number was shown. The sum now stops at the largest number; test: `row_counts_that_files_make_up_do_not_overflow`.
 
 ## Tools and triage
 
@@ -198,8 +200,8 @@ Everything ran locally. Network access was used only to fetch tools, rules, imag
 | `semgrep` 1.190.0, 7 rule sets | 7 results | No finding: 4 in test scripts, `add-mask` in CI for a throwaway key, the worker starting its own program, and `$host` behind a fixed `server_name` |
 | `cargo clippy`, pedantic and panics | No errors | Each `unwrap`, `expect`, index and sum in production code was read: SEC-09. The rest is style |
 | Count of `unsafe` | 0 in our sources; 218 of 338 linked crates have some | A text search. `cargo geiger` could not build with this toolchain |
-| Miri | `aqs-core`: 8 of 9 pass | The ninth compares clock times within 5 seconds and is too slow in Miri; no undefined behaviour. **`aqs-protocol` did not finish in time** |
-| AddressSanitizer with leak check | 14 tests of `aqs-worker` pass, with 60 s of random SQL | DuckDB itself was not instrumented. ThreadSanitizer was not run, for the same reason |
+| Miri | `aqs-core`: 8 of 9 pass | The ninth compares clock times within 5 seconds and is too slow in Miri; no undefined behaviour. `aqs-protocol` did not finish in time: see the follow-up |
+| AddressSanitizer with leak check | 14 tests of `aqs-worker` pass, with 60 s of random SQL | DuckDB itself was not instrumented. ThreadSanitizer: see the follow-up |
 | `scripts/fuzz.sh 20261231 180` | SQL (44,166 statements), messages and files pass | |
 | Damaged keys and cursors | 800,000, none accepted, no panic | Test not kept |
 
@@ -217,7 +219,24 @@ Not done: `cargo-fuzz` (the repository's own fuzz tests cover the same inputs) a
 | `gitleaks`, 73 commits | No leaks |
 | Fuzzing, new seed, 45 to 60 s each | SQL, messages and files pass |
 
-Miri, AddressSanitizer and `semgrep` were not repeated.
+### Follow-up
+
+Compact output: [`follow-up.txt`](tool-output/follow-up.txt).
+
+| Check | Result |
+| --- | --- |
+| Miri, `aqs-protocol` | 4 of 4 pass. Size limits were lowered in a copy, because the full size takes Miri over 10 minutes |
+| AddressSanitizer with leak check | 14 tests of `aqs-worker` pass, with 60 s of random SQL |
+| ThreadSanitizer, server only | **No race in our code.** All reports are one false alarm, explained below |
+| `semgrep` | The same 7 results, no finding |
+| RustFS advisories | The newest 20 were read. None covers 1.1.0 |
+
+ThreadSanitizer has two blind spots here. Each was confirmed with a program of a few lines:
+
+- It does not see that a duplicate of an `epoll` descriptor belongs to the same `epoll`. So it reports a race whenever Tokio registers a socket in one thread and receives its event in another.
+- It holds back signals from a thread that sleeps, so the server never gets `SIGTERM`. **Graceful shutdown was therefore not checked for races.** The tests that need it pass in a normal build.
+
+The memory tests (SEC-02 to SEC-04) were left out, and one test failed on a time limit because everything is slower. DuckDB is not instrumented in either sanitizer.
 
 `clippy` ran with `--no-default-features`, as in CI: `--all-features` compiles DuckDB from source.
 

@@ -1,0 +1,19 @@
+# Checks completed after the merge of the fixes, 2027-01-01, commit 5413b3f
+
+# Miri, aqs-protocol (MAX_REPLY and DATA_CHUNK lowered to 2 KB in a copy, for speed)
+4 passed, no undefined behaviour
+
+# AddressSanitizer with leak check, aqs-worker: execution, functions, isolation, fuzz (60 s, seed 20270102)
+14 passed, no report
+
+# ThreadSanitizer, server instrumented, workers not
+aqs-core 10 passed, aqs-protocol 4 passed, aqs-server 26 passed
+isolation 4, lifecycle 18, datasets 7, security_findings 7 passed (sec_02, sec_03, sec_04 measure memory and were left out)
+hostile_worker 2 passed, 1 failed on a limit of 12 seconds
+faults 10 passed, 2 failed: graceful shutdown, see SECURITY_FINDINGS.md
+1651 reports of 7 kinds, all between these two places in tokio 1.55.1:
+  runtime/io/registration_set.rs:63, the record of a socket is created
+  runtime/io/scheduled_io.rs:219-271, it is used after epoll_wait reported the socket
+
+# semgrep 1.190.0, the same 7 rule sets
+7 results, the same as in semgrep.txt

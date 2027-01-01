@@ -229,6 +229,53 @@ async fn audit_and_usage_are_append_only_and_versions_are_frozen() {
     assert!(!db.due_deletions().await.unwrap().contains(&"y".into()), "claimed objects stay");
 }
 
+/// The number of rows comes from the footer of a Parquet file, which its owner writes.
+#[tokio::test]
+async fn row_counts_that_files_make_up_do_not_overflow() {
+    let db = database().await;
+    let a = project(&db, "a").await;
+    let p = a.project_id.unwrap();
+    let d = db.create_dataset(&a, "t", "").await.unwrap().id;
+    let file = |name: &str| VersionFile {
+        object_key: format!("k/{name}"),
+        filename: name.into(),
+        size_bytes: 1,
+        etag: None,
+        row_count: i64::MAX,
+        row_groups: 1,
+    };
+    for name in ["f", "g"] {
+        let f = file(name);
+        db.plan_objects(std::slice::from_ref(&f.object_key), Duration::hours(1)).await.unwrap();
+        let u = Upload {
+            id: new_id(),
+            filename: f.filename,
+            format: "parquet".into(),
+            object_key: f.object_key,
+            size_bytes: 1,
+            etag: None,
+            created_at: OffsetDateTime::now_utc(),
+        };
+        db.record_upload(p, d, &u).await.unwrap();
+    }
+    let v = db.begin_version(&a, d, false).await.unwrap();
+    let done = FinishedVersion {
+        schema: vec![],
+        files: vec![file("f"), file("g")],
+        warnings: vec![],
+        discard: vec![],
+        converted: vec![],
+    };
+    db.finish_version(p, v.id, &done).await.unwrap();
+    let mut tx = db.begin(Scope::System).await.unwrap();
+    let rows: Option<i64> = sqlx::query_scalar("SELECT row_count FROM dataset_versions WHERE id = $1")
+        .bind(v.id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(rows, Some(i64::MAX));
+}
+
 #[tokio::test]
 async fn files_of_replaced_versions_go_only_when_nobody_needs_them() {
     let db = database().await;
