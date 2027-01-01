@@ -125,7 +125,7 @@ scripts/test.sh                                   # 138 tests, needs Docker
 docker build -t aqs:local . && python3 security/tests/red_team.py
 ```
 
-All passed here. The changed CI workflow itself has not run on GitHub yet. Measurements: [audit-findings.txt](evidence/audit-findings.txt).
+All passed here. On GitHub, the jobs `test`, `supply-chain` and `image` passed for commit `6aa4882`, with the red team at 105 held and 0 broken. The `coverage` job of that run was stopped by its time limit, because of a race in an older test: [PROGRESS.md](PROGRESS.md#tests-that-depend-on-the-speed-of-the-machine). Measurements: [audit-findings.txt](evidence/audit-findings.txt).
 
 ## 8. Remaining risks
 
