@@ -10,7 +10,7 @@ use aqs_store::{Principal, StoreError, records::AuditEntry};
 use axum::{
     Extension, Json, Router,
     extract::{ConnectInfo, DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Request, State},
-    http::{HeaderValue, StatusCode, header, request::Parts},
+    http::{HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
@@ -186,18 +186,19 @@ async fn authenticate(State(app): State<App>, mut req: Request, next: Next) -> A
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
         .map(|(_, t)| t.trim())
         .unwrap_or_default();
-    let principal = app.authenticate(token).await.inspect_err(|e| {
+    let ids = req.extensions().get::<RequestInfo>().cloned().unwrap_or_default();
+    let principal = app.authenticate(token, &ids.addr).await.inspect_err(|e| {
         if e.code == ErrorCode::Unauthenticated {
             counter!("aqs_auth_failures_total").increment(1);
         }
     })?;
-    if let Some(project) = principal.project_id {
-        app.check_rate(project).await?;
+    match principal.project_id {
+        Some(project) => app.check_rate(project).await?,
+        None => app.check_org_rate(principal.org_id)?,
     }
     if req.uri().path().contains("%00") {
         return Err(AqsError::invalid("the path must not contain NUL characters").into());
     }
-    let ids = req.extensions().get::<RequestInfo>().cloned().unwrap_or_default();
     req.extensions_mut().insert(Caller { principal, request_id: ids.id, source_addr: ids.addr });
     if req.method().is_safe() {
         return Ok(next.run(req).await);
@@ -217,9 +218,23 @@ struct RequestInfo {
     addr: String,
 }
 
+/// HTTP allows any word as a method. Used as a label as it is, each one would take memory
+/// until the next restart, also from callers without a key.
+fn method_label(m: &Method) -> &'static str {
+    match *m {
+        Method::GET => "GET",
+        Method::HEAD => "HEAD",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::DELETE => "DELETE",
+        Method::OPTIONS => "OPTIONS",
+        _ => "OTHER",
+    }
+}
+
 async fn observe(State(app): State<App>, mut req: Request, next: Next) -> Response {
     let started = Instant::now();
-    let method = req.method().to_string();
+    let method = method_label(req.method());
     let route = req.extensions().get::<MatchedPath>().map_or("unmatched", MatchedPath::as_str).to_owned();
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_string()).unwrap_or_default();
     // The last entry is the one our own proxy added.
@@ -250,8 +265,7 @@ async fn observe(State(app): State<App>, mut req: Request, next: Next) -> Respon
     headers.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
     let status = res.status().as_u16().to_string();
     tracing::info!(request_id = %id, method, route, status, ms = started.elapsed().as_millis() as u64, "request");
-    counter!("aqs_http_requests_total", "method" => method.clone(), "route" => route.clone(), "status" => status)
-        .increment(1);
+    counter!("aqs_http_requests_total", "method" => method, "route" => route.clone(), "status" => status).increment(1);
     histogram!("aqs_http_request_seconds", "method" => method, "route" => route)
         .record(started.elapsed().as_secs_f64());
     res

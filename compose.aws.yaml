@@ -7,33 +7,14 @@ services:
   storage: !reset null
   setup-bucket: !reset null
 
-  # Lets workers read objects of this bucket, and reach nothing else.
   s3-gateway:
-    image: nginx:stable-alpine-slim@sha256:2192246648c6f5e77d39051cc572201eca0eb006a4bad0347eeab4768415b682
-    user: "101:101"
-    restart: unless-stopped
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    mem_limit: 256m
-    pids_limit: 128
     environment:
       S3_HOST: s3.${S3_REGION:?set it in .env}.amazonaws.com
       S3_BUCKET: ${AQS_BUCKET:?set it in .env}
-      NGINX_ENVSUBST_FILTER: ^S3_
-    volumes:
+    volumes: !override
       - ./deploy/s3-gateway.conf.template:/etc/nginx/templates/default.conf.template:ro
-    tmpfs:
-      - /tmp
-      - /etc/nginx/conf.d:uid=101,gid=101,mode=0755
-      - /run:uid=101,gid=101,mode=0755
-      - /var/cache/nginx:uid=101,gid=101,mode=0755
-    networks: [outbound, workers]
-    healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3129/"]
-      interval: 5s
-      timeout: 3s
-      retries: 5
+    depends_on: !reset null
+    networks: !override [outbound, workers]
 
   server:
     environment:
@@ -45,13 +26,6 @@ services:
       AWS_SESSION_TOKEN:
     depends_on: !override
       migrate: { condition: service_completed_successfully }
-
-  worker:
-    environment:
-      AQS_WORKER__HTTP_PROXY: s3-gateway:3128
-    depends_on: !override
-      server: { condition: service_started }
-      s3-gateway: { condition: service_healthy }
 
 networks:
   outbound: {}

@@ -18,6 +18,8 @@ pub struct ServerConfig {
     pub results: ResultConfig,
     pub uploads: UploadConfig,
     pub retention: RetentionConfig,
+    /// What an organization may set for its projects at most.
+    pub max_limits: aqs_core::MaxLimits,
     /// Take the client address from `X-Forwarded-For`. Only behind a trusted proxy.
     pub trust_forwarded_for: bool,
     pub shutdown_grace_secs: u64,
@@ -64,6 +66,10 @@ pub struct ResultConfig {
     /// Reads of results that are not stored inline. Each holds up to one segment.
     pub max_concurrent_reads: usize,
     pub max_concurrent_reads_per_project: usize,
+    /// A client has this long to read an answer, and a second more for every
+    /// `min_bytes_per_second` it has read.
+    pub read_grace_secs: u64,
+    pub min_bytes_per_second: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -77,6 +83,8 @@ pub struct UploadConfig {
     pub max_concurrent_per_project: usize,
     /// An upload that sends nothing for this long is ended.
     pub idle_timeout_secs: u64,
+    /// And one that is slower than this on average, after the idle timeout as a start.
+    pub min_bytes_per_second: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -118,6 +126,7 @@ impl Default for ServerConfig {
             results: Default::default(),
             uploads: Default::default(),
             retention: Default::default(),
+            max_limits: Default::default(),
             trust_forwarded_for: false,
             shutdown_grace_secs: 15,
         }
@@ -153,6 +162,8 @@ impl Default for ResultConfig {
             cache_bytes: 256 << 20,
             max_concurrent_reads: 32,
             max_concurrent_reads_per_project: 8,
+            read_grace_secs: 30,
+            min_bytes_per_second: 64 << 10,
         }
     }
 }
@@ -165,6 +176,7 @@ impl Default for UploadConfig {
             max_concurrent: 32,
             max_concurrent_per_project: 8,
             idle_timeout_secs: 30,
+            min_bytes_per_second: 64 << 10,
         }
     }
 }

@@ -21,6 +21,9 @@ pub struct WorkerConfig {
     pub http_proxy: Option<String>,
     /// Refuse to run if the kernel cannot enforce the process sandbox.
     pub require_sandbox: bool,
+    /// Also refuse to run on a kernel without Landlock. Otherwise the worker only logs it
+    /// and relies on the container to limit files.
+    pub require_landlock: bool,
 }
 
 impl Default for WorkerConfig {
@@ -35,6 +38,7 @@ impl Default for WorkerConfig {
             httpfs_extension: Some("/opt/aqs/extensions/httpfs.duckdb_extension".into()),
             http_proxy: None,
             require_sandbox: true,
+            require_landlock: false,
         }
     }
 }

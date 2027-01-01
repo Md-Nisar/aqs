@@ -4,7 +4,7 @@
 
 use crate::pool::Lease;
 use aqs_core::{AqsError, ErrorCode, redact_urls};
-use aqs_protocol::{ColumnInfo, FileInfo, Frame, FromEngine, RunStats, ToEngine};
+use aqs_protocol::{ColumnInfo, FileInfo, Frame, FromEngine, MAX_ARROW_MESSAGE, RunStats, ToEngine};
 use arrow::{
     array::RecordBatch,
     buffer::Buffer,
@@ -46,8 +46,6 @@ pub struct Output {
     pub inspected: Option<(Vec<ColumnInfo>, Vec<FileInfo>)>,
 }
 
-/// Largest Arrow message taken from a worker. It is buffered whole before it is decoded.
-const MAX_MESSAGE: usize = 256 << 20;
 const MAX_HEADER: usize = 16 << 20;
 
 /// Reads the framing of an Arrow stream ahead of the decoder. The decoder would inflate
@@ -97,10 +95,10 @@ impl Framing {
                         return Err(Self::malformed("compressed batch"));
                     }
                     let left = usize::try_from(m.bodyLength()).map_err(|_| Self::malformed("body length"))?;
-                    if left > MAX_MESSAGE {
+                    if left > MAX_ARROW_MESSAGE {
                         return Err(AqsError::new(
                             ErrorCode::ResultTooLarge,
-                            "the values are too large: 2,048 consecutive rows may have at most 256 MB",
+                            "the values are too large: one row may have at most 16 MB",
                         ));
                     }
                     *self = if left == 0 { Framing::Prefix(vec![]) } else { Framing::Body { left } };
@@ -117,12 +115,13 @@ impl Framing {
     }
 }
 
-/// Statistics are stored and summed up, so a worker must not be able to send any number.
+/// Statistics are stored and summed up, so a worker must not be able to send any number. Its time
+/// is measured here, because quotas count it.
 fn plausible(s: RunStats, elapsed: Duration) -> RunStats {
     const MAX: u64 = 1 << 50;
     RunStats {
         rows: s.rows.min(MAX),
-        engine_micros: s.engine_micros.min(elapsed.as_micros() as u64),
+        engine_micros: u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX).min(MAX),
         bytes_scanned: s.bytes_scanned.min(MAX),
         spill_bytes: s.spill_bytes.min(MAX),
         peak_rss_bytes: s.peak_rss_bytes.min(MAX),
@@ -151,6 +150,8 @@ pub async fn run<S: BatchSink>(
     let (id, attempt) = job_id(job);
     let inspects = matches!(job, ToEngine::InspectParquet { .. } | ToEngine::SniffCsv { .. });
     let started = Instant::now();
+    // Time that the results took to save. The worker does not compute meanwhile.
+    let mut saving = Duration::ZERO;
     let deadline = limits.deadline.into();
     let mut out = Output::default();
     let mut decoder = StreamDecoder::new();
@@ -206,12 +207,14 @@ pub async fn run<S: BatchSink>(
                         while stop.is_none() && !buf.is_empty() {
                             match decoder.decode(&mut buf) {
                                 Ok(Some(batch)) => {
+                                    let before = Instant::now();
                                     let r = tokio::select! {
                                         biased;
                                         () = limits.cancel.cancelled() => Err(cancelled()),
                                         () = sleep_until(deadline) => Err(timed_out()),
                                         r = sink.batch(batch) => r,
                                     };
+                                    saving += before.elapsed();
                                     stop = r.err();
                                 }
                                 Ok(None) => {}
@@ -230,7 +233,7 @@ pub async fn run<S: BatchSink>(
                             histogram!("aqs_interrupt_to_stop_seconds", "how" => "interrupt").record(at.elapsed().as_secs_f64());
                             return (Some(lease), Err(reason));
                         }
-                        out.stats = plausible(stats, started.elapsed());
+                        out.stats = plausible(stats, started.elapsed().saturating_sub(saving));
                         out.schema = decoder.schema();
                         if out.schema.is_none() || decoder.finish().is_err() {
                             return (None, Err(AqsError::new(ErrorCode::WorkerLost, "the worker sent an incomplete result")));

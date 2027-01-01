@@ -49,7 +49,7 @@ flowchart TD
 2. The scheduler picks the project that has used the least worker time for its weight, first in, first out inside it.
 3. The server resolves which dataset versions the key may read *now*. The pool returns a warm worker with exactly that set, or binds a clean one.
 4. The worker checks the SQL with DuckDB's own parser, then streams Arrow batches over the socket. Nothing reads ahead further than a few batches, so a slow writer slows the worker, not memory.
-5. The server counts bytes, keeps up to 1 MB inline, and otherwise writes 16 MB segments and then a manifest.
+5. The server counts bytes, keeps up to 1 MB inline, and otherwise writes segments of up to 16 MB and then a manifest. Both are sizes before compression, because that is what readers hold in memory. Workers cut batches with large values, and a single row may have at most 16 MB.
 6. The query becomes `SUCCEEDED` in the same transaction that saves the result record.
 
 Every change of state is one conditional update on the current state and attempt number. A late message changes nothing, and repeating a change is harmless, because the answer to a commit can get lost.
@@ -81,7 +81,7 @@ flowchart TD
 | 3. DuckDB lockdown | `allowed_paths` with exact URLs, external access off, configuration locked |
 | 4. Credentials | Presigned GET URLs, one object each, short-lived. A worker has no key at all |
 | 5. Process and container | Guard and engine as separate processes; engine has seccomp, `no_new_privs`, Landlock where available; container is non-root, read-only, without capabilities, with memory, CPU and process limits |
-| 6. Network | An internal network with object storage only |
+| 6. Network | An internal network with a gateway only, which passes on reads of objects in one bucket |
 | 7. gVisor or microVMs | Not in the MVP. **Required before open sign-up** |
 
 The isolation suite runs its attacks a second time with layers 1 and 2 switched off.
@@ -102,7 +102,7 @@ The rule was to build only what no maintained component does.
 | Results format | Arrow IPC with zstd | Same format in the worker, in storage and for clients |
 | HTTP, contract, limits, cache | `axum`, `utoipa`, `governor`, `moka` | Named by the review |
 | Metadata, migrations | PostgreSQL, `sqlx` | Row-level security and partitions are built in; queries are checked at compile time |
-| Process sandbox | `seccompiler` (Firecracker), `landlock` | Maintained; hand-written filters go wrong |
+| Process sandbox | `seccompiler` (Firecracker), `landlock` | Hand-written filters go wrong. `seccompiler` was archived in August 2026: small and stable, but to be replaced, best with an allowlist |
 | Development object store | RustFS | Apache-2.0. MinIO no longer publishes community binaries |
 | Base image | Google distroless | No shell or packages to exploit or patch |
 

@@ -2,9 +2,14 @@
 # Run with: cargo deny check (requires cargo-deny to be installed).
 
 [advisories]
-# seccompiler is archived upstream (Aug 2026); tracked in [SEC-01] for
-# future replacement with a bespoke BPF allowlist filter.
-ignore = []
+# Also of dependencies of dependencies. Each exception needs a reason and is looked at again
+# when the crate that brings it in is updated.
+unmaintained = "all"
+unsound = "all"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono: Arrow needs it, there is no other choice. No known flaw" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz: Arrow needs it for time zones, there is no other choice. No known flaw" },
+]
 yanked = "deny"
 
 [licenses]

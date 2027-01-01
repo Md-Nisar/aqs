@@ -105,7 +105,8 @@ impl Db {
 
     pub async fn list_audit(&self, project: Uuid, before: Option<Uuid>, limit: i64) -> StoreResult<Vec<AuditRow>> {
         let mut tx = self.begin(Scope::Project(project)).await?;
-        let before_time = before.and_then(aqs_core::id::created_at).map(|t| t + time::Duration::seconds(5));
+        let before_time =
+            before.and_then(aqs_core::id::created_at).map(|t| t.checked_add(time::Duration::seconds(5)).unwrap_or(t));
         Ok(sqlx::query_as!(
             AuditRow,
             "SELECT id, created_at, api_key_id, action, target, outcome, source_addr, request_id, detail

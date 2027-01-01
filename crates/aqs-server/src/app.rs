@@ -40,9 +40,23 @@ impl Job {
     }
 }
 
+/// Requests per second and burst of one address with keys that are not known.
+const STRANGER_RATE: i32 = 10;
+const STRANGER_BURST: i32 = 100;
+
 const GATE_WAIT: Duration = Duration::from_secs(5);
 
-/// Limits how many requests of one kind hold large buffers at the same time.
+/// A place for a full-sized request. Smaller ones take a part of it, so that many of them can
+/// run at once and still not hold more memory together.
+pub const WHOLE: u32 = 256;
+
+/// The part of a place for a request that holds `bytes` where `full` fill a place.
+pub fn part_of(bytes: usize, full: usize) -> u32 {
+    let parts = bytes.saturating_mul(WHOLE as usize).div_ceil(full.max(1));
+    u32::try_from(parts).unwrap_or(WHOLE).clamp(1, WHOLE)
+}
+
+/// Limits how much the requests of one kind hold in memory at the same time.
 pub struct Gate {
     what: &'static str,
     all: Arc<Semaphore>,
@@ -84,15 +98,16 @@ impl Gate {
     fn new(what: &'static str, all: usize, per_project: usize) -> Self {
         let projects =
             moka::sync::Cache::builder().max_capacity(10_000).time_to_idle(Duration::from_secs(3600)).build();
-        Self { what, all: Arc::new(Semaphore::new(all)), per_project, projects }
+        Self { what, all: Arc::new(Semaphore::new(all * WHOLE as usize)), per_project, projects }
     }
 
     /// Waits a moment for a place, so that clients can send a set of small files at once.
-    pub async fn enter(&self, project: Uuid) -> Result<Pass, AqsError> {
-        let own = self.projects.get_with(project, || Arc::new(Semaphore::new(self.per_project)));
+    /// `parts` of [`WHOLE`] is what the request takes.
+    pub async fn enter(&self, project: Uuid, parts: u32) -> Result<Pass, AqsError> {
+        let own = self.projects.get_with(project, || Arc::new(Semaphore::new(self.per_project * WHOLE as usize)));
         let places = async {
-            let own = own.acquire_owned().await.ok()?;
-            Some(Pass(own, self.all.clone().acquire_owned().await.ok()?))
+            let own = own.acquire_many_owned(parts).await.ok()?;
+            Some(Pass(own, self.all.clone().acquire_many_owned(parts).await.ok()?))
         };
         tokio::time::timeout(GATE_WAIT, places).await.ok().flatten().ok_or_else(|| {
             counter!("aqs_busy_rejections_total", "what" => self.what).increment(1);
@@ -111,6 +126,13 @@ pub struct Live {
 /// Requests per second, burst, and the limiter built from them.
 type Rate = (i32, i32, Arc<DefaultDirectRateLimiter>);
 
+fn check(limiter: &DefaultDirectRateLimiter, message: &str) -> Result<(), AqsError> {
+    limiter.check().map_err(|_| {
+        counter!("aqs_rate_limited_total").increment(1);
+        AqsError::new(ErrorCode::RateLimited, message).retry_after(1)
+    })
+}
+
 pub struct AppState {
     pub cfg: ServerConfig,
     pub db: Db,
@@ -124,6 +146,9 @@ pub struct AppState {
     pub tasks: TaskTracker,
     pub uploads: Gate,
     pub reads: Gate,
+    /// Answers from inline results. Apart from `reads`, so that slow downloads of large
+    /// results do not hold up ordinary queries.
+    pub small_reads: Gate,
     deps_tx: watch::Sender<(bool, bool)>,
     deps_rx: watch::Receiver<(bool, bool)>,
     /// Counts revocations, so that a lookup that began before one is not cached after it.
@@ -134,6 +159,11 @@ pub struct AppState {
     /// Adding this up for every query would take too long.
     stored: moka::future::Cache<Uuid, i64>,
     rates: moka::sync::Cache<Uuid, Rate>,
+    /// Prefixes of keys that were in the database when they were last looked up.
+    known_keys: moka::sync::Cache<String, ()>,
+    /// Lookups of all other keys: how many at once, and how often for each address.
+    stranger_lookups: Semaphore,
+    strangers: moka::sync::Cache<String, Arc<DefaultDirectRateLimiter>>,
 }
 
 pub type App = Arc<AppState>;
@@ -150,6 +180,11 @@ impl AppState {
             live: Default::default(),
             tasks: TaskTracker::new(),
             uploads: Gate::new("uploads", cfg.uploads.max_concurrent, cfg.uploads.max_concurrent_per_project),
+            small_reads: Gate::new(
+                "answers",
+                cfg.results.max_concurrent_reads.div_ceil(4),
+                cfg.results.max_concurrent_reads_per_project.div_ceil(4),
+            ),
             reads: Gate::new(
                 "result downloads",
                 cfg.results.max_concurrent_reads,
@@ -165,6 +200,12 @@ impl AppState {
                 .max_capacity(10_000)
                 .time_to_idle(Duration::from_secs(3600))
                 .build(),
+            known_keys: moka::sync::Cache::builder()
+                .max_capacity(100_000)
+                .time_to_idle(Duration::from_secs(24 * 3600))
+                .build(),
+            stranger_lookups: Semaphore::new(4),
+            strangers: moka::sync::Cache::builder().max_capacity(10_000).time_to_idle(Duration::from_secs(600)).build(),
             rates: moka::sync::Cache::builder().max_capacity(10_000).time_to_idle(Duration::from_secs(3600)).build(),
             cfg,
             db,
@@ -173,14 +214,29 @@ impl AppState {
         })
     }
 
-    pub async fn authenticate(&self, token: &str) -> Result<Principal, AqsError> {
+    /// `addr` is the client's address. Only keys that the database does not know count against it.
+    pub async fn authenticate(&self, token: &str, addr: &str) -> Result<Principal, AqsError> {
         let bad = || AqsError::new(ErrorCode::Unauthenticated, "the API key is missing or not valid");
         let prefix = key_prefix(token).ok_or_else(bad)?;
         let row = match self.keys.get(prefix).await {
             Some(r) => r,
             None => {
+                // Anyone can make up keys. They must not take the connections to the database
+                // from keys that were good before.
+                let _place = if self.known_keys.get(prefix).is_some() {
+                    None
+                } else {
+                    let limiter = self.strangers.get_with_by_ref(addr, || new_limiter(STRANGER_RATE, STRANGER_BURST));
+                    check(&limiter, "too many requests with unknown API keys")?;
+                    Some(self.stranger_lookups.acquire().await.map_err(|_| AqsError::internal())?)
+                };
                 let before = self.revocations.load(Ordering::SeqCst);
-                let row = Arc::new(self.db.find_secret(prefix).await?.ok_or_else(bad)?);
+                let Some(row) = self.db.find_secret(prefix).await? else {
+                    self.known_keys.invalidate(prefix);
+                    return Err(bad());
+                };
+                self.known_keys.insert(prefix.to_owned(), ());
+                let row = Arc::new(row);
                 if self.revocations.load(Ordering::SeqCst) == before {
                     self.keys.insert(prefix.to_owned(), row.clone()).await;
                 }
@@ -201,7 +257,7 @@ impl AppState {
         if let Some(l) = self.limits.get(&project).await {
             return Ok(l);
         }
-        let l = Arc::new(self.db.limits(project).await?);
+        let l = Arc::new(self.db.limits(project).await?.capped(&self.cfg.max_limits));
         self.limits.insert(project, l.clone()).await;
         Ok(l)
     }
@@ -216,7 +272,7 @@ impl AppState {
     }
 
     pub async fn set_limits(&self, project: Uuid, l: &ProjectLimits) -> Result<(), AqsError> {
-        l.validate()?;
+        l.validate(&self.cfg.max_limits)?;
         self.db.set_limits(project, l).await?;
         self.limits.invalidate(&project).await;
         lock_unpoisoned(&self.queue).set_limits(project, l);
@@ -278,10 +334,14 @@ impl AppState {
         // One step, so that requests arriving together share one limiter.
         let new = || (key.0, key.1, new_limiter(key.0, key.1));
         let (_, _, limiter) = self.rates.entry(project).or_insert_with_if(new, |r| (r.0, r.1) != key).into_value();
-        limiter.check().map_err(|_| {
-            counter!("aqs_rate_limited_total").increment(1);
-            AqsError::new(ErrorCode::RateLimited, "too many requests for this project").retry_after(1)
-        })
+        check(&limiter, "too many requests for this project")
+    }
+
+    /// Organization keys have no project, and so no limits that could be changed.
+    pub fn check_org_rate(&self, org: Uuid) -> Result<(), AqsError> {
+        let l = ProjectLimits::default();
+        let new = || (l.requests_per_second, l.request_burst, new_limiter(l.requests_per_second, l.request_burst));
+        check(&self.rates.get_with(org, new).2, "too many requests for this organization")
     }
 
     pub fn queue_gauge(&self) {

@@ -21,7 +21,10 @@ pub fn confine(cfg: &WorkerConfig) -> anyhow::Result<()> {
     prctl::set_no_new_privs()?;
     limit_resources(cfg)?;
     let landlock = limit_files(cfg)?;
-    if cfg.require_sandbox && landlock == RulesetStatus::NotEnforced {
+    if landlock == RulesetStatus::NotEnforced {
+        if cfg.require_landlock {
+            bail!("landlock is not available in this kernel, and require_landlock is set");
+        }
         eprintln!("landlock is not available in this kernel; relying on the container's file system limits");
     }
     limit_syscalls().context("seccomp")?;
@@ -100,6 +103,8 @@ fn limit_syscalls() -> anyhow::Result<()> {
         libc::SYS_pidfd_send_signal,
         libc::SYS_kill,
         libc::SYS_tkill,
+        libc::SYS_rt_sigqueueinfo,
+        libc::SYS_rt_tgsigqueueinfo,
         libc::SYS_io_uring_setup,
         libc::SYS_io_uring_enter,
         libc::SYS_io_uring_register,
@@ -158,6 +163,9 @@ fn limit_syscalls() -> anyhow::Result<()> {
             SeccompRule::new(vec![cond(0, SeccompCmpOp::Eq, libc::PR_SET_DUMPABLE as u64)?])?,
         ],
     );
+    // `abort` in the C library signals its own process. Any other one is off limits.
+    let own = u64::from(std::process::id());
+    rules.insert(libc::SYS_tgkill, vec![SeccompRule::new(vec![cond(0, SeccompCmpOp::Ne, own)?])?]);
     // Threads are allowed, new processes are not.
     let thread = libc::CLONE_THREAD as u64;
     rules.insert(libc::SYS_clone, vec![SeccompRule::new(vec![cond(0, SeccompCmpOp::MaskedEq(thread), 0)?])?]);

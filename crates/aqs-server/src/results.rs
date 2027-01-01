@@ -108,7 +108,7 @@ pub struct ResultSink {
 
 /// Bytes that belong to the batch itself. Its buffers are slices of whole messages, which
 /// `get_array_memory_size` would count once per column.
-fn batch_bytes(b: &RecordBatch) -> usize {
+pub fn batch_bytes(b: &RecordBatch) -> usize {
     b.columns().iter().map(|c| c.to_data().get_slice_memory_size().unwrap_or_else(|_| c.get_array_memory_size())).sum()
 }
 
@@ -161,8 +161,10 @@ impl ResultSink {
     pub async fn finish(mut self, query_id: Uuid, schema: &SchemaRef) -> Result<Written, AqsError> {
         let rows = self.rows;
         if self.segments.is_empty() {
+            // Compressed data says nothing about the memory that each reader needs.
+            let small = self.pending_bytes <= self.inline_bytes;
             let data = self.encode(schema).await?;
-            if data.len() <= self.inline_bytes {
+            if small && data.len() <= self.inline_bytes {
                 let bytes = data.len() as u64;
                 return Ok(Written { body: ResultBody::Inline(data), rows, segments: 0, bytes });
             }
@@ -189,8 +191,13 @@ impl ResultSink {
 impl BatchSink for ResultSink {
     async fn batch(&mut self, batch: RecordBatch) -> Result<(), AqsError> {
         let schema = batch.schema();
+        let bytes = batch_bytes(&batch);
+        // Before, not after: a segment is never larger than this, except for a single batch.
+        if !self.pending.is_empty() && self.pending_bytes.saturating_add(bytes) > self.segment_bytes {
+            self.flush(&schema).await?;
+        }
         self.rows += batch.num_rows() as u64;
-        self.pending_bytes += batch_bytes(&batch);
+        self.pending_bytes = self.pending_bytes.saturating_add(bytes);
         self.pending.push(batch);
         if self.pending_bytes >= self.segment_bytes {
             self.flush(&schema).await?;

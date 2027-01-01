@@ -1,8 +1,8 @@
 use super::{ApiResult, Body, Caller, ErrorBody, Params, Path, audited};
 use crate::{
-    app::{App, Pass},
-    json,
-    results::arrow_stream,
+    app::{App, Pass, WHOLE, part_of},
+    json, paced,
+    results::{Page, arrow_stream, batch_bytes},
     scheduler::SavedRequest,
 };
 use aqs_core::{AqsError, ColumnInfo, ErrorCode, QueryState, id::new_id};
@@ -11,13 +11,13 @@ use aqs_store::{
     queries::{Cancel, Idempotency, NewQuery, QueryRow, ResultRow, Submitted, UsedVersion},
     records::Usage,
 };
+use arrow::array::RecordBatch;
 use axum::{
     Json,
     extract::State,
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
@@ -190,16 +190,36 @@ async fn load(app: &App, caller: &Caller, id: Uuid) -> Result<QueryRow, AqsError
     if caller.is_admin() || q.api_key_id == caller.principal.key_id { Ok(q) } else { Err(AqsError::not_found("query")) }
 }
 
-async fn json_page(
+/// Loads a page and takes the place for it. The place belongs to the page's memory: keep it
+/// until the client has received the answer.
+async fn load_page(
     app: &App,
-    project: Uuid,
-    q: Uuid,
+    q: &QueryRow,
     r: &ResultRow,
     cursor: Option<&str>,
     limit: u64,
-) -> Result<PageView, AqsError> {
-    let _pass = if r.inline_data.is_none() { Some(app.reads.enter(project).await?) } else { None };
-    let page = app.results.page(q, r, cursor, limit).await?;
+    size: fn(&[RecordBatch]) -> usize,
+) -> Result<(Page, Pass), AqsError> {
+    if r.inline_data.is_none() {
+        let pass = app.reads.enter(q.project_id, WHOLE).await?;
+        return Ok((app.results.page(q.id, r, cursor, limit).await?, pass));
+    }
+    // Inline results are small, but not always as an answer.
+    let page = app.results.page(q.id, r, cursor, limit).await?;
+    let parts = part_of(size(&page.batches), app.cfg.results.segment_bytes);
+    let pass = app.small_reads.enter(q.project_id, parts).await?;
+    Ok((page, pass))
+}
+
+async fn json_page(
+    app: &App,
+    row: &QueryRow,
+    r: &ResultRow,
+    cursor: Option<&str>,
+    limit: u64,
+) -> Result<(PageView, Pass), AqsError> {
+    let q = row.id;
+    let (page, pass) = load_page(app, row, r, cursor, limit, json::size).await?;
     let max_bytes = app.cfg.results.page_bytes;
     let batches = page.batches;
     let (rows, count) = tokio::task::spawn_blocking(move || json::rows(&batches, max_bytes))
@@ -210,7 +230,7 @@ async fn json_page(
         tracing::error!(query = %q, "encoder produced invalid JSON");
         AqsError::internal()
     })?;
-    Ok(PageView { columns: r.schema.0.clone(), rows, row_count: count, next_cursor })
+    Ok((PageView { columns: r.schema.0.clone(), rows, row_count: count, next_cursor }, pass))
 }
 
 /// Submit a query
@@ -325,9 +345,11 @@ async fn respond(app: &App, caller: &Caller, id: Uuid, with_page: bool) -> ApiRe
     let q = load(app, caller, id).await?;
     let result = app.db.result(q.project_id, id).await?;
     let mut v = view(app, caller, &q, result.as_ref(), !with_page)?;
+    let mut place = None;
     if with_page && let Some(r) = &result {
-        match json_page(app, q.project_id, id, r, None, DEFAULT_PAGE).await {
-            Ok(p) => {
+        match json_page(app, &q, r, None, DEFAULT_PAGE).await {
+            Ok((p, pass)) => {
+                place = Some(pass);
                 record_read(app, &q, p.rows.get().len()).await;
                 v.page = Some(p);
             }
@@ -337,18 +359,28 @@ async fn respond(app: &App, caller: &Caller, id: Uuid, with_page: bool) -> ApiRe
         }
     }
     let status = if v.state.is_final() { StatusCode::OK } else { StatusCode::ACCEPTED };
-    Ok((status, Json(v)).into_response())
+    held_json(app, status, &v, place)
 }
 
-struct Held {
-    body: Vec<u8>,
-    _pass: Option<Pass>,
+fn held_json(app: &App, status: StatusCode, v: &impl Serialize, pass: Option<Pass>) -> ApiResult<Response> {
+    let body = serde_json::to_vec(v).map_err(|e| {
+        tracing::error!(error = %e, "cannot encode an answer");
+        AqsError::internal()
+    })?;
+    let mut res = held(app, "application/json", body, pass);
+    *res.status_mut() = status;
+    Ok(res)
 }
 
-impl AsRef<[u8]> for Held {
-    fn as_ref(&self) -> &[u8] {
-        &self.body
-    }
+/// An answer that keeps its place until the client has received it.
+fn held(app: &App, content_type: &'static str, body: Vec<u8>, pass: Option<Pass>) -> Response {
+    let cfg = &app.cfg.results;
+    let length = body.len();
+    let body = paced::body(body, pass, Duration::from_secs(cfg.read_grace_secs), cfg.min_bytes_per_second);
+    let mut res = body.into_response();
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    res.headers_mut().insert(header::CONTENT_LENGTH, length.into());
+    res
 }
 
 async fn record_read(app: &App, q: &QueryRow, bytes: usize) {
@@ -458,6 +490,7 @@ pub struct ResultParams {
 /// the next cursor is in the `AQS-Next-Cursor` response header.
 #[utoipa::path(get, path = "/v1/queries/{id}/results", tag = "queries", params(("id" = Uuid, Path), ResultParams),
     responses((status = 200, content((PageView = "application/json"), (Vec<u8> = "application/vnd.apache.arrow.stream"))),
+        (status = 400, description = "`RESULT_TOO_LARGE`: the next row is too large for JSON, request Arrow", body = ErrorBody),
         (status = 409, description = "The query has not succeeded", body = ErrorBody),
         (status = 410, description = "The result has expired", body = ErrorBody),
         (status = 429, description = "Too many downloads at the same time", body = ErrorBody)))]
@@ -485,21 +518,19 @@ pub async fn results(
     let arrow = headers.get_all(header::ACCEPT).iter().any(|v| v.to_str().is_ok_and(|v| v.contains(ARROW)));
     let limit = p.limit.unwrap_or(if arrow { MAX_PAGE } else { DEFAULT_PAGE }).clamp(1, MAX_PAGE);
     if arrow {
-        let pass = if r.inline_data.is_none() { Some(app.reads.enter(q.project_id).await?) } else { None };
-        let page = app.results.page(id, &r, p.cursor.as_deref(), limit).await?;
+        let size = |b: &[RecordBatch]| b.iter().map(batch_bytes).sum();
+        let (page, pass) = load_page(&app, &q, &r, p.cursor.as_deref(), limit, size).await?;
         let next_cursor = page.next.clone();
         let body =
             tokio::task::spawn_blocking(move || arrow_stream(&page)).await.map_err(|_| AqsError::internal())??;
         record_read(&app, &q, body.len()).await;
-        // The place is taken until the client has received the page.
-        let body = Bytes::from_owner(Held { body, _pass: pass });
-        let mut res = ([(header::CONTENT_TYPE, ARROW)], body).into_response();
+        let mut res = held(&app, ARROW, body, Some(pass));
         if let Some(c) = next_cursor.and_then(|c| c.parse().ok()) {
             res.headers_mut().insert("aqs-next-cursor", c);
         }
         return Ok(res);
     }
-    let page = json_page(&app, q.project_id, id, &r, p.cursor.as_deref(), limit).await?;
+    let (page, pass) = json_page(&app, &q, &r, p.cursor.as_deref(), limit).await?;
     record_read(&app, &q, page.rows.get().len()).await;
-    Ok(Json(page).into_response())
+    held_json(&app, StatusCode::OK, &page, Some(pass))
 }

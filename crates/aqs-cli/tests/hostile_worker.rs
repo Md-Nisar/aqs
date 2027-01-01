@@ -168,16 +168,16 @@ async fn lies_hurt_only_the_query_they_are_told_for() {
 
 /// The header announces the size, so the server refuses before it stores anything.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_batch_larger_than_the_limit_is_refused_by_its_header() {
+async fn a_message_larger_than_the_limit_is_refused_by_its_header() {
     let s = Stack::start(0).await;
     let a = s.project("a").await;
     let mut w = Fake::connect(&s).await;
     let id = a.submit("SELECT 1").await;
     w.bind().await;
     w.accept().await;
-    let batch = rows(None, (257 << 20) / 8);
+    let batch = rows(None, (17 << 20) / 8);
     w.data(&batch[..64 << 10]).await;
     let v = a.wait_final(&id).await;
     assert_eq!(outcome(&v), ("FAILED", "RESULT_TOO_LARGE"), "{v}");
-    assert!(v["error"]["message"].as_str().unwrap().contains("256 MB"), "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("16 MB"), "{v}");
 }

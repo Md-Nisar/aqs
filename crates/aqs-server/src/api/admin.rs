@@ -297,7 +297,7 @@ pub async fn get_limits(
 ) -> ApiResult<Json<ProjectLimits>> {
     caller.require(&[Role::OrgAdmin])?;
     app.db.require_project_in_org(caller.principal.org_id, id).await?;
-    Ok(Json(app.db.limits(id).await?))
+    Ok(Json(app.db.limits(id).await?.capped(&app.cfg.max_limits)))
 }
 
 /// Set a project's limits
