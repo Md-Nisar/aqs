@@ -332,6 +332,19 @@ async fn sec_07_the_operator_can_force_quotas_and_weights() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn sec_07_the_highest_request_rate_holds_for_organization_keys() {
+    let settings = [("AQS_MAX_LIMITS__REQUESTS_PER_SECOND", "1"), ("AQS_MAX_LIMITS__REQUEST_BURST", "5")];
+    let s = Stack::with(0, &settings).await;
+    let t = Instant::now();
+    let answers = futures_util::future::join_all((0..60).map(|_| s.org.get("/v1/projects"))).await;
+    let most = 5 + t.elapsed().as_secs() as usize + 1;
+    let ok = answers.iter().filter(|r| r.status == 200).count();
+    println!("SEC-07: {ok} of 60 requests of an organization key, at most {most} allowed");
+    assert!((5..=most).contains(&ok), "{ok} requests, at most {most} allowed");
+    assert!(answers.iter().all(|r| matches!(r.status.as_u16(), 200 | 429)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn sec_09_a_cursor_at_the_end_of_time_is_no_panic() {
     let s = Stack::start(0).await;
     let a = s.project("a").await;

@@ -337,9 +337,10 @@ impl AppState {
         check(&limiter, "too many requests for this project")
     }
 
-    /// Organization keys have no project, and so no limits that could be changed.
+    /// Organization keys have no project, and so no limits that could be changed. The highest
+    /// rate that the operator allows holds for them too.
     pub fn check_org_rate(&self, org: Uuid) -> Result<(), AqsError> {
-        let l = ProjectLimits::default();
+        let l = ProjectLimits::default().capped(&self.cfg.max_limits);
         let new = || (l.requests_per_second, l.request_burst, new_limiter(l.requests_per_second, l.request_burst));
         check(&self.rates.get_with(org, new).2, "too many requests for this organization")
     }

@@ -107,7 +107,7 @@ Memory is that of a debug build; a release build can differ somewhat. "After" is
 - **Evidence:** the largest possible values were accepted with `200`.
 - **Why Medium:** it matters when one installation serves several organizations. If you run the only organization, it is Low.
 - **Cause:** operator and customer share one role.
-- **Fix:** `AQS_MAX_LIMITS__…` is the most that an organization may set. It also holds for new projects and for limits saved earlier. The two quotas can be forced this way.
+- **Fix:** `AQS_MAX_LIMITS__…` is the most that an organization may set. It also holds for new projects and for limits saved earlier, and since [#63](https://github.com/Md-Nisar/aqs/issues/63) the highest request rate holds for organization keys. The two quotas can be forced this way.
 
 ## Low
 
