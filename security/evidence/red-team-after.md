@@ -1,6 +1,6 @@
 # Red team run
 
-Written by `security/tests/red_team.py` on 2027-01-01 03:50 UTC: 105 held, 0 broken.
+Written by `security/tests/red_team.py` on 2027-01-01 05:43 UTC: 105 held, 0 broken.
 
 
 ## The deployment works before it is attacked
@@ -40,11 +40,11 @@ Written by `security/tests/red_team.py` on 2027-01-01 03:50 UTC: 105 held, 0 bro
 | --- | --- | --- |
 | malformed and altered keys | Held | {'no scheme': 401, 'Basic': 401, 'empty': 401, 'last character changed': 401, 'only the prefix': 401, 'longer': 401, '8 KB': 401, "another key's secret": 401, 'SQL': 401, 'two in one': 401} |
 | a key in the URL, a cookie or another header | Held | [401, 401, 401] |
-| the time of the answer tells how much of a secret is right | Held | median 0.50 ms if all is wrong, 0.41 ms if only the last character is; unknown prefix 0.84 ms |
+| the time of the answer tells how much of a secret is right | Held | median 0.47 ms if all is wrong, 0.40 ms if only the last character is; unknown prefix 0.75 ms |
 | a revoked key at once | Held | 401 |
 | rotating a revoked key back to life | Held | 404 |
 | an old secret after a rotation without overlap | Held | 401 |
-| 600 guessed keys with made-up addresses | Held | {401: 46, 429: 554} |
+| 600 guessed keys with made-up addresses | Held | {401: 45, 429: 555} |
 | a key after its end | Held | 401 |
 
 ## Access to other projects (IDOR) and privilege escalation
@@ -112,24 +112,24 @@ Written by `security/tests/red_team.py` on 2027-01-01 03:50 UTC: 105 held, 0 bro
 | grants of a deleted dataset on a new one with its name | Held | ('SUCCEEDED', 'FAILED') |
 | a deleted query and its result | Held | [404, 404] |
 | 150 queries at once into a queue of 5 | Held | {202: 6, 429: 144} |
-| 20 uploads of 1 MB at once into a quota of 3 MB | Held | {201: 2, 403: 18}, 2149627 bytes stored |
+| 20 uploads of 1 MB at once into a quota of 3 MB | Held | {403: 18, 201: 2}, 2149627 bytes stored |
 
 ## Rate limits and exhaustion, while the victim works
 
 | Attack or check | Result | Seen |
 | --- | --- | --- |
-| 6 seconds of requests without a pause, with two keys and made-up addresses | Held | {200: 399, 429: 16815}; victim: 24 queries, 0 failed, slowest 0.1 s ; server peak 42 MB |
-| ...and the limit of the project holds | Held | {200: 399, 429: 16815} |
-| 200 JSON bodies that never end (AUD-03) | Held | answers {429: 194, 400: 6}, 0 still open; victim: 206 queries, 0 failed, slowest 0.0 s ; server peak 47 MB |
+| 6 seconds of requests without a pause, with two keys and made-up addresses | Held | {200: 399, 429: 16969}; victim: 24 queries, 0 failed, slowest 0.1 s ; server peak 41 MB |
+| ...and the limit of the project holds | Held | {200: 399, 429: 16969} |
+| 200 JSON bodies that never end (AUD-03) | Held | answers {429: 194, 400: 6}, 0 still open; victim: 207 queries, 0 failed, slowest 0.0 s ; server peak 45 MB |
 | ...and all of them were ended | Held | 0 still open after a minute |
-| 100 short bodies that never end | Held | answers {'400': 100}; victim: 91 queries, 0 failed, slowest 0.0 s ; server peak 48 MB |
+| 100 short bodies that never end | Held | answers {'400': 100}; victim: 92 queries, 0 failed, slowest 0.0 s ; server peak 45 MB |
 | ...and all of them were ended | Held |  |
-| 60 readers that never read | Held | closed after 8 s; victim: 37 queries, 0 failed, slowest 0.0 s ; server peak 195 MB |
-| a type that doubles in every step (AUD-04) | Held | RESULT_TOO_LARGE, status answer 2762 bytes; victim: 1 queries, 0 failed, slowest 0.0 s ; server peak 95 MB |
+| 60 readers that never read | Held | closed after 8 s; victim: 37 queries, 0 failed, slowest 0.0 s ; server peak 203 MB |
+| a type that doubles in every step (AUD-04) | Held | RESULT_TOO_LARGE, 11 times, status answer 2762 bytes; victim: 14 queries, 0 failed, slowest 0.0 s ; server peak 93 MB |
 | ...and its columns stay small | Held | 2762 |
-| queries that never end or fill the memory | Held | {'QUERY_TIMED_OUT': 6}; victim: 2 queries, 0 failed, slowest 3.9 s ; server peak 95 MB |
-| 4 seconds of 40 reports at once (AUD-07) | Held | {200: 270, 429: 50}; victim: 18 queries, 0 failed, slowest 0.0 s ; server peak 95 MB |
-| 24 lists of 80 queries with 2 MB of SQL each (AUD-01) | Held | {200: 24}; victim: 21 queries, 0 failed, slowest 0.1 s ; server peak 178 MB |
+| queries that never end or fill the memory | Held | {'QUERY_TIMED_OUT': 6}; victim: 2 queries, 0 failed, slowest 3.9 s ; server peak 93 MB |
+| 4 seconds of 40 reports at once (AUD-07) | Held | {200: 269, 429: 51}; victim: 18 queries, 0 failed, slowest 0.0 s ; server peak 93 MB |
+| 24 lists of 80 queries with 2 MB of SQL each (AUD-01) | Held | {200: 24}; victim: 21 queries, 0 failed, slowest 0.1 s ; server peak 187 MB |
 | headers that never end, at the proxy | Held | closed after 10 s |
 | the server was neither killed nor restarted | Held | false 0 |
 
@@ -156,11 +156,11 @@ Written by `security/tests/red_team.py` on 2027-01-01 03:50 UTC: 105 held, 0 bro
 | alert AqsSlowClients fires | Held |  |
 | no alert about something that did not happen | Held | ['AqsAccessProbing', 'AqsKeyGuessing', 'AqsPlacesTaken', 'AqsQueueFull', 'AqsRateLimited', 'AqsSlowClients'] |
 | the audit log has the refused SQL of the attacker's project | Held | 49 entries query.policy |
-| the audit log of the victim has refused changes | Held | 449 entries, refused: {'query.policy': 2, 'project.set_limits': 1, 'key.create': 3, 'project.create': 2, 'key.rotate': 5, 'key.revoke': 4, 'dataset.grant': 1, 'dataset.upload': 1, 'dataset.restore': 1, 'dataset.delete':  |
-| the access log names the project that was limited | Held | {'429 of project b': 17253, '429 of project a': 0} |
-| the access log has the real source of guessed keys | Held | {'172.22.0.1': 276} |
+| the audit log of the victim has refused changes | Held | 464 entries, refused: {'query.policy': 2, 'project.set_limits': 1, 'key.create': 3, 'project.create': 2, 'key.rotate': 5, 'key.revoke': 4, 'dataset.grant': 1, 'dataset.upload': 1, 'dataset.restore': 1, 'dataset.delete':  |
+| the access log names the project that was limited | Held | {'429 of project b': 17408, '429 of project a': 0} |
+| the access log has the real source of guessed keys | Held | {'172.21.0.1': 275} |
 | the access log names the key that tried forbidden things | Held | 15 lines |
-| secrets, data or SQL in any log | Held | 7 MB of logs searched |
+| secrets, data or SQL in any log | Held | 8 MB of logs searched |
 
 ## Blue team: containment and recovery
 

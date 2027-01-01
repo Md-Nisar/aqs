@@ -560,9 +560,10 @@ class Victim(threading.Thread):
 
     def report(self, name, seen, slowest=6.0):
         m = self.memory()
-        t = sorted(self.times) or [99]
-        ok = not self.failed and t[-1] < slowest and 0 < m < 1700
-        attack(name, ok, f"{seen}; victim: {len(self.times)} queries, {len(self.failed)} failed, slowest {t[-1]:.1f} s {self.failed[:2] or ''}; server peak {m} MB")
+        t = max(self.times, default=0)
+        # Without queries of the victim during the attack, nothing is shown.
+        ok = bool(self.times) and not self.failed and t < slowest and 0 < m < 1700
+        attack(name, ok, f"{seen}; victim: {len(self.times)} queries, {len(self.failed)} failed, slowest {t:.1f} s {self.failed[:2] or ''}; server peak {m} MB")
 
 
 def exhaustion(w):
@@ -639,10 +640,14 @@ def exhaustion(w):
         wide = "WITH a0 AS (SELECT {" + ", ".join(f"'{'x' * 900}{i}': 1" for i in range(2)) + "} AS s)"
         for i in range(1, 11):
             wide += f", a{i} AS (SELECT {{'l': s, 'r': s}} AS s FROM a{i - 1})"
-        r = sql(w.b, wide + " SELECT s FROM a10")
-        sizes = [len(call(w.b, "GET", f"/v1/queries/{r.v['id']}").body) for _ in range(5)]
-    v.report("a type that doubles in every step (AUD-04)", f"{r.code}, status answer {sizes[0]} bytes")
-    attack("...and its columns stay small", sizes[0] < 1_100_000, sizes[0])
+        # It is refused within milliseconds: repeated, so that the victim works at the same time.
+        end, sizes = time.time() + 3, []
+        while time.time() < end:
+            r = sql(w.b, wide + " SELECT s FROM a10")
+            sizes.append(len(call(w.b, "GET", f"/v1/queries/{r.v['id']}").body))
+            time.sleep(0.1)
+    v.report("a type that doubles in every step (AUD-04)", f"{r.code}, {len(sizes)} times, status answer {max(sizes)} bytes")
+    attack("...and its columns stay small", max(sizes) < 1_100_000, max(sizes))
     with Victim(w) as v:
         heavy = ["SELECT count(*) FROM range(100000000) a, range(100000000) b", "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SELECT count(*) FROM t",
                  "SELECT list(a) FROM range(1000000000) t(a)", "SELECT repeat('x', 2000000000)", "SELECT regexp_matches(repeat('a', 1000000), '(a*)*b')", "SELECT sum(a) OVER (ORDER BY random()) FROM range(1000000000) t(a)"]
