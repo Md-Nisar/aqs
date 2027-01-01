@@ -1,0 +1,41 @@
+# The same tests after the fixes (commit f3198eb), debug build, one at a time
+test sec_01_unknown_methods_do_not_become_metric_labels ... Organization key, shown only once:
+SEC-01: 1 method labels, /metrics has 1 KB
+test sec_02_arrow_pages_and_their_readers_are_bounded_in_bytes ... Organization key, shown only once:
+SEC-02: stored 20 KB, one Arrow page is 12 MB
+SEC-02: server used 125 MB idle, 222 MB with 8 slow readers of one project
+test sec_02_slow_readers_in_every_place_fit_into_the_memory_of_the_server ... Organization key, shown only once:
+SEC-02: 32 slow readers of different segments, server 1045 MB at its peak
+test sec_03_rows_are_bounded_as_json_and_as_arrow ... Organization key, shown only once:
+SEC-03: server 58 MB idle, 93 MB at its peak
+test sec_04_every_read_of_a_result_takes_a_place ... Organization key, shown only once:
+SEC-04: [8, 6] downloads at once in one project, server 66 MB idle, 367 MB at its peak
+test sec_05_downloads_that_are_not_read_lose_their_place ... Organization key, shown only once:
+test sec_05_dripping_uploads_do_not_shut_out_other_projects ... Organization key, shown only once:
+SEC-05: after 20 s, more than 6 idle timeouts, the upload of another project: 201 Created
+test sec_06_wrong_keys_do_not_each_cost_a_database_transaction ... Organization key, shown only once:
+SEC-06: 1000 wrong keys: 135 transactions, 898 answers were 429
+test sec_07_limits_have_an_upper_bound ... Organization key, shown only once:
+test sec_07_the_operator_can_force_quotas_and_weights ... Organization key, shown only once:
+test sec_09_a_cursor_at_the_end_of_time_is_no_panic ... Organization key, shown only once:
+SEC-09: Ok(200)
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 61.24s
+test sec_08_no_system_call_signals_another_process ... SEC-08: [("tgkill", -1), ("rt_sigqueueinfo", -1), ("rt_tgsigqueueinfo", -1)], where 0 means that the signal would have been sent
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+# cargo audit 0.23.0: 0 vulnerabilities, 2 warnings
+RUSTSEC-2026-0543 chrono is unmaintained
+RUSTSEC-2026-0555 chrono-tz is unmaintained
+
+# cargo deny 0.22.3 check
+advisories ok, bans ok, licenses ok, sources ok
+
+# scripts/deployment_test.py
+-- start
+-- containers have no privileges
+-- workers reach objects in their bucket and nothing else
+-- running out of memory hurts only the query that did it
+-- out of memory, the kernel prefers the engine to its guard
+-- the server is killed and comes back
+-- backup and restore
+deployment test passed

@@ -1,6 +1,6 @@
 # Threat model
 
-Written on 2026-12-31 for commit `97da2ad`. Weaknesses have IDs like `SEC-01`; see [SECURITY_FINDINGS.md](SECURITY_FINDINGS.md). Paths are under `crates/` unless they start with another folder.
+Written on 2026-12-31 for commit `97da2ad`; controls and states updated on 2027-01-01 after the fixes. Line numbers are those of the reviewed commit. Weaknesses have IDs like `SEC-01`; see [SECURITY_FINDINGS.md](SECURITY_FINDINGS.md). Paths are under `crates/` unless they start with another folder.
 
 ## What is protected, and from whom
 
@@ -32,7 +32,8 @@ flowchart LR
     S --> O[("Object store")]
     S <-->|"3: Unix socket, bounded frames"| G["Guard"]
     G -->|"4: seccomp, Landlock"| E["Engine: DuckDB<br/>customer SQL, no secrets"]
-    E -->|"signed read-only URLs"| O
+    E -->|"signed read-only URLs"| W["Gateway<br/>reads in one bucket"]
+    W --> O
 ```
 
 | # | Boundary | What enforces it | Privilege after it |
@@ -69,11 +70,11 @@ DuckDB says that running untrusted SQL is unsafe by design, and that its setting
 | Threat | Control here | State |
 | --- | --- | --- |
 | Local files, `COPY`, `ATTACH` | One `SELECT` only, function allowlist (608 allowed, 534 denied, a test fails on a new one), `allowed_paths`, external access off | Holds: `aqs-worker/tests/isolation.rs`, `tests/functions.rs` |
-| SSRF, tenant to tenant | Exact signed URLs in `allowed_paths`; engine on an internal network | Holds. The bundled store shares that network: SEC-12 |
+| SSRF, tenant to tenant | Exact signed URLs in `allowed_paths`; engine on an internal network with only a gateway | Holds since SEC-12 |
 | Extensions | Signed `httpfs` only, installed and checksummed in the image; auto-install, auto-load and community extensions off (`engine.rs:128-130,154`) | Holds |
 | Changing settings back | `lock_configuration` (`engine.rs:180`); `SET` is no `SELECT` | Holds |
 | `allowed_paths` also allows writing | Signed for `GET` only; `COPY` refused | Holds |
-| Code execution in DuckDB | Separate process, seccomp, container without capabilities | Gaps: SEC-08, SEC-11 |
+| Code execution in DuckDB | Separate process, seccomp, container without capabilities | Holds since SEC-08. Landlock is optional: SEC-11 |
 
 ### 2. SQL and parser differentials
 
@@ -86,17 +87,17 @@ DuckDB says that running untrusted SQL is unsafe by design, and that its setting
 
 ### 3. Resource exhaustion
 
-The engine is well contained. **The server is the weak spot**, since it is shared by all tenants and limited to 2 GB (`compose.yaml:91`).
+The engine is well contained. **The server was the weak spot**, since it is shared by all tenants and limited to 2 GB (`compose.yaml`).
 
 | Threat | Control here | State |
 | --- | --- | --- |
 | Joins, recursion, regular expressions | Deadline, interrupts, then `SIGKILL` by the guard; DuckDB uses RE2 | Holds: `lifecycle.rs` `a_query_that_ignores_interrupts_is_killed` |
 | Memory or disk of the engine | `memory_limit`, spill quota, container limit; the engine is killed first | Holds |
 | Deep nesting | JSON depth of 128 (`policy.rs:65`) | Holds |
-| Large results in server memory | Segments, pages and a gate for reads, all counted in batches or rows and not in bytes | **SEC-02, SEC-03, SEC-04** |
-| Growing metrics | None for the HTTP method | **SEC-01** |
-| Slow clients | Idle timeout only | SEC-05 |
-| Too many requests | Token bucket per project, but none for wrong keys | SEC-06, SEC-07 |
+| Large results in server memory | Rows, segments and pages limited in bytes; a gate for every read | Holds since SEC-02, SEC-03, SEC-04 |
+| Growing metrics | Labels from fixed sets only | Holds since SEC-01 |
+| Slow clients | Idle timeout and a minimum average speed | Holds since SEC-05 |
+| Too many requests | Token bucket per project and organization, and per address for unknown keys | Holds since SEC-06, SEC-07 |
 | Blocked async runtime | Encoding on `spawn_blocking`; the engine is another process | Holds |
 
 ### 4. Tenants and access
@@ -107,8 +108,8 @@ The engine is well contained. **The server is the weak spot**, since it is share
 | Cache mix-ups | Keys contain project, query or random IDs; workers matched by the whole binding (`pool.rs:334`) | Holds |
 | Another key's query | `api/queries.rs:188` `load`; not found and not allowed look the same | Holds |
 | Forged cursors, moved ciphertext | HMAC and AES-GCM bound to the query | Holds: 800,000 damaged cursors and tokens, none accepted as a cursor |
-| Raising own limits | `org_admin` sets every limit | SEC-07 |
-| Lying worker | Bounded, but the compute time may be too low | SEC-10 |
+| Raising own limits | `org_admin` sets limits up to the operator's maximums | Since SEC-07; the operator has to set them |
+| Lying worker | Statistics bounded, time measured by the server | Holds since SEC-10 |
 
 ### 5. Rust and FFI
 
@@ -117,14 +118,14 @@ Known cases include panics reachable from requests and unsound helper crates. No
 | Threat | State |
 | --- | --- |
 | Memory errors at the DuckDB boundary | None found by AddressSanitizer. DuckDB itself was not instrumented |
-| Panic from input | **SEC-09**. All other `unwrap`, `expect`, indexing and arithmetic in production code was triaged |
+| Panic from input | Holds since SEC-09. All other `unwrap`, `expect`, indexing and arithmetic in production code was triaged |
 | Locks after a panic | `lock_unpoisoned` everywhere |
 
 ### 6. Supply chain
 
 | Threat | Control here | State |
 | --- | --- | --- |
-| Known vulnerabilities | `cargo deny` nightly, `scripts/scan_images.sh` nightly | No vulnerability today. Unsound code is not reported: SEC-13 |
+| Known vulnerabilities | `cargo deny` nightly, `scripts/scan_images.sh` nightly | No vulnerability today. Unsound and unmaintained crates too since SEC-13 |
 | Replaced crates, images, actions | `Cargo.lock` with 457 checksums, all from crates.io; images by digest; actions by commit | Holds |
 | Malicious build scripts | 67 build scripts and 28 procedural macros run at build time without a sandbox; ours only watches `migrations` (`aqs-store/build.rs`) | Accepted |
 | Store image | RustFS had a hard-coded token ([CVE-2025-68926](https://nvd.nist.gov/vuln/detail/CVE-2025-68926)) and unchecked upload policies ([CVE-2026-27607](https://nvd.nist.gov/vuln/detail/CVE-2026-27607)) | 1.1.0 is newer than the fixes. The [newest 20 advisories](https://github.com/rustfs/rustfs/security/advisories) were listed; 12 of them were not opened |
@@ -138,7 +139,7 @@ Known cases include panics reachable from requests and unsound helper crates. No
 | Secrets in logs | `Debug` of the configuration hides them (`config.rs:185-195`); cursors are not in the proxy log | Holds |
 | Secrets in the repository | `gitleaks` over 71 commits | None |
 | Large bodies | 2 MB for JSON, 10 GB for uploads | Holds |
-| Containers | Non-root, read-only and without capabilities for our image | `postgres` and `storage` are not read-only: SEC-12 |
+| Containers | Read-only, few or no capabilities, no new privileges | Holds since SEC-12 |
 
 ## Accepted risks
 
