@@ -19,6 +19,7 @@ As of 1 January 2027, after the fixes. Likelihood and impact from 1 to 5; the ra
 | R-11 | Audit log, usage and query records are never deleted automatically | 3 | 2 | 6 | Written procedure for old partitions | Decide on a period; automate it | Product |
 | R-12 | `chrono` and `chrono-tz` are no longer maintained | 2 | 2 | 4 | No known flaw; nightly check | Replace them when `arrow` and `duckdb` do | Platform |
 | R-13 | A revoked key's running queries continue until they end or are cancelled | 3 | 1 | 3 | They end at their time limit; nobody can read the result with that key | Cancel them, see the runbook | Operations |
+| R-14 | One organization with many projects can take all places for uploads, large reads or reports for a while: 4 projects are enough | 2 | 3 | 6 | Deadlines and minimum speeds end each one; others get `429` and can retry | Places for each organization | Product |
 
 ## Closed by this audit
 
@@ -38,3 +39,5 @@ As of 1 January 2027, after the fixes. Likelihood and impact from 1 to 5; the ra
 | AUD-12 | 3 | 3 | 9 | 3 | `aud_12…` |
 | AUD-13 | 1 | 1 | 1 | 1 | `aud_13…` |
 | AUD-14 | 3 | 4 | 12 | 2 | Red team |
+| AUD-15 | 3 | 4 | 12 | 3 | `aud_15…` |
+| AUD-16 | 4 | 3 | 12 | 3 | `aud_16…`, red team |

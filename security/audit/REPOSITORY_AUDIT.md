@@ -1,6 +1,6 @@
 # Repository audit
 
-Audit of commit `1aa87d6` on 1 January 2027, after an earlier review that day had fixed 13 other findings ([SECURITY_FINDINGS.md](../../docs/security/SECURITY_FINDINGS.md), `SEC-01` to `SEC-13`). New findings are `AUD-01` to `AUD-14`.
+Audit of commit `1aa87d6` on 1 January 2027, after an earlier review that day had fixed 13 other findings ([SECURITY_FINDINGS.md](../../docs/security/SECURITY_FINDINGS.md), `SEC-01` to `SEC-13`). New findings are `AUD-01` to `AUD-16`; the red team run found the last two.
 
 **Separation of tenants held again. What the earlier review had missed is mostly availability and detection:** one project could still take the memory, the database connections or the disk that all projects share, and nobody would have seen an attack coming.
 
@@ -56,18 +56,21 @@ All files of the repository were read: six Rust crates, migrations, containers, 
 | [AUD-12](#aud-12) | Low | Keys cannot have an end | Whoever finds an old key | Code read | Fixed, tested |
 | [AUD-13](#aud-13) | Info | No Content-Security-Policy | n/a | Reproduced | Fixed, retested |
 | [AUD-14](#aud-14) | Low | Container logs grow until the disk is full | Anyone, no key | Configuration read | Fixed, checked |
+| [AUD-15](#aud-15) | Medium | A few projects block the requests of all others | Keys of 4 projects | Reproduced | Fixed, retested |
+| [AUD-16](#aud-16) | Medium | The first wave of an attack raises no alert | Helps every attacker | Reproduced | Fixed, retested |
 
-Each reproduction is a test in [`audit_findings.rs`](../../crates/aqs-cli/tests/audit_findings.rs). All ten ran against the unchanged code first and failed there. Memory is that of the whole server process in a debug build; the limit in `compose.yaml` is 2 GB.
+Each reproduction is a test in [`audit_findings.rs`](../../crates/aqs-cli/tests/audit_findings.rs). Those of AUD-01 to AUD-08, AUD-10 to AUD-13 and AUD-16 ran against the unchanged code and failed there; AUD-15 came with the first fix of AUD-03 and failed on that. [Output](../evidence/audit-findings.txt). Memory is that of the whole server process in a debug build; the limit in `compose.yaml` is 2 GB.
 
 | Measured | Before | After |
 | --- | --- | --- |
-| AUD-01: server during 6 lists of 60 queries | 759 MB | 113 MB |
-| AUD-02: server at a start with 150 waiting queries | 351 MB | 57 MB |
-| AUD-03: server with 300 unfinished bodies of 2 MB | 658 MB | 100 MB |
-| AUD-04: status answer for a query of 80 KB (before), 20 KB (after) | 49.6 MB | 0.1 MB, query refused |
+| AUD-01: server during 6 lists of 60 queries | 759 MB | 134 MB, of which 134 MB when idle |
+| AUD-02: server at a start with 150 waiting queries | 351 MB | 56 MB |
+| AUD-03: server with 300 unfinished bodies of 2 MB | 658 MB | 74 MB |
+| AUD-04: status answer for a query of 20 KB | 12.4 MB | 0.1 MB, query refused |
 | AUD-05: `GET /v1/datasets` with 20,000 datasets | 79 MB | 4 MB a page |
 | AUD-06: text stored under a quota of 20 MB | 76 MB | 19 MB |
 | AUD-07: failed requests of another project, slowest | 4 of 10, 3.0 s | 0 of 10, 0.01 s |
+| AUD-15: short request while 6 projects send long ones | 4.5 s | 0.02 s |
 
 ### AUD-01
 **The list of queries loads the SQL of each one** · High
@@ -94,7 +97,7 @@ Each reproduction is a test in [`audit_findings.rs`](../../crates/aqs-cli/tests/
 - **Evidence:** 300 requests that stop one byte before the end of a 2 MB body: 59 to 658 MB, and they stayed. Uploads had limits for this since SEC-05, other bodies had none. nginx ends a silent body after 30 s, but not one that sends a byte now and then.
 - **Attack:** open such requests within the rate limit and keep them open. 1,000 fill the server.
 - **Business impact:** as AUD-01.
-- **Fix:** a body takes a place by its size: 64 of full size for the server, 16 for a project. It has 15 s, and a second more for each 64 KB. Ended ones count in `aqs_slow_bodies_total`.
+- **Fix:** a body takes a place by its size, with separate places for those up to 64 KB (see [AUD-15](#aud-15)). It has 15 s, and a second more for each 64 KB. Ended ones count in `aqs_slow_bodies_total`.
 
 ### AUD-04
 **The columns of a result can have any size** · High
@@ -192,6 +195,24 @@ Each reproduction is a test in [`audit_findings.rs`](../../crates/aqs-cli/tests/
 - **Business impact:** a full disk stops database and store.
 - **Fix:** 5 files of 50 MB for each container.
 
+### AUD-15
+**A few projects block the requests of all others** · Medium
+
+- **Where:** the first version of the fix of AUD-03. It was never released
+- **Evidence:** all bodies shared 64 places, 16 for each project. With 6 projects sending 120 long bodies slowly, a short request of another project waited 4.5 s; at times it got `429`.
+- **Attack:** one organization creates 4 projects and keeps their places full.
+- **Business impact:** nobody else can send queries.
+- **Fix:** bodies up to 64 KB have their own places. Filling the large ones takes 16 projects, the small ones too.
+
+### AUD-16
+**The first wave of an attack raises no alert** · Medium
+
+- **Where:** all counters behind `deploy/alerts.yml`
+- **Evidence:** in the first red team run, 247 failed logins, 144 refused queue places and 1,731 rate-limited requests raised no alert, although the thresholds are 100, 100 and 1,000. (Two more rules stayed silent because that run attacked too little.) Prometheus computes an increase only from a second value on, and a counter did not exist before its first event. Unit tests of the rules did not show this, because they start at 0.
+- **Attack:** nothing special. Every first attack after a start or an upgrade was invisible.
+- **Business impact:** alerts that look fine in every test and stay silent when needed.
+- **Fix:** the server creates these counters with 0 at its start. A test reads the names from `alerts.yml`, so that new rules are covered too.
+
 ## What held
 
 - **42 more attempts to leave the allowed SQL:** file, network, catalog, settings and secret functions, virtual columns, statements in statements. None read anything.
@@ -208,10 +229,11 @@ Each reproduction is a test in [`audit_findings.rs`](../../crates/aqs-cli/tests/
 | `cargo audit`, 459 crates | 0 vulnerabilities, 2 unmaintained crates (`chrono`, `chrono-tz`) | Accepted in `deny.toml`. No fix exists yet |
 | Trivy, `Cargo.lock`, Dockerfile, configuration | 0 | |
 | Trivy, images | RustFS and distroless: 0. nginx: 9 high in each image. PostgreSQL: 3 high, and 30 high or critical in `gosu` | Not reachable: busybox `wget`, `httpd` and shell, which no request reaches, and a Go program that runs once at the start. No newer image exists; the nightly scan watches. [R-07](RISK_REGISTER.md) |
+| Trivy, `aqs:local` | 1 high: glibc [CVE-2026-146838](https://security-tracker.debian.org/tracker/CVE-2026-146838), no fix for Debian 13 | Needs the locale `yi_US` and functions that our program does not import |
 | gitleaks, 78 commits | 0 | The clone had 83 commits, so older history was not seen |
 | Semgrep, 6 rule sets | 6 | All false or harmless: a fixed server name, scripts without a shell, a test that checks a refusal |
 
-**No scanner found any of the 14 findings.** All came from reading the code and measuring.
+**No scanner found any of the 16 findings.** All came from reading the code, measuring and attacking.
 
 ## Limits of this audit
 

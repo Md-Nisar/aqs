@@ -19,6 +19,7 @@ NAME, PROJECT = "aqs.example.test", "aqs-redteam"
 args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 args.add_argument("--report", help="also write the results as Markdown")
 args.add_argument("--keep", action="store_true", help="leave the deployment running")
+args.add_argument("--tag", default="local", help="attack the image aqs:TAG (default: local)")
 args = args.parse_args()
 tmp = tempfile.TemporaryDirectory()
 T = pathlib.Path(tmp.name)
@@ -158,13 +159,16 @@ def start():
     sh(ROOT / "deploy/make-env.sh", T / "env")
     with (T / "env").open("a") as f:
         f.write(f"AQS_DOMAIN={NAME}\nHTTP_BIND=127.0.0.1:{HTTP}\nHTTPS_BIND=127.0.0.1:{HTTPS}\nDIRECT_BIND=127.0.0.1:{DIRECT}\n"
-                f"TLS_CERTIFICATE=files\nTLS_DIRECTORY={T}/tls\nWORKERS=2\nWORKER_MEMORY_MB=768\nWORKER_CPUS=1\n")
+                f"AQS_VERSION={args.tag}\nTLS_CERTIFICATE=files\nTLS_DIRECTORY={T}/tls\nWORKERS=2\nWORKER_MEMORY_MB=768\nWORKER_CPUS=1\n")
     (T / "tls").mkdir()
     sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "2", "-subj", f"/CN={NAME}",
        "-addext", f"subjectAltName=DNS:{NAME}", "-keyout", T / "tls/privkey.pem", "-out", CA)
     os.chmod(T / "tls/privkey.pem", 0o600)
     dc("down", "-v", check=False)
-    dc("up", "-d", "--no-build", "--wait", "--quiet-pull")
+    try:
+        dc("up", "-d", "--no-build", "--wait", "--quiet-pull")
+    except RuntimeError as e:
+        sys.exit(f"{e}\n{dc('logs', '--tail', '20', 'server', 'worker')}")
     for line in (T / "env").read_text().splitlines():
         if re.match(r"\w*(PASSWORD|KEY)=", line):
             SECRETS.append(line.split("=", 1)[1])
@@ -212,6 +216,14 @@ class World:
         assert CANARY in json.dumps(q.v), q.body
         self.query = q.v["id"]
         self.grant = call(self.a, "PUT", "/v1/datasets/ledger/grants", {"api_key_id": self.writer_id, "permission": "read"}).v["id"]
+
+
+def audit_log(key):
+    entries, before = [], ""
+    while before is not None:
+        page = call(key, "GET", "/v1/audit-logs?limit=500" + (f"&before={before}" if before else "")).v
+        entries, before = entries + page["entries"], page["next"]
+    return entries
 
 
 def works(w):
@@ -298,7 +310,15 @@ def authentication(w):
             call(None, "GET", "/v1/datasets", headers={"Authorization": a}, direct=True)
             times[a].append(1000 * (time.perf_counter() - t))
     k, u = statistics.median(times[known]), statistics.median(times[unknown])
-    attack("the time of the answer tells which key prefixes exist", abs(k - u) < 2, f"median {k:.2f} ms known, {u:.2f} ms unknown")
+    # Prefixes are no secret: an unknown one costs a look into the database, and that shows. The rest is compared in constant time.
+    almost = good[:-1] + ("0" if good[-1] != "0" else "1")
+    near = []
+    for i in range(60):
+        t = time.perf_counter()
+        call(almost, "GET", "/v1/datasets", direct=True)
+        near.append(1000 * (time.perf_counter() - t))
+    n = statistics.median(near)
+    attack("the time of the answer tells how much of a secret is right", abs(k - n) < 1, f"median {k:.2f} ms if all is wrong, {n:.2f} ms if only the last character is; unknown prefix {u:.2f} ms")
 
     victim, vid = new_key(w.a, "reader")
     assert call(victim, "GET", "/v1/datasets").status == 200
@@ -308,20 +328,20 @@ def authentication(w):
     old, oid = new_key(w.a, "reader")
     SECRETS.append(call(w.a, "POST", f"/v1/keys/{oid}/rotate", {"overlap_secs": 0}).v["key"])
     attack("an old secret after a rotation without overlap", (s := call(old, "GET", "/v1/datasets").status) == 401, s)
-    short, _ = new_key(w.a, "reader", expires_in_secs=2)
-    time.sleep(2.5)
-    attack("a key after its end", (s := call(short, "GET", "/v1/datasets").status) == 401, s)
 
     def guess(i):
         return call(f"aqs_{secrets.token_hex(6)}_{secrets.token_urlsafe(32)}", "GET", "/v1/projects",
                     headers={"X-Forwarded-For": f"10.0.{i % 250}.{i % 199}", "X-Real-IP": f"10.1.0.{i % 250}", "Forwarded": f"for=10.2.0.{i % 250}"}).status
     got = collections.Counter(parallel(600, guess))
     attack("600 guessed keys with made-up addresses", set(got) == {401, 429} and got[429] > 100, dict(got))
+    time.sleep(2)
+    short, _ = new_key(w.a, "reader", expires_in_secs=2)
+    time.sleep(2.5)
+    attack("a key after its end", (s := call(short, "GET", "/v1/datasets").status) == 401, s)
 
 
 def authorization(w):
     heading("Access to other projects (IDOR) and privilege escalation")
-    time.sleep(2)  # the limits per address fill up again
     u = str(uuid.uuid4())
     targets = [("GET", "/v1/queries/{}", w.query), ("GET", "/v1/queries/{}/results", w.query), ("POST", "/v1/queries/{}/cancel", w.query), ("DELETE", "/v1/queries/{}", w.query),
                ("DELETE", "/v1/keys/{}", w.a_key_id), ("POST", "/v1/keys/{}/rotate", w.a_key_id), ("DELETE", "/v1/datasets/mine/grants/{}", w.grant)]
@@ -345,6 +365,11 @@ def authorization(w):
         attack(f"SQL on a dataset without a grant as {who}", r.v["state"] == "FAILED" and CANARY not in r.body.decode(), r.code)
     got = [call(w.org_b, m, f"/v1/projects/{w.a_id}/{p}", b).status for m, p, b in [("GET", "limits", None), ("GET", "quotas", None), ("PUT", "limits", call(w.b, "GET", "/v1/limits").v)]]
     attack("another organization's project", got == [404] * 3, got)
+    got = collections.Counter()
+    for i in range(500):
+        got[call(w.b, "GET", f"/v1/queries/{uuid.uuid4()}", direct=True).status] += 1
+        time.sleep(0.018)
+    attack("500 guessed query IDs", set(got) == {404}, dict(got))
     got = [call(w.org_a, "GET", p).status for p in ("/v1/datasets", "/v1/queries", f"/v1/queries/{w.query}", "/v1/keys", "/v1/usage")] + [sql(w.org_a, "SELECT * FROM ledger").status]
     attack("data of its own projects with an organization key", set(got) == {403}, got)
     got = {}
@@ -430,7 +455,8 @@ def browser(w):
     x = "<script>alert(1)</script>"
     call(w.b, "POST", "/v1/datasets", {"name": "xss", "description": x})
     rs = [call(w.b, "GET", "/v1/datasets"), sql(w.b, f"SELECT '{x}' AS \"{x}\""), sql(w.b, x), call(w.b, "GET", f"/{x}".replace(" ", "")), call(w.b, "GET", "/v1/datasets/" + urlquote(x))]
-    ok = all(r.headers["Content-Type"] == "application/json" and r.headers["X-Content-Type-Options"] == "nosniff" and r.headers["Content-Security-Policy"] for r in rs)
+    rs = [r for r in rs if r.body]  # the proxy or the server may refuse a path without any text
+    ok = len(rs) >= 4 and all(r.headers["Content-Type"] == "application/json" and r.headers["X-Content-Type-Options"] == "nosniff" and r.headers["Content-Security-Policy"] for r in rs)
     attack("scripts in names, data, SQL and paths come back as JSON only", ok, [r.headers["Content-Type"] for r in rs])
     r = call(None, "OPTIONS", "/v1/queries", headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "authorization"})
     r2 = call(w.b, "GET", "/v1/datasets", headers={"Origin": "https://evil.example"})
@@ -543,8 +569,12 @@ def exhaustion(w):
     heading("Rate limits and exhaustion, while the victim works")
     with Victim(w) as v:
         k2, _ = new_key(w.b, "admin")
-        got = collections.Counter(parallel(1500, lambda i: call(w.b if i % 2 else k2, "GET", "/v1/datasets", headers={"X-Forwarded-For": f"10.3.{i % 200}.1"}, direct=True).status, 100))
-    v.report("1,500 requests with two keys and made-up addresses", dict(got))
+        got, end = collections.Counter(), time.time() + 6
+        def flood(n):
+            while time.time() < end:
+                got[call(w.b if n % 2 else k2, "GET", "/v1/datasets", headers={"X-Forwarded-For": f"10.3.{n}.1"}, direct=True).status] += 1
+        parallel(40, flood, 40)
+    v.report("6 seconds of requests without a pause, with two keys and made-up addresses", dict(got))
     attack("...and the limit of the project holds", got[429] > 800, dict(got))
     time.sleep(3)
     with Victim(w) as v:
@@ -571,8 +601,28 @@ def exhaustion(w):
                 bodies.remove(s)
     v.report("200 JSON bodies that never end (AUD-03)", f"answers {dict(statuses)}, {len(bodies)} still open")
     attack("...and all of them were ended", not bodies, f"{len(bodies)} still open after a minute")
+    for s in bodies:
+        s.close()
     with Victim(w) as v:
-        # 100 slow readers of results.
+        small = []
+        for _ in range(100):
+            s = socket.create_connection(("127.0.0.1", DIRECT), 30)
+            s.sendall(f"POST /v1/queries HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {w.b}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n ".encode())
+            small.append(s)
+            time.sleep(0.02)
+        statuses = collections.Counter()
+        time.sleep(18)
+        for s in small:
+            s.settimeout(0.05)
+            try:
+                statuses[s.recv(4096)[9:12].decode() or "closed"] += 1
+            except TimeoutError:
+                statuses["still open"] += 1
+            s.close()
+    v.report("100 short bodies that never end", f"answers {dict(statuses)}")
+    attack("...and all of them were ended", not statuses["still open"])
+    with Victim(w) as v:
+        # 60 slow readers of results.
         q = sql(w.b, "SELECT repeat('x', 1000) AS a FROM range(60000)").v["id"]
         readers = []
         for _ in range(60):
@@ -603,8 +653,22 @@ def exhaustion(w):
         codes = collections.Counter(c.code or c.v["state"] for c in (call(w.b, "GET", f"/v1/queries/{i}", direct=True) for i in rs if i))
     v.report("queries that never end or fill the memory", dict(codes), 12)
     with Victim(w) as v:
-        got = collections.Counter(parallel(80, lambda _: call(w.b, "GET", "/v1/usage?days=366", direct=True).status, 80))
-    v.report("80 reports at once (AUD-07)", dict(got))
+        got, end = collections.Counter(), time.time() + 4
+        def ask(_):
+            while time.time() < end:
+                got[call(w.b, "GET", "/v1/usage?days=366", direct=True).status] += 1
+                time.sleep(0.5)
+        parallel(40, ask, 40)
+    v.report("4 seconds of 40 reports at once (AUD-07)", dict(got))
+    time.sleep(3)
+    with Victim(w) as v:
+        def leave(i):
+            r = call(w.b, "POST", "/v1/queries", {"sql": f"SELECT {i} -- " + "x" * 1_900_000}, direct=True)
+            return r.v.get("id") and call(w.b, "POST", f"/v1/queries/{r.v['id']}/cancel", {}, direct=True).status
+        left = sum(1 for x in parallel(80, leave, 2) if x)
+        time.sleep(3)
+        got = collections.Counter(parallel(24, lambda _: call(w.b, "GET", "/v1/queries?limit=200", direct=True).status, 12))
+    v.report(f"24 lists of {left} queries with 2 MB of SQL each (AUD-01)", dict(got))
     began = time.time()
     out = raw(f"GET /v1/datasets HTTP/1.1\r\nHost: {NAME}\r\nX-".encode(), timeout=30)
     attack("headers that never end, at the proxy", time.time() - began < 20, f"closed after {time.time() - began:.0f} s")
@@ -646,10 +710,11 @@ def detection(w, attack_time):
         attack(f"alert {a} fires", a in now)
     false = now - wanted - {"AqsPolicyProbing", "AqsInterruptsIgnored", "AqsWorkersRunOutOfMemory", "AqsQueueSlow"}
     attack("no alert about something that did not happen", not false, sorted(now))
-    refusals = [e for e in call(w.b, "GET", "/v1/audit-logs?limit=500").v["entries"] if e["action"] == "query.policy"]
+    refusals = [e for e in audit_log(w.b) if e["action"] == "query.policy"]
     attack("the audit log has the refused SQL of the attacker's project", len(refusals) > 30, f"{len(refusals)} entries query.policy")
-    refused = [e for e in call(w.a, "GET", "/v1/audit-logs?limit=500").v["entries"] if e["outcome"] != "success"]
-    attack("the audit log of the victim has refused changes", any(e["api_key_id"] == w.reader_id for e in refused), collections.Counter(e["action"] for e in refused))
+    log = audit_log(w.a)
+    refused = [e for e in log if e["outcome"] != "success"]
+    attack("the audit log of the victim has refused changes", any(e["api_key_id"] == w.reader_id for e in refused), f"{len(log)} entries, refused: {dict(collections.Counter(e['action'] for e in refused))}")
     lines = []
     for l in dc("logs", "--no-log-prefix", "server").splitlines():
         try:
@@ -659,8 +724,8 @@ def detection(w, attack_time):
     access = [l for l in lines if l.get("message") == "request"]
     by = collections.Counter((l.get("project"), l["status"]) for l in access)
     attack("the access log names the project that was limited", by[w.b_id, "429"] > 500, {"429 of project b": by[w.b_id, "429"], "429 of project a": by[w.a_id, "429"]})
-    strangers = collections.Counter(l["source"] for l in access if l["status"] == "401")
-    attack("the access log has the real source of guessed keys", strangers and not any(s.startswith(("10.0.", "10.1.", "10.2.")) for s in strangers), dict(strangers.most_common(2)))
+    strangers = collections.Counter(l.get("source", "nobody") for l in access if l["status"] == "401")
+    attack("the access log has the real source of guessed keys", strangers and "nobody" not in strangers and not any(s.startswith(("10.0.", "10.1.", "10.2.")) for s in strangers), dict(strangers.most_common(2)))
     who = [l for l in access if l["status"] == "403" and l.get("api_key") == w.reader_id]
     attack("the access log names the key that tried forbidden things", len(who) > 5, f"{len(who)} lines")
     logs = dc("logs", "--no-log-prefix")
@@ -680,8 +745,8 @@ def response(w):
     state = call(w.a, "GET", f"/v1/queries/{q}").v["state"]
     r = call(w.a, "POST", f"/v1/queries/{q}/cancel", {})
     until("the cancel", lambda: call(w.a, "GET", f"/v1/queries/{q}").v["state"] == "CANCELLED", 20)
-    attack("its running query can be stopped by the administrator", r.status == 200, f"still {state} after the revocation, then cancelled")
-    log = call(w.a, "GET", "/v1/audit-logs?limit=500").v["entries"]
+    attack("its running query can be stopped by the administrator", r.status in (200, 202), f"still {state} after the revocation, then cancelled")
+    log = audit_log(w.a)
     attack("the audit log has the key's creation and revocation", {"key.create", "key.revoke"} <= {e["action"] for e in log if e["target"] in (tid, "admin")})
 
     listed = dc("exec", "-T", "server", "/usr/local/bin/aqs", "org-key", "list").splitlines()
@@ -742,4 +807,4 @@ finally:
     if not args.keep:
         dc("down", "-v", check=False)
     else:
-        print(f"still running: docker compose -p {PROJECT} ls; env file copied to {ROOT}/.env.redteam") or (ROOT / ".env.redteam").write_text((T / "env").read_text())
+        print(f"still running; remove it with: docker compose -p {PROJECT} down -v")

@@ -59,7 +59,7 @@ State: **Held** was attacked without success, **Fixed** was broken and retested,
 | R | "It was not me" | Audit log of changes, access log with key and address | Fixed: AUD-08, AUD-10 |
 | I | IDs of other projects | Same answer as for an ID that does not exist | Held |
 | I | Details in errors | Own error texts, addresses removed | Held |
-| D | Floods, slow or huge bodies, huge answers | Rate limits, places by size, deadlines | Fixed: AUD-01, AUD-03 to AUD-05, AUD-07 |
+| D | Floods, slow or huge bodies, huge answers | Rate limits, places by size, deadlines | Fixed: AUD-01, AUD-03 to AUD-05, AUD-07, AUD-15 |
 | E | A reader acts as administrator | `Caller::require` in each handler, tested for each operation | Held |
 
 ### TB3: PostgreSQL
@@ -100,7 +100,7 @@ State: **Held** was attacked without success, **Fixed** was broken and retested,
 | --- | --- | --- | --- |
 | S, T | Replaced crates, images, actions | Lock file, digests, commits; DuckDB extension by checksum | Held. R-08 |
 | R | Logs are lost with a container | 250 MB for each container; shipping is up to the operator | Fixed: AUD-14. R-04 |
-| D | An attack goes unnoticed | Alerts with tests, runbook | Fixed: AUD-09 |
+| D | An attack goes unnoticed | Alerts with tests, runbook | Fixed: AUD-09, AUD-16 |
 | I | Secrets in `.env` | File for its owner only, ignored by git | Accepted: R-06 |
 
 ## Attack trees
