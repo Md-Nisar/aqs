@@ -17,7 +17,7 @@ AUD-01 to AUD-16: all fixed and retested. Open risks: R-01 to R-14 in the [regis
 
 | Check | Result |
 | --- | --- |
-| `scripts/test.sh` | 141 passed, 0 failed, with `main` merged (`bcd5d64`) |
+| `scripts/test.sh` | 141 passed, 0 failed, with `main` merged (`bcd5d64`); `security_findings.rs` again with `39bf96f` |
 | `audit_findings.rs` | 14 passed; on the code before the fixes each failed |
 | `security/tests/red_team.py`, release image | 107 held, 0 broken; original release image: 16 broken |
 | `scripts/deployment_test.py`, `scripts/https_test.py`, `scripts/aws_test.py --local`, release image | Passed |
@@ -34,7 +34,7 @@ The first three are older than this work. The first two showed in the `coverage`
 | Test | What happens | State |
 | --- | --- | --- |
 | `sec_05_downloads_that_are_not_read…` | It read one download to its end. If that client had been sent everything, the connection stayed open and the test waited for ever | Fixed in the test; the order that hung was reproduced and now passes |
-| `sec_04_every_read_of_a_result…` | 60 readers at once wait for a database connection. After 3 s some get `503`, and the test allowed only `200` and `429`. Reproduced with 15% of one CPU. In the release build, 200 readers at once get no `503` | Fixed in the test: `503` counts as refused. The limit on downloads at once is checked as before |
+| `sec_04_every_read_of_a_result…` | 60 readers at once wait for a database connection. After 3 s some get `503`, and the test allows only `200` and `429`. Reproduced with 15% of one CPU. In the release build, 200 readers at once get no `503` | Fixed on `main` (#51): 20 readers, as many as there are connections |
 | `scripts/https_test.py`, new certificate files | After a reload, nginx answers some connections with the old certificate for a moment. The test went on after the first new one | Fixed in the test: it waits for 20 new ones in a row |
 | `red_team.py`, attack on AUD-04 | The server refuses it so fast that the phase could end before the first query of the victim, which counted as broken | Fixed in the script: the attack goes on for 3 s |
 
