@@ -18,6 +18,8 @@ services:
   postgres:
     image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
     restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp, /var/run/postgresql]
     cap_drop: [ALL]
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]   # to prepare its volume, then drop root
     security_opt: ["no-new-privileges:true"]
@@ -38,18 +40,42 @@ services:
 
   storage:
     image: rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
-    restart: unless-stopped
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
+    <<: *hardened
+    tmpfs: [/tmp]
     mem_limit: 2g
     pids_limit: 1024
     environment:
       RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY}
       RUSTFS_SECRET_KEY: ${S3_SECRET_KEY}
       RUSTFS_CONSOLE_ENABLE: "false"
+      RUSTFS_OBS_LOG_DIRECTORY: ""   # to standard output
     volumes: [objects:/data]
-    # Joins the workers' network, so that workers cannot open connections to the server.
+    networks: [data]
+
+  # All that workers reach: reads of objects in this one bucket.
+  s3-gateway:
+    image: nginx:stable-alpine-slim@sha256:2192246648c6f5e77d39051cc572201eca0eb006a4bad0347eeab4768415b682
+    <<: *hardened
+    user: "101:101"
+    mem_limit: 256m
+    pids_limit: 128
+    environment:
+      S3_BUCKET: ${AQS_BUCKET:-aqs}
+      NGINX_ENVSUBST_FILTER: ^S3_
+    volumes:
+      - ./deploy/store-gateway.conf.template:/etc/nginx/templates/default.conf.template:ro
+    tmpfs:
+      - /tmp
+      - /etc/nginx/conf.d:uid=101,gid=101,mode=0755
+      - /run:uid=101,gid=101,mode=0755
+      - /var/cache/nginx:uid=101,gid=101,mode=0755
+    depends_on: [storage]
     networks: [data, workers]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3129/"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
 
   setup-bucket:
     image: aqs:${AQS_VERSION:-local}
@@ -108,6 +134,8 @@ services:
       AQS_WORKER__MEMORY_MB: ${WORKER_MEMORY_MB:-2048}
       AQS_WORKER__THREADS: ${WORKER_CPUS:-2}
       AQS_WORKER__SPILL_MB: ${WORKER_SPILL_MB:-10240}
+      AQS_WORKER__HTTP_PROXY: s3-gateway:3128
+      AQS_WORKER__REQUIRE_LANDLOCK: ${REQUIRE_LANDLOCK:-false}
     volumes:
       - socket:/run/aqs
       - /spill
@@ -118,7 +146,9 @@ services:
     pids_limit: 128
     deploy:
       replicas: ${WORKERS:-4}
-    depends_on: [server]
+    depends_on:
+      server: { condition: service_started }
+      s3-gateway: { condition: service_healthy }
 
 networks:
   public: {}

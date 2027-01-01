@@ -81,7 +81,7 @@ flowchart TD
 | 3. DuckDB lockdown | `allowed_paths` with exact URLs, external access off, configuration locked |
 | 4. Credentials | Presigned GET URLs, one object each, short-lived. A worker has no key at all |
 | 5. Process and container | Guard and engine as separate processes; engine has seccomp, `no_new_privs`, Landlock where available; container is non-root, read-only, without capabilities, with memory, CPU and process limits |
-| 6. Network | An internal network with object storage only |
+| 6. Network | An internal network with a gateway only, which passes on reads of objects in one bucket |
 | 7. gVisor or microVMs | Not in the MVP. **Required before open sign-up** |
 
 The isolation suite runs its attacks a second time with layers 1 and 2 switched off.
@@ -102,7 +102,7 @@ The rule was to build only what no maintained component does.
 | Results format | Arrow IPC with zstd | Same format in the worker, in storage and for clients |
 | HTTP, contract, limits, cache | `axum`, `utoipa`, `governor`, `moka` | Named by the review |
 | Metadata, migrations | PostgreSQL, `sqlx` | Row-level security and partitions are built in; queries are checked at compile time |
-| Process sandbox | `seccompiler` (Firecracker), `landlock` | Maintained; hand-written filters go wrong |
+| Process sandbox | `seccompiler` (Firecracker), `landlock` | Hand-written filters go wrong. `seccompiler` was archived in August 2026: small and stable, but to be replaced, best with an allowlist |
 | Development object store | RustFS | Apache-2.0. MinIO no longer publishes community binaries |
 | Base image | Google distroless | No shell or packages to exploit or patch |
 

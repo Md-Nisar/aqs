@@ -86,19 +86,33 @@ def run():
     secrets = json.loads(docker("inspect", workers[0]).stdout)[0]["Config"]["Env"]
     assert not any(w in e for e in secrets for w in ("KEY", "SECRET", "PASSWORD", "DATABASE")), secrets
 
-    for c in dc("ps", "-q", "postgres", "storage").split():
+    for c in dc("ps", "-q", "postgres", "storage", "s3-gateway").split():
         h = json.loads(docker("inspect", c).stdout)[0]["HostConfig"]
-        assert h["CapDrop"] == ["ALL"] and "no-new-privileges:true" in h["SecurityOpt"] and h["Memory"] and h["PidsLimit"], h
+        assert h["ReadonlyRootfs"] and h["CapDrop"] == ["ALL"] and "no-new-privileges:true" in h["SecurityOpt"] and h["Memory"] and h["PidsLimit"], h
 
-    step("workers reach object storage and nothing else")
+    step("workers reach objects in their bucket and nothing else")
     def reach(host, port):
         probe = docker("run", "--rm", "--network", f"container:{workers[0]}", "alpine", "nc", "-z", "-w", "3", host, str(port), check=False)
         return probe.returncode == 0
     def address(service, network):
         i = json.loads(docker("inspect", dc("ps", "-q", service).strip()).stdout)[0]
         return i["NetworkSettings"]["Networks"][f"aqs-deploytest_{network}"]["IPAddress"]
-    assert reach("storage", 9000)
-    for host, port in [("postgres", 5432), (address("postgres", "metadata"), 5432), ("server", 8080),
+    assert reach("s3-gateway", 3128)
+    def gateway(request, host="storage:9000"):
+        text = f"{request} HTTP/1.1\\r\\nHost: {host}\\r\\nConnection: close\\r\\n\\r\\n"
+        out = docker("run", "--rm", "--network", f"container:{workers[0]}", "alpine", "sh", "-c",
+                     f"(printf '{text}'; sleep 1) | nc -w 5 s3-gateway 3128 | head -1").stdout.split()
+        return int(out[1])
+    passed_on = lambda: [l for l in dc("logs", "--no-log-prefix", "s3-gateway").splitlines()
+                         if "upstream=-" not in l and " /aqs/x " in l]
+    for request in ["PUT /aqs/x", "DELETE /aqs/x", "POST /aqs/x", "GET /", "GET /aqs", "GET /aqs/", "GET /aqs/?list-type=2",
+                    "GET /other/x", "GET /aqs/../other/x", "GET /aqs/%%2e%%2e/other/x", "GET /rustfs/console/", "GET /minio/health/live"]:
+        assert gateway(request) in (400, 403), request
+    assert gateway("GET /aqs/x", host="server:8080") == 403
+    assert not passed_on(), passed_on()
+    # A read without a signature gets as far as the store, which refuses it.
+    assert gateway("GET /aqs/x") == 403 and len(passed_on()) == 1
+    for host, port in [("storage", 9000), (address("storage", "data"), 9000), ("postgres", 5432), (address("postgres", "metadata"), 5432), ("server", 8080),
                        (address("server", "data"), 8080), (address("server", "public"), 8080),
                        ("1.1.1.1", 443), ("169.254.169.254", 80)]:
         assert not reach(host, port), f"a worker reached {host}:{port}"
