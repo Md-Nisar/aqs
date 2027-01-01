@@ -240,6 +240,68 @@ async fn aud_06_sql_text_counts_against_the_storage_quota() {
     a.post("/v1/queries", json!({ "sql": "SELECT 1" })).await.ok(202);
 }
 
+/// A finished query whose text counts with this size.
+async fn leave_text(s: &Stack, a: &Api, bytes: i64) -> String {
+    let id = s
+        .sql::<String>(&format!(
+            "INSERT INTO queries (id, created_at, project_id, api_key_id, state, sql_encrypted, sql_bytes,
+               sql_fingerprint, timeout_ms, max_result_bytes, deadline, finished_at)
+             SELECT ('{}')::uuid, date_trunc('milliseconds', now()), '{1}', (SELECT id FROM api_keys WHERE project_id = '{1}'),
+               'SUCCEEDED', 'x', {bytes}, '', 1, 1, now(), now() RETURNING id::text",
+            uuid::Uuid::new_v4(),
+            a.project
+        ))
+        .await;
+    id[0].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn aud_06_short_sql_has_a_limit_too_when_the_storage_is_full() {
+    let s = Stack::start(0).await;
+    let (a, b) = (s.project("a").await, s.project("b").await);
+    for p in [&a, &b] {
+        s.set_limits(p, json!({ "max_stored_bytes": 1_000_000 })).await;
+    }
+    // Full, but with room for its queries: 64 MB of text.
+    leave_text(&s, &b, 30 << 20).await;
+    b.post("/v1/queries", json!({ "sql": "SELECT 1" })).await.ok(202);
+    b.post("/v1/queries", json!({ "sql": long_sql(1) })).await.fails(403, "QUOTA_EXCEEDED");
+
+    // All but 200 KB of that is taken.
+    leave_text(&s, &a, 1_000_000 + (64 << 20) - 200_000).await;
+    let sql = format!("SELECT 1 -- {}", "x".repeat(60_000));
+    let answers = join_all((0..30).map(|_| a.post("/v1/queries", json!({ "sql": sql })))).await;
+    let accepted = answers.iter().filter(|r| r.status == 202).count();
+    println!("AUD-06: storage full, room for 3 queries of 60 KB: {accepted} of 30 accepted");
+    assert_eq!(accepted, 3);
+    assert!(answers.iter().all(|r| matches!(r.status.as_u16(), 202 | 403)));
+
+    // Space comes back with the text.
+    s.execute(&format!("DELETE FROM queries WHERE project_id = '{}' AND sql_bytes > 1000000", a.project)).await;
+    let until = Instant::now() + Duration::from_secs(15);
+    while a.post("/v1/queries", json!({ "sql": sql })).await.status != 202 {
+        assert!(Instant::now() < until, "still full");
+        sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Queries that keep coming must not keep an old sum alive.
+#[tokio::test(flavor = "multi_thread")]
+async fn aud_06_a_busy_project_notices_that_its_storage_is_full() {
+    let s = Stack::start(0).await;
+    let a = s.project("a").await;
+    s.set_limits(&a, json!({ "max_stored_bytes": 10_000_000 })).await;
+    let sql = format!("SELECT 1 -- {}", "x".repeat(70_000));
+    a.post("/v1/queries", json!({ "sql": sql })).await.ok(202);
+    leave_text(&s, &a, 20_000_000).await;
+    let started = Instant::now();
+    while a.post("/v1/queries", json!({ "sql": sql })).await.status == 202 {
+        assert!(started.elapsed() < Duration::from_secs(15), "accepted for {:?}", started.elapsed());
+        sleep(Duration::from_millis(500)).await;
+    }
+    println!("AUD-06: a busy project notices that it is full after {:?}", started.elapsed());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn aud_07_reports_of_one_project_do_not_take_every_database_connection() {
     let s = Stack::start(0).await;

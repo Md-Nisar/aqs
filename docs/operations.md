@@ -167,7 +167,7 @@ Both are off until you set them per project with `PUT /v1/projects/{id}/limits`.
 
 | Limit | Counts | When it is reached |
 | --- | --- | --- |
-| `max_stored_bytes` | Everything the project occupies: current data, replaced versions, deleted datasets, uploads, results and the text of queries, until they are deleted | Uploads get `403 QUOTA_EXCEEDED`. Queries still run, but results above 1 MB fail and SQL above 64 KB is refused |
+| `max_stored_bytes` | Everything the project occupies: current data, replaced versions, deleted datasets, uploads, results and the text of queries, until they are deleted | Uploads get `403 QUOTA_EXCEEDED`. Queries still run, but results above 1 MB fail and SQL above 64 KB is refused. Shorter SQL is refused too once there are 64 MB of text beyond the quota: delete queries, raise the quota, or wait until the text is purged |
 | `max_compute_ms_per_month` | Time of queries and commits in the calendar month, in UTC | New queries and commits get `403 QUOTA_EXCEEDED`, waiting ones fail with it. Results and uploads still work |
 
 `GET /v1/quotas` shows every role of the project what it has used, what occupies the storage and when the month ends. The organization key reads the same for each project with `GET /v1/projects/{id}/quotas`.

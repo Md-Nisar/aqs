@@ -126,6 +126,7 @@ Each reproduction is a test in [`audit_findings.rs`](../../crates/aqs-cli/tests/
 - **Attack:** send long queries and cancel them until the disk of PostgreSQL is full.
 - **Business impact:** a full database stops everything, and backups grow with it.
 - **Fix:** the size of each text is saved and counted. When the quota is used up, SQL above 64 KB gets `QUOTA_EXCEEDED`. **Quotas are off by default,** see [R-03](RISK_REGISTER.md).
+- **Later ([#60](https://github.com/Md-Nisar/aqs/issues/60)):** shorter SQL had no limit: a project with a quota of 1 MB could store 12 MB, and more. Now it gets 64 MB beyond the quota, which only text uses up, so a full project can still read its data. Also, a project that sent long SQL all the time never noticed that it was full, because each query kept the last sum for 10 more seconds.
 
 ### AUD-07
 **Reports take all database connections** · Medium
