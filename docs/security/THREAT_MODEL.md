@@ -128,7 +128,7 @@ Known cases include panics reachable from requests and unsound helper crates. No
 | Known vulnerabilities | `cargo deny` nightly, `scripts/scan_images.sh` nightly | No vulnerability today. Unsound and unmaintained crates too since SEC-13 |
 | Replaced crates, images, actions | `Cargo.lock` with 457 checksums, all from crates.io; images by digest; actions by commit | Holds |
 | Malicious build scripts | 67 build scripts and 28 procedural macros run at build time without a sandbox; ours only watches `migrations` (`aqs-store/build.rs`) | Accepted |
-| Store image | RustFS had a hard-coded token ([CVE-2025-68926](https://nvd.nist.gov/vuln/detail/CVE-2025-68926)) and unchecked upload policies ([CVE-2026-27607](https://nvd.nist.gov/vuln/detail/CVE-2026-27607)) | 1.1.0 is newer than the fixes. The [newest 20 advisories](https://github.com/rustfs/rustfs/security/advisories) were listed; 12 of them were not opened |
+| Store image | RustFS had a hard-coded token ([CVE-2025-68926](https://nvd.nist.gov/vuln/detail/CVE-2025-68926)) and unchecked upload policies ([CVE-2026-27607](https://nvd.nist.gov/vuln/detail/CVE-2026-27607)) | None of the [newest 20 advisories](https://github.com/rustfs/rustfs/security/advisories), read on 2027-01-01, covers 1.1.0, and it is newer than all their fixes |
 | `h2` empty frames ([RUSTSEC-2026-0258](https://rustsec.org/advisories/RUSTSEC-2026-0258)) | `h2` 0.4.21, fixed since 0.4.16 | Holds |
 
 ### 7. API, secrets and disclosure

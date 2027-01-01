@@ -18,7 +18,11 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{io::AsyncWriteExt, net::UnixStream, time::timeout};
+use tokio::{
+    io::AsyncWriteExt,
+    net::UnixStream,
+    time::{sleep, timeout},
+};
 use uuid::Uuid;
 
 struct Fake {
@@ -180,4 +184,31 @@ async fn a_message_larger_than_the_limit_is_refused_by_its_header() {
     let v = a.wait_final(&id).await;
     assert_eq!(outcome(&v), ("FAILED", "RESULT_TOO_LARGE"), "{v}");
     assert!(v["error"]["message"].as_str().unwrap().contains("16 MB"), "{v}");
+}
+
+/// SEC-10 in `docs/security/SECURITY_FINDINGS.md`: the quota counts the time that the server
+/// measured, whatever the worker says.
+#[tokio::test(flavor = "multi_thread")]
+async fn sec_10_a_worker_does_not_decide_how_much_time_it_used() {
+    let s = Stack::start(0).await;
+    let a = s.project("a").await;
+    let mut w = Fake::connect(&s).await;
+    let mut before = 0;
+    for (claimed, lasts) in [(0, 1500), (u64::MAX, 0)] {
+        let id = a.submit("SELECT 1").await;
+        if before == 0 {
+            w.bind().await;
+        }
+        w.accept().await;
+        let started = Instant::now();
+        sleep(Duration::from_millis(lasts)).await;
+        w.data(&rows(None, 3)).await;
+        let stats = RunStats { rows: 3, engine_micros: claimed, ..Default::default() };
+        w.send(&FromEngine::Finished { stats }).await;
+        assert_eq!(a.wait_final(&id).await["state"], "SUCCEEDED");
+        let used = a.get("/v1/quotas").await.ok(200)["compute_ms_this_month"].as_u64().unwrap();
+        let (counted, most) = (used - before, started.elapsed().as_millis() as u64 + 1000);
+        assert!((lasts..most).contains(&counted), "claimed {claimed} µs, lasted {lasts} ms, counted {counted} ms");
+        before = used;
+    }
 }

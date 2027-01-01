@@ -461,7 +461,8 @@ impl Db {
             version,
             project,
             serde_json::to_value(&done.schema)?,
-            done.files.iter().map(|f| f.row_count).sum::<i64>(),
+            // The files themselves say how many rows they have, and may say anything.
+            done.files.iter().map(|f| f.row_count).fold(0, i64::saturating_add),
             done.files.iter().map(|f| f.size_bytes).sum::<i64>(),
             serde_json::to_value(&done.warnings)?
         )
