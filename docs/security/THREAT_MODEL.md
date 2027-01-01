@@ -125,7 +125,7 @@ Known cases include panics reachable from requests and unsound helper crates. No
 
 | Threat | Control here | State |
 | --- | --- | --- |
-| Known vulnerabilities | `cargo deny` nightly, `scripts/scan_images.sh` nightly | No vulnerability today. Unsound and unmaintained crates too since SEC-13 |
+| Known vulnerabilities | `cargo deny` nightly, `scripts/scan_images.sh` nightly | None in our crates and our image on 2027-01-01; unsound and unmaintained crates are reported too since SEC-13. The nginx and PostgreSQL images have 50 high entries and no critical one, in BusyBox and in `gosu`, which only drops root. Their tags had no newer build that day |
 | Replaced crates, images, actions | `Cargo.lock` with 457 checksums, all from crates.io; images by digest; actions by commit | Holds |
 | Malicious build scripts | 67 build scripts and 28 procedural macros run at build time without a sandbox; ours only watches `migrations` (`aqs-store/build.rs`) | Accepted |
 | Store image | RustFS had a hard-coded token ([CVE-2025-68926](https://nvd.nist.gov/vuln/detail/CVE-2025-68926)) and unchecked upload policies ([CVE-2026-27607](https://nvd.nist.gov/vuln/detail/CVE-2026-27607)) | None of the [newest 20 advisories](https://github.com/rustfs/rustfs/security/advisories), read on 2027-01-01, covers 1.1.0, and it is newer than all their fixes |
