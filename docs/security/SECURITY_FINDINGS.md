@@ -85,7 +85,7 @@ Memory is that of a debug build; a release build can differ somewhat. "After" is
 - **Attack:** a result is kept inline when it has up to 1 MB *compressed*. It can be 16 MB uncompressed. Reads of inline results skip the gate, so a tenant can open as many slow downloads as its request rate allows: 100 at once and 50 more each second.
 - **Evidence:** 60 downloads of one project ran at once, where 8 is the limit for stored results. Memory went from 65 MB to 952 MB. At that rate about 130 reach 2 GB; that many were not tried.
 - **Cause:** the exception for inline results assumes that they are small.
-- **Fix:** The size before compression decides whether a result is inline. Every read takes a place; small ones a part of one, from a budget of their own, so that slow downloads do not hold up ordinary queries.
+- **Fix:** The size before compression decides whether a result is inline. Every read takes a place; small ones a part of one, from a budget of their own, so that slow downloads do not hold up ordinary queries. Since [#62](https://github.com/Md-Nisar/aqs/issues/62) a read of an inline result also loads it only after it has a place: 600 readers at once took the server from 66 MB to 734 MB before, and to at most 167 MB now.
 
 ## Medium
 

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT schema AS \"schema: Json<Vec<ColumnInfo>>\", row_count, byte_count, segment_count, inline_data,\n                 manifest_key, expires_at, purged_at\n               FROM query_results WHERE query_id = $1 AND project_id = $2",
+  "query": "SELECT schema AS \"schema: Json<Vec<ColumnInfo>>\", row_count, byte_count, segment_count,\n                 inline_data IS NOT NULL AS \"inline!\", manifest_key, expires_at, purged_at\n               FROM query_results WHERE query_id = $1 AND project_id = $2",
   "describe": {
     "columns": [
       {
@@ -49,14 +49,9 @@
       },
       {
         "ordinal": 4,
-        "name": "inline_data",
-        "type_info": "Bytea",
-        "origin": {
-          "Table": {
-            "table": "query_results",
-            "name": "inline_data"
-          }
-        }
+        "name": "inline!",
+        "type_info": "Bool",
+        "origin": "Expression"
       },
       {
         "ordinal": 5,
@@ -103,11 +98,11 @@
       false,
       false,
       false,
-      true,
+      null,
       true,
       false,
       true
     ]
   },
-  "hash": "150c51e1e370ba6215a2062b13d5c12ea2b581f401cf73464178f2e8c6184f85"
+  "hash": "a053c29ceee523aad0d1fed6bd4582ad4e8b8f7e6758dbe63ad675dd9a4e62d5"
 }

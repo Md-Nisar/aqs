@@ -92,7 +92,16 @@ impl Drop for QueueReservation {
 }
 
 /// A place behind a [`Gate`], until it is dropped.
-pub struct Pass(#[allow(dead_code)] OwnedSemaphorePermit, #[allow(dead_code)] OwnedSemaphorePermit);
+pub struct Pass(OwnedSemaphorePermit, OwnedSemaphorePermit);
+
+impl Pass {
+    /// Gives back all but `parts` of [`WHOLE`]. False when this is less than `parts`.
+    pub fn shrink(&mut self, parts: u32) -> bool {
+        let Some(rest) = self.0.num_permits().checked_sub(parts as usize) else { return false };
+        drop((self.0.split(rest), self.1.split(rest)));
+        true
+    }
+}
 
 impl Gate {
     fn new(what: &'static str, all: usize, per_project: usize) -> Self {

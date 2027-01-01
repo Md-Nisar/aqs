@@ -200,15 +200,35 @@ async fn load_page(
     limit: u64,
     size: fn(&[RecordBatch]) -> usize,
 ) -> Result<(Page, Pass), AqsError> {
-    if r.inline_data.is_none() {
+    if !r.inline {
         let pass = app.reads.enter(q.project_id, WHOLE).await?;
-        return Ok((app.results.page(q.id, r, cursor, limit).await?, pass));
+        return Ok((app.results.page(q.id, r, None, cursor, limit).await?, pass));
     }
-    // Inline results are small, but not always as an answer.
-    let page = app.results.page(q.id, r, cursor, limit).await?;
-    let parts = part_of(size(&page.batches), app.cfg.results.segment_bytes);
+    // Inline results are small, but not always as an answer, and that shows only after loading
+    // them. So the first place is for the stored and the decoded data of any of them.
+    let cfg = &app.cfg.results;
+    let mut pass =
+        app.small_reads.enter(q.project_id, part_of(cfg.inline_bytes.saturating_mul(2), cfg.segment_bytes)).await?;
+    let page = load_inline(app, q, r, cursor, limit).await?;
+    let parts = part_of(size(&page.batches), cfg.segment_bytes);
+    if pass.shrink(parts) {
+        return Ok((page, pass));
+    }
+    // Nobody waits for a place with data in memory, or with a place that others wait for.
+    drop((page, pass));
     let pass = app.small_reads.enter(q.project_id, parts).await?;
-    Ok((page, pass))
+    Ok((load_inline(app, q, r, cursor, limit).await?, pass))
+}
+
+async fn load_inline(
+    app: &App,
+    q: &QueryRow,
+    r: &ResultRow,
+    cursor: Option<&str>,
+    limit: u64,
+) -> Result<Page, AqsError> {
+    let data = app.db.inline_result(q.project_id, q.id).await?;
+    app.results.page(q.id, r, data, cursor, limit).await
 }
 
 async fn json_page(
