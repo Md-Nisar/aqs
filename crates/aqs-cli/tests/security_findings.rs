@@ -201,8 +201,10 @@ async fn sec_04_every_read_of_a_result_takes_a_place() {
 /// The same for answers that nobody reads: their places come back.
 #[tokio::test(flavor = "multi_thread")]
 async fn sec_05_downloads_that_are_not_read_lose_their_place() {
-    let s = Stack::with(1, &[("AQS_RESULTS__READ_GRACE_SECS", "2"), ("AQS_RESULTS__MIN_BYTES_PER_SECOND", "1000000")])
-        .await;
+    // Much longer than the 5 seconds that a request waits for a place. What the system buffers
+    // for a client counts as read and differs between machines, so it is hardly credited.
+    let settings = [("AQS_RESULTS__READ_GRACE_SECS", "15"), ("AQS_RESULTS__MIN_BYTES_PER_SECOND", "4000000")];
+    let s = Stack::with(1, &settings).await;
     let a = s.project("a").await;
     let id = a.submit("SELECT repeat('x', 15000000) AS s").await;
     assert_eq!(a.wait_final(&id).await["state"], "SUCCEEDED");
@@ -215,7 +217,6 @@ async fn sec_05_downloads_that_are_not_read_lose_their_place() {
     }
     let arrow = || Api::finish(a.request(Method::GET, &path).header("accept", ARROW));
     assert_eq!(arrow().await.status, 429);
-    // What the system has buffered for the client counts as read, at 1 MB a second.
     let freed = async { while arrow().await.status != 200 {} };
     tokio::time::timeout(Duration::from_secs(40), freed).await.expect("the places stay taken");
     // The client sees that the answer is not complete.
