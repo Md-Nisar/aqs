@@ -20,7 +20,7 @@ anyhow = "1"
 arrow = { version = "60", default-features = false, features = ["ipc", "ipc_compression", "chrono-tz"] }
 # Pinned: DuckDB 2.0.1 (LTS). Rerun the isolation suite on every bump.
 duckdb = { version = "=1.20001.0", default-features = false }
-postcard = { version = "1", features = ["use-std"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -30,6 +30,8 @@ utoipa = { version = "6", features = ["uuid", "time"] }
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 
 [workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }
 
 [workspace.lints.clippy]

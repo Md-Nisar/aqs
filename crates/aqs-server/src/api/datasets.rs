@@ -248,7 +248,7 @@ pub async fn upload(
             let _ = app.db.abandon_objects(std::slice::from_ref(&key), app.cfg.retention.write_grace()).await;
             AqsError::from(e)
         };
-        let stored = match app.objects.put_stream(&key, body, max_bytes, idle).await {
+        let stored = match app.objects.put_stream(&key, body, max_bytes, idle, cfg.min_bytes_per_second).await {
             Ok(s) => s,
             Err(e) => {
                 let e = abandon(e).await;

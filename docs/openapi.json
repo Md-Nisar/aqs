@@ -3089,7 +3089,7 @@
             }
           },
           "400": {
-            "description": "The request is not valid",
+            "description": "`RESULT_TOO_LARGE`: the next row is too large for JSON, request Arrow",
             "content": {
               "application/json": {
                 "schema": {

@@ -21,11 +21,27 @@ The server reads a TOML file (`--config` or `AQS_CONFIG`), then environment vari
 | `AQS_UPLOADS__MAX_FILE_BYTES` | 10 GB | Per file |
 | `AQS_UPLOADS__MAX_CONCURRENT`, `__MAX_CONCURRENT_PER_PROJECT` | 32, 8 | Open uploads. Each holds up to 24 MB in memory. Others wait 5 s, then get `429` |
 | `AQS_UPLOADS__IDLE_TIMEOUT_SECS` | 30 | Ends an upload that sends nothing |
+| `AQS_UPLOADS__MIN_BYTES_PER_SECOND` | 65536 | Ends an upload that is slower on average, after the idle timeout as a start |
 | `AQS_RESULTS__MAX_CONCURRENT_READS`, `__MAX_CONCURRENT_READS_PER_PROJECT` | 32, 8 | Open reads of stored results. Each holds up to one 16 MB segment. Answers from inline results have a quarter of this for themselves, shared by size, so many small ones fit |
+| `AQS_RESULTS__READ_GRACE_SECS`, `__MIN_BYTES_PER_SECOND` | 30, 65536 | The same for clients that read an answer. Too slow ones lose the connection |
+| `AQS_MAX_LIMITS__…` | See below | [The most an organization may set](#the-most-an-organization-may-set) for its projects |
 | `AQS_EXECUTION__WARM_SECS` | 180 | How long an idle worker stays with its project |
 | `AQS_LOG` | `info` | Log filter; logs are JSON |
 
-Workers read `AQS_WORKER__MEMORY_MB`, `__THREADS`, `__SPILL_MB`, `__SPILL_DIR`, `__SOCKET`, `__HTTP_PROXY` and `__REQUIRE_SANDBOX`. **`MEMORY_MB` must equal the container's memory limit;** DuckDB gets 60% of it. All others are in `crates/aqs-server/src/config.rs` and `crates/aqs-worker/src/config.rs`.
+Workers read `AQS_WORKER__MEMORY_MB`, `__THREADS`, `__SPILL_MB`, `__SPILL_DIR`, `__SOCKET`, `__HTTP_PROXY`, `__REQUIRE_SANDBOX` and `__REQUIRE_LANDLOCK`. **`MEMORY_MB` must equal the container's memory limit;** DuckDB gets 60% of it. All others are in `crates/aqs-server/src/config.rs` and `crates/aqs-worker/src/config.rs`.
+
+### The most an organization may set
+
+An `org_admin` key sets the limits of its projects, up to the maximums of the installation. Change them if customers hold such keys:
+
+| `AQS_MAX_LIMITS__…` | Default |
+| --- | --- |
+| `MAX_RUNNING`, `MAX_QUEUED`, `WEIGHT` | 1000, 100000, 1000 |
+| `MAX_RESULT_BYTES` | 107374182400 (100 GB) |
+| `REQUESTS_PER_SECOND`, `REQUEST_BURST` | 1000, 5000 |
+| `MAX_STORED_BYTES`, `MAX_COMPUTE_MS_PER_MONTH` | None. When set, no project is without this quota or above it |
+
+**With several organizations, set at least `MAX_RUNNING`, `WEIGHT` and the two quotas.** With the defaults one of them can take nearly all workers. A lower maximum also holds for limits that were saved before. It counts for each project, and an organization can create more projects.
 
 ## Sizing
 
@@ -40,6 +56,9 @@ Spill space is on the Docker data disk, up to `SPILL_MB` per worker.
 - **Objects in AWS S3:** see [below](#aws-s3).
 - **Other object stores outside the host:** workers sit on an internal network. Adapt [`compose.aws.yaml`](../compose.aws.yaml) and [`deploy/s3-gateway.conf.template`](../deploy/s3-gateway.conf.template). A plain CONNECT proxy also works through `AQS_WORKER__HTTP_PROXY`, but it cannot tell buckets apart or refuse writes.
 - Give PostgreSQL its own host or a managed service if you can. Run `aqs migrate --service-role aqs_app` as the owner role, then point `AQS_DATABASE__URL` at the service role.
+- **Check that the kernel has Landlock:** `cat /sys/kernel/security/lsm` should list it. Without it, workers start anyway and log that one layer is missing. Set `REQUIRE_LANDLOCK=true` in `.env` to refuse that.
+- **Workers reach the store only through `s3-gateway`,** which passes on reads of objects in the one bucket.
+- **Results from before the limit of 16 MB per row** can need much more memory to read. They expire after 24 hours. Delete them earlier if customers do not trust each other.
 - Images are pinned by digest. Update the digests when you want their security fixes.
 - Add bucket lifecycle rules. **Abort incomplete multipart uploads after 1 day:** after a crash, nothing else removes them. As a safety net, also expire `*/q/*` after a few days if the store can match it.
 

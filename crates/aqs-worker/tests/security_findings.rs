@@ -1,12 +1,12 @@
-//! Reproduction for `docs/security/SECURITY_FINDINGS.md`, see the file of the same name in
+//! Regression test for `docs/security/SECURITY_FINDINGS.md`, see the file of the same name in
 //! `aqs-cli`. One test, because the limits stay on the process that runs it.
+#![allow(unsafe_code)] // system calls that the sandbox has to refuse
 
 use aqs_worker::{WorkerConfig, sandbox::confine};
 
 /// The engine must not signal its guard. `kill` and `tkill` are refused already; `abort` in the
 /// C library needs `tgkill` for the own process, so only other targets are wrong.
 #[test]
-#[ignore = "open finding SEC-08"]
 fn sec_08_no_system_call_signals_another_process() {
     let mut other = std::process::Command::new("sleep").arg("60").spawn().unwrap();
     let pid = i64::from(other.id());

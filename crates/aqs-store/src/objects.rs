@@ -13,7 +13,10 @@ use object_store::{
     signer::Signer,
 };
 use serde::{Deserialize, Serialize};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -93,20 +96,29 @@ impl Objects {
         Ok(Stored { size, etag: r.e_tag })
     }
 
-    /// Streams an upload in parts, without holding the file in memory.
+    /// Streams an upload in parts, without holding the file in memory. The sender may take `idle`,
+    /// and a second more for every `rate` bytes, but never pause for longer than `idle`. Time
+    /// that the store takes does not count.
     pub async fn put_stream<E: std::fmt::Display>(
         &self,
         key: &str,
         mut body: impl Stream<Item = Result<Bytes, E>> + Unpin,
         max_bytes: u64,
         idle: Duration,
+        rate: u64,
     ) -> StoreResult<Stored> {
         let upload = self.store.put_multipart(&Path::from(key)).await?;
         let mut writer = WriteMultipart::new_with_chunk_size(upload, 8 << 20);
         let mut size = 0u64;
         let copy = async {
-            let stalled = |_| AqsError::invalid("upload interrupted: no data arrived for too long");
-            while let Some(chunk) = tokio::time::timeout(idle, body.next()).await.map_err(stalled)? {
+            let stalled = |_| AqsError::invalid("upload interrupted: no data arrived for too long, or too little");
+            let mut waited = Duration::ZERO;
+            loop {
+                let left = (idle + Duration::from_secs(size / rate.max(1))).saturating_sub(waited);
+                let started = Instant::now();
+                let next = tokio::time::timeout(idle.min(left), body.next()).await.map_err(stalled)?;
+                waited += started.elapsed();
+                let Some(chunk) = next else { break };
                 let chunk = chunk.map_err(|e| AqsError::invalid(format!("upload interrupted: {e}")))?;
                 size += chunk.len() as u64;
                 if size > max_bytes {

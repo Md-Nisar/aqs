@@ -1,5 +1,6 @@
 //! What a compromised engine can still ask of the kernel. One test, because the limits
 //! stay on the process that runs it.
+#![allow(unsafe_code)] // system calls that the sandbox has to refuse
 
 use aqs_worker::{WorkerConfig, sandbox::confine};
 use std::io::ErrorKind::PermissionDenied;

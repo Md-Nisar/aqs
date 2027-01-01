@@ -6,7 +6,7 @@ pub mod limits;
 pub mod state;
 
 pub use error::{AqsError, ErrorCode, Result};
-pub use limits::ProjectLimits;
+pub use limits::{MaxLimits, ProjectLimits};
 pub use state::{QueryState, Transition};
 
 use serde::{Deserialize, Serialize};

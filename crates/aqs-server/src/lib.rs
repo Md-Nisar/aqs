@@ -8,6 +8,7 @@ mod fair;
 mod housekeeping;
 mod ingest;
 mod json;
+mod paced;
 mod pool;
 mod results;
 mod scheduler;

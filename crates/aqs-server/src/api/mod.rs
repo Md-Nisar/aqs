@@ -186,18 +186,19 @@ async fn authenticate(State(app): State<App>, mut req: Request, next: Next) -> A
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
         .map(|(_, t)| t.trim())
         .unwrap_or_default();
-    let principal = app.authenticate(token).await.inspect_err(|e| {
+    let ids = req.extensions().get::<RequestInfo>().cloned().unwrap_or_default();
+    let principal = app.authenticate(token, &ids.addr).await.inspect_err(|e| {
         if e.code == ErrorCode::Unauthenticated {
             counter!("aqs_auth_failures_total").increment(1);
         }
     })?;
-    if let Some(project) = principal.project_id {
-        app.check_rate(project).await?;
+    match principal.project_id {
+        Some(project) => app.check_rate(project).await?,
+        None => app.check_org_rate(principal.org_id)?,
     }
     if req.uri().path().contains("%00") {
         return Err(AqsError::invalid("the path must not contain NUL characters").into());
     }
-    let ids = req.extensions().get::<RequestInfo>().cloned().unwrap_or_default();
     req.extensions_mut().insert(Caller { principal, request_id: ids.id, source_addr: ids.addr });
     if req.method().is_safe() {
         return Ok(next.run(req).await);

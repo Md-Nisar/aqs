@@ -1,14 +1,14 @@
-//! Reproductions for `docs/security/SECURITY_FINDINGS.md`. Each test states the behaviour that
-//! is wanted, so it fails for as long as its finding is open. They are ignored until then:
-//!
-//!     cargo test -p aqs-cli --no-default-features --test security_findings -- \
-//!         --ignored --nocapture --test-threads 1
+//! Regression tests for `docs/security/SECURITY_FINDINGS.md`, named after the findings. Each
+//! one failed before its fix. The measured memory is that of a debug build.
 mod common;
 
 use common::{Api, Stack};
 use reqwest::Method;
 use serde_json::json;
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -198,9 +198,34 @@ async fn sec_04_every_read_of_a_result_takes_a_place() {
     }
 }
 
+/// The same for answers that nobody reads: their places come back.
+#[tokio::test(flavor = "multi_thread")]
+async fn sec_05_downloads_that_are_not_read_lose_their_place() {
+    let s = Stack::with(1, &[("AQS_RESULTS__READ_GRACE_SECS", "2"), ("AQS_RESULTS__MIN_BYTES_PER_SECOND", "1000000")])
+        .await;
+    let a = s.project("a").await;
+    let id = a.submit("SELECT repeat('x', 15000000) AS s").await;
+    assert_eq!(a.wait_final(&id).await["state"], "SUCCEEDED");
+    let path = format!("/v1/queries/{id}/results");
+    let mut open = vec![];
+    for _ in 0..8 {
+        let (status, c) = slow_get(&a, &path, ARROW).await;
+        assert_eq!(status, 200);
+        open.push(c);
+    }
+    let arrow = || Api::finish(a.request(Method::GET, &path).header("accept", ARROW));
+    assert_eq!(arrow().await.status, 429);
+    // What the system has buffered for the client counts as read, at 1 MB a second.
+    let freed = async { while arrow().await.status != 200 {} };
+    tokio::time::timeout(Duration::from_secs(40), freed).await.expect("the places stay taken");
+    // The client sees that the answer is not complete.
+    let mut rest = vec![];
+    let _ = open[0].read_to_end(&mut rest).await;
+    assert!(rest.len() < 15_000_000, "{}", rest.len());
+}
+
 /// Four projects keep every place for uploads with one byte per second each.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "open finding SEC-05"]
 async fn sec_05_dripping_uploads_do_not_shut_out_other_projects() {
     let s = Stack::with(0, &[("AQS_UPLOADS__IDLE_TIMEOUT_SECS", "3")]).await;
     let addr = s.base.trim_start_matches("http://").to_owned();
@@ -230,40 +255,80 @@ async fn sec_05_dripping_uploads_do_not_shut_out_other_projects() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "open finding SEC-06"]
 async fn sec_06_wrong_keys_do_not_each_cost_a_database_transaction() {
     let s = Stack::start(0).await;
+    let known = s.project("a").await;
+    known.get("/v1/queries").await.ok(200);
     let count = "SELECT xact_commit + xact_rollback FROM pg_stat_database WHERE datname = current_database()";
     sleep(Duration::from_secs(2)).await;
     let before = s.sql::<i64>(count).await[0];
     let mut refused = 0;
-    for i in 0..1000 {
-        let r = Api::new(&s.base, &format!("aqs_{i:012x}_{}", "A".repeat(43))).get("/v1/queries").await;
-        refused += usize::from(r.status == 429);
+    let client = known.http.clone();
+    let started = Instant::now();
+    for block in 0..20 {
+        let strangers = (0..50).map(async |i| {
+            let key = format!("aqs_{:012x}_{}", block * 50 + i, "A".repeat(43));
+            client.get(format!("{}/v1/queries", s.base)).bearer_auth(key).send().await.unwrap().status()
+        });
+        let answers = futures_util::future::join_all(strangers).await;
+        assert!(answers.iter().all(|status| matches!(status.as_u16(), 401 | 429)));
+        refused += answers.iter().filter(|status| **status == 429).count();
     }
+    // A burst of 100, and 10 more each second.
+    let allowed = 101 + 10 * started.elapsed().as_secs() as usize + 10;
+    assert!(1000 - refused <= allowed, "{} lookups, {allowed} allowed", 1000 - refused);
     sleep(Duration::from_secs(2)).await;
     let used = s.sql::<i64>(count).await[0] - before;
+    // The flood does not reach keys that were good before, and new keys work soon.
+    assert_eq!(known.get("/v1/queries").await.status, 200);
+    let (new, _) = known.new_key("admin").await;
+    let works = async {
+        while new.get("/v1/queries").await.status != 200 {
+            sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), works).await.expect("a new key never works");
     println!("SEC-06: 1000 wrong keys: {used} transactions, {refused} answers were 429");
     assert!(used < 500, "{used} transactions");
+
+    let answers = futures_util::future::join_all((0..300).map(|_| s.org.get("/v1/projects"))).await;
+    assert!(answers.iter().any(|r| r.status == 429), "organization keys have no rate limit");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "open finding SEC-07"]
 async fn sec_07_limits_have_an_upper_bound() {
     let s = Stack::start(0).await;
     let a = s.project("a").await;
     let path = format!("/v1/projects/{}/limits", a.project);
-    let mut l = s.org.get(&path).await.ok(200);
-    l["max_result_bytes"] = json!(i64::MAX);
-    l["requests_per_second"] = json!(i32::MAX);
-    l["request_burst"] = json!(i32::MAX);
-    let r = s.org.send(Method::PUT, &path, Some(l)).await;
-    println!("SEC-07: limits without bounds: {}", r.status);
-    assert_eq!(r.status, 400);
+    let l = s.org.get(&path).await.ok(200);
+    for (name, value) in
+        [("max_result_bytes", i64::MAX), ("requests_per_second", i32::MAX.into()), ("request_burst", i32::MAX.into())]
+    {
+        let mut l = l.clone();
+        l[name] = json!(value);
+        s.org.send(Method::PUT, &path, Some(l)).await.fails(400, "INVALID_REQUEST");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "open finding SEC-09"]
+async fn sec_07_the_operator_can_force_quotas_and_weights() {
+    let settings = [("AQS_MAX_LIMITS__WEIGHT", "3"), ("AQS_MAX_LIMITS__MAX_COMPUTE_MS_PER_MONTH", "60000")];
+    let s = Stack::with(0, &settings).await;
+    let a = s.project("a").await;
+    let path = format!("/v1/projects/{}/limits", a.project);
+    // A new project has the quota, although nobody has set it.
+    let l = s.org.get(&path).await.ok(200);
+    assert_eq!(l["max_compute_ms_per_month"], 60_000, "{l}");
+    assert_eq!(a.get("/v1/limits").await.ok(200)["max_compute_ms_per_month"], 60_000);
+    for (name, value) in [("max_compute_ms_per_month", json!(null)), ("weight", json!(4))] {
+        let mut l = l.clone();
+        l[name] = value;
+        s.org.send(Method::PUT, &path, Some(l)).await.fails(400, "INVALID_REQUEST");
+    }
+    s.org.send(Method::PUT, &path, Some(l)).await.ok(200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn sec_09_a_cursor_at_the_end_of_time_is_no_panic() {
     let s = Stack::start(0).await;
     let a = s.project("a").await;

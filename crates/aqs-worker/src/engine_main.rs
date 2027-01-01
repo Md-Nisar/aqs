@@ -109,7 +109,7 @@ pub fn run(cfg: WorkerConfig) -> anyhow::Result<()> {
     // cannot set this: it is too late as soon as the process has confined itself.
     std::fs::write("/proc/self/oom_score_adj", "1000").context("cannot offer the engine to the OOM killer")?;
     if let Err(e) = sandbox::confine(&cfg) {
-        if cfg.require_sandbox {
+        if cfg.require_sandbox || cfg.require_landlock {
             return Err(e.context("cannot confine the engine process"));
         }
         eprintln!("running without the process sandbox: {e:#}");

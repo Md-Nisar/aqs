@@ -1,7 +1,7 @@
 use super::{ApiResult, Body, Caller, ErrorBody, Params, Path, audited};
 use crate::{
     app::{App, Pass, WHOLE, part_of},
-    json,
+    json, paced,
     results::{Page, arrow_stream, batch_bytes},
     scheduler::SavedRequest,
 };
@@ -15,10 +15,9 @@ use arrow::array::RecordBatch;
 use axum::{
     Json,
     extract::State,
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
@@ -360,29 +359,28 @@ async fn respond(app: &App, caller: &Caller, id: Uuid, with_page: bool) -> ApiRe
         }
     }
     let status = if v.state.is_final() { StatusCode::OK } else { StatusCode::ACCEPTED };
-    held_json(status, &v, place)
+    held_json(app, status, &v, place)
 }
 
-/// JSON that keeps its place until the client has received it.
-fn held_json(status: StatusCode, v: &impl Serialize, pass: Option<Pass>) -> ApiResult<Response> {
+fn held_json(app: &App, status: StatusCode, v: &impl Serialize, pass: Option<Pass>) -> ApiResult<Response> {
     let body = serde_json::to_vec(v).map_err(|e| {
         tracing::error!(error = %e, "cannot encode an answer");
         AqsError::internal()
     })?;
-    let body = Bytes::from_owner(Held { body, _pass: pass });
-    Ok((status, [(header::CONTENT_TYPE, "application/json")], body).into_response())
+    let mut res = held(app, "application/json", body, pass);
+    *res.status_mut() = status;
+    Ok(res)
 }
 
-/// Hyper drops this when the last byte has been handed to the connection.
-struct Held {
-    body: Vec<u8>,
-    _pass: Option<Pass>,
-}
-
-impl AsRef<[u8]> for Held {
-    fn as_ref(&self) -> &[u8] {
-        &self.body
-    }
+/// An answer that keeps its place until the client has received it.
+fn held(app: &App, content_type: &'static str, body: Vec<u8>, pass: Option<Pass>) -> Response {
+    let cfg = &app.cfg.results;
+    let length = body.len();
+    let body = paced::body(body, pass, Duration::from_secs(cfg.read_grace_secs), cfg.min_bytes_per_second);
+    let mut res = body.into_response();
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    res.headers_mut().insert(header::CONTENT_LENGTH, length.into());
+    res
 }
 
 async fn record_read(app: &App, q: &QueryRow, bytes: usize) {
@@ -492,6 +490,7 @@ pub struct ResultParams {
 /// the next cursor is in the `AQS-Next-Cursor` response header.
 #[utoipa::path(get, path = "/v1/queries/{id}/results", tag = "queries", params(("id" = Uuid, Path), ResultParams),
     responses((status = 200, content((PageView = "application/json"), (Vec<u8> = "application/vnd.apache.arrow.stream"))),
+        (status = 400, description = "`RESULT_TOO_LARGE`: the next row is too large for JSON, request Arrow", body = ErrorBody),
         (status = 409, description = "The query has not succeeded", body = ErrorBody),
         (status = 410, description = "The result has expired", body = ErrorBody),
         (status = 429, description = "Too many downloads at the same time", body = ErrorBody)))]
@@ -525,8 +524,7 @@ pub async fn results(
         let body =
             tokio::task::spawn_blocking(move || arrow_stream(&page)).await.map_err(|_| AqsError::internal())??;
         record_read(&app, &q, body.len()).await;
-        let body = Bytes::from_owner(Held { body, _pass: Some(pass) });
-        let mut res = ([(header::CONTENT_TYPE, ARROW)], body).into_response();
+        let mut res = held(&app, ARROW, body, Some(pass));
         if let Some(c) = next_cursor.and_then(|c| c.parse().ok()) {
             res.headers_mut().insert("aqs-next-cursor", c);
         }
@@ -534,5 +532,5 @@ pub async fn results(
     }
     let (page, pass) = json_page(&app, &q, &r, p.cursor.as_deref(), limit).await?;
     record_read(&app, &q, page.rows.get().len()).await;
-    held_json(StatusCode::OK, &page, Some(pass))
+    held_json(&app, StatusCode::OK, &page, Some(pass))
 }
