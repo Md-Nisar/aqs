@@ -2822,7 +2822,7 @@
             }
           },
           "403": {
-            "description": "`QUOTA_EXCEEDED`: no compute time is left this month, or no storage for the text of a long query",
+            "description": "`QUOTA_EXCEEDED`: no compute time is left this month, or no storage for the text of the query",
             "content": {
               "application/json": {
                 "schema": {
