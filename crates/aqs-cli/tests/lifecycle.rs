@@ -621,6 +621,10 @@ async fn a_busy_key_does_not_lock_out_the_others() {
     s.set_limits(&a, json!({ "requests_per_second": 1, "request_burst": 50 })).await;
     let (busy, busy_id) = a.new_key("reader").await;
     let (quiet, _) = a.new_key("reader").await;
+    // The first requests of a new key count as those of an unknown one, which have another limit.
+    for k in [&busy, &quiet] {
+        k.get("/v1/limits").await.ok(200);
+    }
     let many = async |k: &Api, n: usize| {
         let answers = futures_util::future::join_all((0..n).map(|_| k.get("/v1/limits"))).await;
         answers.iter().filter(|r| r.status == 200).count()
