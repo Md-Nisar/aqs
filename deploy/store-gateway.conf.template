@@ -46,8 +46,9 @@ server {
         if ($request_method !~ ^(GET|HEAD)$) {
             return 403;
         }
-        # What nginx checked and what it sends on must be the same path.
-        if ($request_uri !~ ^/${S3_BUCKET}/[^?]) {
+        # What nginx checked and what it sends on must be the same path. nginx drops what follows
+        # a "#" only for its checks.
+        if ($request_uri !~ "^/${S3_BUCKET}/[^?#][^#]*$") {
             return 403;
         }
         proxy_pass http://store;

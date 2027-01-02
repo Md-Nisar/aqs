@@ -5,8 +5,16 @@
 use aqs_worker::{WorkerConfig, sandbox::confine};
 use std::io::ErrorKind::PermissionDenied;
 
+/// Asks the kernel itself. `/sys/kernel/security` is often not mounted, and then a look there
+/// says no although Landlock works.
+fn has_landlock() -> bool {
+    const VERSION: libc::c_uint = 1; // LANDLOCK_CREATE_RULESET_VERSION
+    unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0, 0, VERSION) > 0 }
+}
+
 #[test]
 fn a_confined_process_is_confined() {
+    let has_landlock = has_landlock(); // before the system calls are limited
     let dir = tempfile::tempdir().unwrap();
     let spill = dir.path().join("spill");
     std::fs::create_dir(&spill).unwrap();
@@ -54,7 +62,7 @@ fn a_confined_process_is_confined() {
     }
     std::thread::Builder::new().name("worker".into()).spawn(|| ()).unwrap().join().unwrap();
     std::fs::write(spill.join("a"), "x").unwrap();
-    if std::fs::read_to_string("/sys/kernel/security/lsm").is_ok_and(|l| l.contains("landlock")) {
+    if has_landlock {
         assert_eq!(std::fs::read(dir.path().join("secret")).unwrap_err().kind(), PermissionDenied);
         assert_eq!(std::fs::write(dir.path().join("new"), "x").unwrap_err().kind(), PermissionDenied);
     } else {

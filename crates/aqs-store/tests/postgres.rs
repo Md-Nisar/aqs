@@ -38,7 +38,7 @@ async fn project(db: &Db, name: &str) -> Principal {
     let org = db.create_organization(name, secret(prefix)).await.unwrap();
     let prefix: &'static str = Box::leak(format!("key{name}").into_boxed_str());
     let (project, key) = db.create_project(org, name, secret(prefix)).await.unwrap();
-    Principal { key_id: key, org_id: org, project_id: Some(project), role: Role::Admin }
+    Principal { key_id: key, org_id: org, project_id: Some(project), role: Role::Admin, expires_at: None }
 }
 
 fn query(p: &Principal) -> NewQuery {
@@ -490,7 +490,7 @@ async fn grants_decide_what_a_key_sees() {
         let (db, org) = (db.clone(), a.org_id);
         async move {
             let id = db.create_key(org, p, prefix, role, None, NewSecret { prefix, digest: &[1; 32] }).await.unwrap();
-            Principal { key_id: id, org_id: org, project_id: Some(p), role }
+            Principal { key_id: id, org_id: org, project_id: Some(p), role, expires_at: None }
         }
     };
     let (writer, reader, other) =
@@ -509,9 +509,9 @@ async fn grants_decide_what_a_key_sees() {
 
     // Rotation: two live secrets at most, then revocation ends both.
     let hour = Duration::hours(1);
-    db.rotate_key(p, reader.key_id, NewSecret { prefix: "r2", digest: &[2; 32] }, hour).await.unwrap();
+    db.rotate_key(&a, p, reader.key_id, NewSecret { prefix: "r2", digest: &[2; 32] }, hour).await.unwrap();
     assert!(db.find_secret("r").await.unwrap().is_some() && db.find_secret("r2").await.unwrap().is_some());
-    let third = db.rotate_key(p, reader.key_id, NewSecret { prefix: "r3", digest: &[3; 32] }, hour).await;
+    let third = db.rotate_key(&a, p, reader.key_id, NewSecret { prefix: "r3", digest: &[3; 32] }, hour).await;
     assert_eq!(code(third), ErrorCode::Conflict);
     db.revoke_key(p, reader.key_id).await.unwrap();
     assert!(db.find_secret("r").await.unwrap().is_none() && db.find_secret("r2").await.unwrap().is_none());
@@ -696,9 +696,24 @@ async fn keys_end_when_they_should_and_operators_manage_those_of_organizations()
     assert_eq!(db.list_keys(p, None, 10).await.unwrap()[0].expires_at, None, "the admin key has no end");
 
     // A rotation must not let the old secret live longer than it would have, and the new one ends too.
-    let old = db.rotate_key(p, id, secret("e2", &[2; 32]), Duration::days(7)).await.unwrap();
+    let old = db.rotate_key(&a, p, id, secret("e2", &[2; 32]), Duration::days(7)).await.unwrap();
     soon(Some(old), 3600);
     soon(end().await, 3600);
+
+    // Who holds a secret with an end can neither create nor rotate one that works for longer.
+    let ends = |secs| Principal { expires_at: Some(OffsetDateTime::now_utc() + Duration::seconds(secs)), ..a.clone() };
+    assert_eq!(ends(60).may_make(None).unwrap_err().code, ErrorCode::PermissionDenied);
+    assert_eq!(ends(60).may_make(Some(120)).unwrap_err().code, ErrorCode::PermissionDenied);
+    ends(60).may_make(Some(30)).unwrap();
+    a.may_make(None).unwrap();
+    let day = db.create_key(a.org_id, p, "day", Role::Admin, Some(86400), secret("d1", &[5; 32])).await.unwrap();
+    for key in [day, a.key_id] {
+        let refused = db.rotate_key(&ends(3600), p, key, secret("d2", &[6; 32]), Duration::ZERO).await;
+        assert_eq!(code(refused), ErrorCode::PermissionDenied);
+    }
+    assert!(db.find_secret("d1").await.unwrap().is_some(), "a refusal changes nothing");
+    db.rotate_key(&ends(90000), p, day, secret("d2", &[6; 32]), Duration::ZERO).await.unwrap();
+    assert!(db.find_secret("d1").await.unwrap().is_none());
 
     // Keys of organizations: a project's administrator cannot touch them, the operator can.
     let keys = db.list_org_keys().await.unwrap();

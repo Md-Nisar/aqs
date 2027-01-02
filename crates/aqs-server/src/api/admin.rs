@@ -28,7 +28,8 @@ pub struct CreateKey {
     /// `admin`, `writer` or `reader`.
     role: Role,
     /// How long a secret of this key works, up to 10 years. No end when missing. A rotation
-    /// gives the key a new secret that works as long again.
+    /// gives the key a new secret that works as long again. Required if your own secret has an
+    /// end: the new key must not work for longer.
     #[serde(default)]
     #[schema(minimum = 1, maximum = 315_360_000)]
     expires_in_secs: Option<i64>,
@@ -50,12 +51,13 @@ pub struct KeyList {
     next: Option<Uuid>,
 }
 
-#[derive(Deserialize, Default, ToSchema)]
-#[serde(deny_unknown_fields, default)]
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RotateKey {
-    /// How long the old secret keeps working. 24 hours by default, 30 days at most.
+    /// How long the old secret keeps working, 30 days at most. 0 ends it at once, which is right
+    /// after a leak. Clients need time to switch: 86400 gives them a day.
     #[schema(minimum = 0, maximum = 2_592_000)]
-    overlap_secs: Option<i64>,
+    overlap_secs: i64,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -127,6 +129,7 @@ pub async fn create_key(
         if req.expires_in_secs.is_some_and(|s| !(1..=MAX_KEY_LIFETIME).contains(&s)) {
             return Err(AqsError::invalid("expires_in_secs must be between 1 and 315360000"));
         }
+        caller.principal.may_make(req.expires_in_secs)?;
         let secret = NewSecret { prefix: &key.prefix, digest: &key.digest };
         let (org, project) = (caller.principal.org_id, caller.project()?);
         Ok(app.db.create_key(org, project, &req.name, req.role, req.expires_in_secs, secret).await?)
@@ -150,7 +153,7 @@ pub async fn list_keys(State(app): State<App>, caller: Caller, Params(p): Params
 /// Give a key a new secret
 ///
 /// Both secrets work during the overlap, so clients can switch without downtime. Grants
-/// belong to the key and stay.
+/// belong to the key and stay. Refused if your own secret ends before the new one would.
 #[utoipa::path(post, path = "/v1/keys/{id}/rotate", tag = "project", params(("id" = Uuid, Path)), request_body = RotateKey,
     responses((status = 200, body = KeyRotated), (status = 409, description = "A rotation is in progress", body = ErrorBody)))]
 pub async fn rotate_key(
@@ -160,14 +163,17 @@ pub async fn rotate_key(
     Body(req): Body<RotateKey>,
 ) -> ApiResult<Json<KeyRotated>> {
     let key = new_key();
-    let overlap = req.overlap_secs.unwrap_or(24 * 3600);
+    let overlap = req.overlap_secs;
     let expires = audited(&app, &caller, "key.rotate", id.to_string(), json!({ "overlap_secs": overlap }), async {
         caller.require(&[Role::Admin])?;
         if !(0..=30 * 24 * 3600).contains(&overlap) {
             return Err(AqsError::invalid("overlap_secs must be between 0 and 2592000"));
         }
         let secret = NewSecret { prefix: &key.prefix, digest: &key.digest };
-        Ok(app.db.rotate_key(caller.project()?, id, secret, time::Duration::seconds(overlap)).await?)
+        Ok(app
+            .db
+            .rotate_key(&caller.principal, caller.project()?, id, secret, time::Duration::seconds(overlap))
+            .await?)
     })
     .await?;
     app.forget_keys();

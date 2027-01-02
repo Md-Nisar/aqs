@@ -310,7 +310,7 @@ impl AppState {
                 row
             }
         };
-        let live = row.expires_at.is_none_or(|t| t > time::OffsetDateTime::now_utc());
+        let live = row.principal.expires_at.is_none_or(|t| t > time::OffsetDateTime::now_utc());
         if live && same(&digest(token), &row.digest) { Ok(row.principal.clone()) } else { Err(bad()) }
     }
 

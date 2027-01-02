@@ -13,13 +13,29 @@ pub struct Principal {
     pub org_id: Uuid,
     pub project_id: Option<Uuid>,
     pub role: Role,
+    /// When the secret that the caller used stops working. `None` without an end.
+    pub expires_at: Option<OffsetDateTime>,
+}
+
+impl Principal {
+    /// Fails when a secret that is made now would work for longer than the one of the caller.
+    /// Otherwise an end date would not stop whoever got hold of a key: it could make another.
+    pub fn may_make(&self, lifetime_secs: Option<i64>) -> Result<(), AqsError> {
+        match (self.expires_at, end_of(lifetime_secs)) {
+            (None, _) => Ok(()),
+            (Some(own), Some(new)) if new <= own => Ok(()),
+            (Some(own), _) => Err(AqsError::denied(format!(
+                "the secret you use ends at {} UTC, and the new one would work for longer",
+                own.to_offset(time::UtcOffset::UTC).truncate_to_second()
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct SecretRow {
     pub principal: Principal,
     pub digest: Vec<u8>,
-    pub expires_at: Option<OffsetDateTime>,
 }
 
 /// A generated secret, ready to store.
@@ -224,9 +240,14 @@ impl Db {
         .await?;
         row.map(|r| {
             Ok(SecretRow {
-                principal: Principal { key_id: r.id, org_id: r.org_id, project_id: r.project_id, role: role(&r.role)? },
+                principal: Principal {
+                    key_id: r.id,
+                    org_id: r.org_id,
+                    project_id: r.project_id,
+                    role: role(&r.role)?,
+                    expires_at: r.expires_at,
+                },
                 digest: r.digest,
-                expires_at: r.expires_at,
             })
         })
         .transpose()
@@ -266,8 +287,10 @@ impl Db {
     }
 
     /// Adds a second secret and puts an end date on the first. At most two are live.
+    /// `caller` has to be allowed to make a secret that works as long as the new one.
     pub async fn rotate_key(
         &self,
+        caller: &Principal,
         project: Uuid,
         key: Uuid,
         secret: NewSecret<'_>,
@@ -282,6 +305,7 @@ impl Db {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| AqsError::not_found("API key"))?;
+        caller.may_make(lifetime_secs)?;
         sqlx::query!("DELETE FROM api_key_secrets WHERE api_key_id = $1 AND expires_at <= now()", key)
             .execute(&mut *tx)
             .await?;

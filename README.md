@@ -74,7 +74,7 @@ The full contract is at `/v1/openapi.json` and in [docs/openapi.json](docs/opena
 - **Repeat a request after `429 RATE_LIMITED`.** A project can have 8 uploads and 8 large result reads open at once.
 - **Lists come in pages** of at most 1,000 entries: pass `next` as `before` for queries, versions and the audit log, and as `after` for the others.
 - **Names and types of the columns of a result** may have 1 MB together.
-- **Give keys an end** with `expires_in_secs`, above all those for people and CI.
+- **Give keys an end** with `expires_in_secs`, above all those for people and CI. Such a key cannot make or rotate one that works for longer, so its successor comes from an admin key without an end.
 - **SQL is one `SELECT`** over datasets by name. Files, settings, extensions and system tables are refused.
 
 | Role | Can |

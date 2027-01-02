@@ -324,7 +324,7 @@ def authentication(w):
     assert call(victim, "GET", "/v1/datasets").status == 200
     assert call(w.a, "DELETE", f"/v1/keys/{vid}").status == 204
     attack("a revoked key at once", (s := call(victim, "GET", "/v1/datasets").status) == 401, s)
-    attack("rotating a revoked key back to life", (s := call(w.a, "POST", f"/v1/keys/{vid}/rotate", {}).status) in (404, 409), s)
+    attack("rotating a revoked key back to life", (s := call(w.a, "POST", f"/v1/keys/{vid}/rotate", {"overlap_secs": 0}).status) in (404, 409), s)
     old, oid = new_key(w.a, "reader")
     SECRETS.append(call(w.a, "POST", f"/v1/keys/{oid}/rotate", {"overlap_secs": 0}).v["key"])
     attack("an old secret after a rotation without overlap", (s := call(old, "GET", "/v1/datasets").status) == 401, s)
@@ -338,6 +338,10 @@ def authentication(w):
     short, _ = new_key(w.a, "reader", expires_in_secs=2)
     time.sleep(2.5)
     attack("a key after its end", (s := call(short, "GET", "/v1/datasets").status) == 401, s)
+    person, pid = new_key(w.a, "admin", expires_in_secs=600)
+    got = [call(person, "POST", "/v1/keys", {"name": "x", "role": "admin"}).status, call(person, "POST", "/v1/keys", {"name": "x", "role": "admin", "expires_in_secs": 3600}).status,
+           call(person, "POST", f"/v1/keys/{pid}/rotate", {"overlap_secs": 0}).status]
+    attack("a key with an end makes one that works for longer", got == [403] * 3, got)
 
 
 def authorization(w):
@@ -348,7 +352,7 @@ def authorization(w):
     for who, key in [("the admin of another project", w.b), ("a reader without grants", w.reader)]:
         leaks, got = [], collections.Counter()
         for m, p, i in targets:
-            body = {} if m == "POST" else None
+            body = {"overlap_secs": 0} if p.endswith("/rotate") else {} if m == "POST" else None
             real, fake = call(key, m, p.format(i), body), call(key, m, p.format(u), body)
             got[real.status] += 1
             same = (real.status, real.code, (real.v or {}).get("error", {}).get("message")) == (fake.status, fake.code, (fake.v or {}).get("error", {}).get("message"))
@@ -375,7 +379,7 @@ def authorization(w):
     got = {}
     for who, key in [("reader", w.reader), ("writer", w.writer)]:
         got[who] = [call(key, m, p, b).status for m, p, b in [("POST", "/v1/keys", {"name": "x", "role": "admin"}), ("GET", "/v1/keys", None), ("GET", "/v1/audit-logs", None), ("GET", "/v1/usage", None),
-                    ("DELETE", f"/v1/keys/{w.a_key_id}", None), ("POST", f"/v1/keys/{w.reader_id}/rotate", {}), ("GET", "/v1/projects", None), ("POST", "/v1/projects", {"name": "x"})]]
+                    ("DELETE", f"/v1/keys/{w.a_key_id}", None), ("POST", f"/v1/keys/{w.reader_id}/rotate", {"overlap_secs": 0}), ("GET", "/v1/projects", None), ("POST", "/v1/projects", {"name": "x"})]]
     attack("functions of an administrator as reader and writer", all(set(v) == {403} for v in got.values()), got)
     got = [call(w.a, "POST", "/v1/keys", {"name": "x", "role": "org_admin"}).status, call(w.a, "PUT", f"/v1/projects/{w.a_id}/limits", call(w.a, "GET", "/v1/limits").v).status]
     attack("a project admin makes an organization key or raises its limits", set(got) <= {400, 403}, got)

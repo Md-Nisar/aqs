@@ -230,6 +230,7 @@ def run():
         (f"DELETE http://{HOST}/{bucket}/x HTTP/1.1", host),
         (f"GET http://{HOST}/{bucket}?list-type=2 HTTP/1.1", host),
         (f"GET http://{HOST}/{bucket}/?list-type=2 HTTP/1.1", host),
+        (f"GET http://{HOST}/{bucket}/#?list-type=2 HTTP/1.1", host),
         (f"GET http://{HOST}/other-bucket/x HTTP/1.1", host),
         (f"GET http://{HOST}/{bucket}-2/x HTTP/1.1", host),
         (f"GET http://{HOST}/{bucket}/../other-bucket/x HTTP/1.1", host),
@@ -247,7 +248,7 @@ def run():
     refused = [l for l in log.splitlines() if "status=403 upstream=-" in l]
     if "--verbose" in sys.argv:
         print(*refused, sep="\n")
-    assert len(refused) >= 9, "refusals must not come from the store"
+    assert len(refused) >= 10, "refusals must not come from the store"
     for h, p in [(HOST, 443), ("1.1.1.1", 443), ("server", 8080), ("postgres", 5432), ("169.254.169.254", 80)]:
         assert probe("nc", "-z", "-w", "3", h, str(p)).returncode, f"a worker reached {h}:{p}"
     assert "X-Amz" not in dc("logs"), "a signed address is in the logs"

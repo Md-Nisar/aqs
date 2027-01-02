@@ -68,6 +68,7 @@ Spill space is on the Docker data disk, up to `SPILL_MB` per worker.
 - **Objects in AWS S3:** see [below](#aws-s3).
 - **Other object stores outside the host:** workers sit on an internal network. Adapt [`compose.aws.yaml`](../compose.aws.yaml) and [`deploy/s3-gateway.conf.template`](../deploy/s3-gateway.conf.template). A plain CONNECT proxy also works through `AQS_WORKER__HTTP_PROXY`, but it cannot tell buckets apart or refuse writes.
 - Give PostgreSQL its own host or a managed service if you can. Run `aqs migrate --service-role aqs_app` as the owner role, then point `AQS_DATABASE__URL` at the service role.
+- **A database on another host needs `?sslmode=verify-full`** at the end of both addresses, `AQS_DATABASE__URL` and the one for `aqs migrate`. Without it the connection may be unencrypted, and nobody checks that it is the right server. Public certificate authorities are known already. For any other, such as that of Amazon RDS, mount its certificate into both containers and add `&sslrootcert=/path/to/ca.pem`.
 - **Check that the kernel has Landlock:** `cat /sys/kernel/security/lsm` should list it. Without it, workers start anyway and log that one layer is missing. Set `REQUIRE_LANDLOCK=true` in `.env` to refuse that.
 - **Workers reach the store only through `s3-gateway`,** which passes on reads of objects in the one bucket.
 - **Results from before the limit of 16 MB per row** can need much more memory to read. They expire after 24 hours. Delete them earlier if the projects do not trust each other.
@@ -187,6 +188,7 @@ deploy/restore.sh aqs-2026-12-28.dump     # replaces the metadata
 
 - **A backup that cannot be restored changes nothing.** It goes into a second database first; the server only stops for the exchange. If the server then does not start, the old metadata is still in the database `aqs_replaced`.
 
+- **Keys that were revoked after the backup work again, and so do secrets that were replaced since.** Before you restore, write down the revoked keys: `GET /v1/keys` of each project and `aqs org-key list` show them. Revoke them again right after it, and rotate again what was rotated because of a leak. If the old database is lost, nothing lists them any more: replace all keys.
 - `scripts/deployment_test.py` runs both: with a damaged file, over live metadata, and on an empty volume. Still, restore a real backup once before the first service depends on it.
 - **Datasets live only in object storage.** Turn on bucket versioning or replication. Deleted datasets keep their files for 2 hours and replaced versions for 7 days, so an older database can point to files that are gone.
 - **Without the master key,** stored SQL text is unreadable and queued queries cannot resume. Datasets, keys and results still work.
@@ -219,7 +221,7 @@ GitHub mails a failed nightly run to whoever last changed the schedule in `ci.ym
 | `aqs_workers` is 0 | `docker compose logs worker`. "cannot connect" means the socket volume; "sandbox" means the kernel refuses seccomp or `no_new_privs` |
 | One project fills its queue | Lower `max_running` or `weight` with `PUT /v1/projects/{id}/limits`. It works at once |
 | A project gets `QUOTA_EXCEEDED` | See [Quotas](#quotas). A higher limit works at once |
-| A leaked API key of a project | `DELETE /v1/keys/{id}` works at once. Its running queries continue: find them with `GET /v1/queries` and cancel them. Then look at [what it did](#attacks) |
+| A leaked API key of a project | `DELETE /v1/keys/{id}` works at once. **If it was an `admin` key, also revoke the keys it made or rotated:** look for its ID with `key.create` and `key.rotate` in `GET /v1/audit-logs`. To keep a key and its grants, rotate it with `"overlap_secs": 0` instead. Its running queries continue: find them with `GET /v1/queries` and cancel them. Then look at [what it did](#attacks) |
 | A leaked organization key | [Replace it](#organization-keys). No API request can do this |
 | A leaked master key | Set a new one and restart. Open cursors and stored SQL text become unreadable |
 | Many `QUERY_OUT_OF_MEMORY` | Give workers more memory and run fewer of them |

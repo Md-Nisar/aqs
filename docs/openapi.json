@@ -1939,7 +1939,7 @@
           "project"
         ],
         "summary": "Give a key a new secret",
-        "description": "Both secrets work during the overlap, so clients can switch without downtime. Grants\nbelong to the key and stay.",
+        "description": "Both secrets work during the overlap, so clients can switch without downtime. Grants\nbelong to the key and stay. Refused if your own secret ends before the new one would.",
         "operationId": "rotate_key",
         "parameters": [
           {
@@ -3709,7 +3709,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "How long a secret of this key works, up to 10 years. No end when missing. A rotation\ngives the key a new secret that works as long again.",
+            "description": "How long a secret of this key works, up to 10 years. No end when missing. A rotation\ngives the key a new secret that works as long again. Required if your own secret has an\nend: the new key must not work for longer.",
             "maximum": 315360000,
             "minimum": 1
           },
@@ -4425,15 +4425,14 @@
       },
       "RotateKey": {
         "type": "object",
+        "required": [
+          "overlap_secs"
+        ],
         "properties": {
           "overlap_secs": {
-            "type": [
-              "integer",
-              "null"
-            ],
+            "type": "integer",
             "format": "int64",
-            "description": "How long the old secret keeps working. 24 hours by default, 30 days at most.",
-            "default": null,
+            "description": "How long the old secret keeps working, 30 days at most. 0 ends it at once, which is right\nafter a leak. Clients need time to switch: 86400 gives them a day.",
             "maximum": 2592000,
             "minimum": 0
           }
