@@ -100,7 +100,7 @@ The rule was to build only what no maintained component does.
 | Reading datasets | DuckDB `httpfs`, signed official build | Range reads and caching are done |
 | Object storage client | `object_store` | Uploads, multipart and URL signing for any S3 store |
 | Results format | Arrow IPC with zstd | Same format in the worker, in storage and for clients |
-| HTTP, contract, limits, cache | `axum`, `utoipa`, `governor`, `moka` | Named by the review |
+| HTTP, contract, limits, cache | `axum`, `utoipa`, `moka` | Named by the review |
 | Metadata, migrations | PostgreSQL, `sqlx` | Row-level security and partitions are built in; queries are checked at compile time |
 | Process sandbox | `seccompiler` (Firecracker), `landlock` | Hand-written filters go wrong. `seccompiler` was archived in August 2026: small and stable, but to be replaced, best with an allowlist |
 | Development object store | RustFS | Apache-2.0. MinIO no longer publishes community binaries |
