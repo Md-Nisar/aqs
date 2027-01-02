@@ -84,6 +84,13 @@ pub fn part_of(bytes: usize, full: usize) -> u32 {
     u32::try_from(parts).unwrap_or(WHOLE).clamp(1, WHOLE)
 }
 
+/// Seconds until a client should try again. A random part is added, up to half as much again or
+/// two seconds, so that clients that were refused together do not come back together.
+fn try_again_after(wait: Duration) -> u64 {
+    let secs = wait.as_secs_f64().ceil().clamp(1.0, 60.0) as u64;
+    secs + rand::random_range(0..=(secs / 2).max(2))
+}
+
 /// Limits how much the requests of one kind hold in memory at the same time.
 pub struct Gate {
     what: &'static str,
@@ -149,7 +156,8 @@ impl Gate {
         };
         tokio::time::timeout(GATE_WAIT, places).await.ok().flatten().ok_or_else(|| {
             counter!("aqs_busy_rejections_total", "what" => self.what).increment(1);
-            AqsError::new(ErrorCode::RateLimited, format!("too many {} at the same time", self.what)).retry_after(1)
+            AqsError::new(ErrorCode::RateLimited, format!("too many {} at the same time", self.what))
+                .retry_after(try_again_after(Duration::ZERO))
         })
     }
 }
@@ -479,11 +487,16 @@ impl AppState {
 
     /// Admits a job or answers 429. Returning a [`QueueReservation`] guarantees release on drop.
     pub fn admit(self: &App, project: Uuid, l: &ProjectLimits) -> Result<QueueReservation, AqsError> {
-        if lock_unpoisoned(&self.queue).reserve(project, l) {
-            return Ok(QueueReservation { app: self.clone(), project, active: true });
-        }
+        let wait = {
+            let mut queue = lock_unpoisoned(&self.queue);
+            if queue.reserve(project, l) {
+                drop(queue);
+                return Ok(QueueReservation { app: self.clone(), project, active: true });
+            }
+            queue.wait_for_room(project, Instant::now())
+        };
         counter!("aqs_queue_rejections_total").increment(1);
-        Err(AqsError::new(ErrorCode::QueueFull, "the project's queue is full").retry_after(2))
+        Err(AqsError::new(ErrorCode::QueueFull, "the project's queue is full").retry_after(try_again_after(wait)))
     }
 
     pub fn enqueue(&self, project: Uuid, id: Uuid, deadline: Instant, job: Job) -> Live {
