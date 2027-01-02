@@ -530,6 +530,36 @@ async fn aud_12_a_key_can_have_an_end() {
     assert_eq!((old.as_u16(), new.as_u16()), (401, 401));
 }
 
+/// An end date has to hold for whoever has the key, so it must not be possible to get around it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_with_an_end_makes_nothing_that_works_for_longer() {
+    let s = Stack::start(0).await;
+    let a = s.project("a").await;
+    let key = |name, secs: Option<i64>| json!({ "name": name, "role": "admin", "expires_in_secs": secs });
+    let forever = a.post("/v1/keys", key("service", None)).await.ok(201);
+    let made = a.post("/v1/keys", key("person", Some(3600))).await.ok(201);
+    let person = Api::new(&s.base, made["key"].as_str().unwrap());
+    let rotate = |of: &serde_json::Value| format!("/v1/keys/{}/rotate", of["id"].as_str().unwrap());
+
+    for longer in [None, Some(7200)] {
+        person.post("/v1/keys", key("x", longer)).await.fails(403, "PERMISSION_DENIED");
+    }
+    for target in [&forever, &made] {
+        person.post(&rotate(target), json!({ "overlap_secs": 0 })).await.fails(403, "PERMISSION_DENIED");
+    }
+    let short = person.post("/v1/keys", key("short", Some(60))).await.ok(201);
+    person.post(&rotate(&short), json!({ "overlap_secs": 0 })).await.ok(200);
+
+    // How long the old secret works is a decision, not a default that someone finds out later.
+    a.post(&rotate(&forever), json!({})).await.fails(400, "INVALID_REQUEST");
+    // During the overlap the old secret has an end too.
+    let new = a.post(&rotate(&forever), json!({ "overlap_secs": 600 })).await.ok(200);
+    let old = Api::new(&s.base, forever["key"].as_str().unwrap());
+    old.get("/v1/keys").await.ok(200);
+    old.post("/v1/keys", key("x", None)).await.fails(403, "PERMISSION_DENIED");
+    Api::new(&s.base, new["key"].as_str().unwrap()).post("/v1/keys", key("y", None)).await.ok(201);
+}
+
 /// Found in the fix of AUD-03 by the red team run.
 #[tokio::test(flavor = "multi_thread")]
 async fn aud_15_a_few_projects_cannot_block_the_requests_of_others() {

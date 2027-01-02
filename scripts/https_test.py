@@ -140,7 +140,7 @@ def with_files():
     def burst(n):
         found, c = collections.Counter(), connect(ca)
         for _ in range(n):
-            c.request("GET", "/v1/projects", headers={"Authorization": "Bearer wrong"})
+            c.request("GET", "/v1/projects?cursor=secret", headers={"Authorization": "Bearer wrong"})
             r = c.getresponse()
             body = json.loads(r.read())
             found[r.status, body["error"]["code"], r.headers["Retry-After"]] += 1
@@ -148,6 +148,8 @@ def with_files():
     with concurrent.futures.ThreadPoolExecutor(20) as pool:
         found = sum(pool.map(burst, [40] * 20), collections.Counter())
     assert found[429, "RATE_LIMITED", "1"] > 100 and found[401, "UNAUTHENTICATED", None] >= 200 and len(found) == 2, found
+    logs = dc("logs", "--no-log-prefix", "https")
+    assert " /v1/projects status=429 " in logs and "cursor=" not in logs, "a refused request is in the log with its cursor"
     time.sleep(3)
     idle = []
     for _ in range(230):  # requests whose body never comes
@@ -163,6 +165,8 @@ def with_files():
     dc("stop", "server")
     status, v, headers = api(ca, key, "GET", "/v1/datasets")
     assert status == 503 and v["error"]["retryable"] and headers["Retry-After"], (status, v)
+    api(ca, key, "GET", "/v1/queries?cursor=secret")
+    assert "cursor=" not in dc("logs", "--no-log-prefix", "https")
     dc("rm", "-f", "server")
     dc("up", "-d", "--no-build", "--wait")
     until("the new server", lambda: api(ca, key, "GET", "/v1/datasets")[0] == 200)

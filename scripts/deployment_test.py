@@ -106,6 +106,7 @@ def run():
     passed_on = lambda: [l for l in dc("logs", "--no-log-prefix", "s3-gateway").splitlines()
                          if "upstream=-" not in l and " /aqs/x " in l]
     for request in ["PUT /aqs/x", "DELETE /aqs/x", "POST /aqs/x", "GET /", "GET /aqs", "GET /aqs/", "GET /aqs/?list-type=2",
+                    "GET /aqs/#?list-type=2", "GET /aqs/x#?list-type=2",
                     "GET /other/x", "GET /aqs/../other/x", "GET /aqs/%%2e%%2e/other/x", "GET /rustfs/console/", "GET /minio/health/live"]:
         assert gateway(request) in (400, 403), request
     assert gateway("GET /aqs/x", host="server:8080") == 403

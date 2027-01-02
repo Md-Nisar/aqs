@@ -5,5 +5,5 @@ docs
 .env
 .env.*
 !.env.example
-*.dump
-*.dump.part
+**/*.dump
+**/*.dump.part

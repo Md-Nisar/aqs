@@ -290,6 +290,7 @@ async fn every_operation_checks_the_role() {
                 ("POST", "/v1/keys") => Some(json!({ "name": fresh, "role": "reader" })),
                 ("PUT", "/v1/datasets/{name}/grants") => Some(grant),
                 ("PUT", "/v1/projects/{id}/limits") => Some(limits.clone()),
+                ("POST", "/v1/keys/{id}/rotate") => Some(json!({ "overlap_secs": 0 })),
                 ("POST", _) => Some(json!({})),
                 _ => None,
             };
