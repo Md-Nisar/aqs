@@ -4,7 +4,7 @@ use crate::{
     config::ServerConfig,
     fair::FairQueue,
     pool::Pool,
-    rates::{Bucket, Rate},
+    rates::{Rate, Rates},
     results::ResultReader,
     secrets::{Secrets, digest, key_prefix, same},
 };
@@ -42,6 +42,8 @@ impl Job {
 /// Requests per second and burst of one address with keys that are not known.
 const STRANGER_RATE: i32 = 10;
 const STRANGER_BURST: i32 = 100;
+/// How many of them have a limit of their own. All others share ten times that of one.
+const MAX_STRANGERS: usize = 10_000;
 
 /// Places for JSON bodies of the full size, which are 2 MB. It takes 16 projects to fill them.
 const BODIES: usize = 96;
@@ -178,17 +180,10 @@ pub struct Live {
     pub finished: CancellationToken,
 }
 
-/// Takes a request out of a bucket. No rate is below one per second, so one second is enough.
-fn take(bucket: &Mutex<Bucket>, rate: Rate, who: &'static str, message: &str) -> Result<(), AqsError> {
-    if lock_unpoisoned(bucket).take(rate, Instant::now()) {
-        return Ok(());
-    }
+/// No rate is below one per second, so one second is enough.
+fn rate_limited(who: &'static str, message: &str) -> AqsError {
     counter!("aqs_rate_limited_total", "who" => who).increment(1);
-    Err(AqsError::new(ErrorCode::RateLimited, message).retry_after(1))
-}
-
-fn full(rate: Rate) -> Arc<Mutex<Bucket>> {
-    Arc::new(Mutex::new(Bucket::full(rate, Instant::now())))
+    AqsError::new(ErrorCode::RateLimited, message).retry_after(1)
 }
 
 pub struct AppState {
@@ -223,12 +218,13 @@ pub struct AppState {
     prefixes: moka::future::Cache<Uuid, Arc<str>>,
     /// Adding this up for every query would take too long.
     stored: moka::future::Cache<Uuid, Arc<Look>>,
-    rates: moka::sync::Cache<Uuid, Arc<Mutex<Bucket>>>,
+    /// Of projects and organizations.
+    rates: Rates<Uuid>,
     /// Prefixes of keys that were in the database when they were last looked up.
     known_keys: moka::sync::Cache<String, ()>,
     /// Lookups of all other keys: how many at once, and how often for each address.
     stranger_lookups: Semaphore,
-    strangers: moka::sync::Cache<String, Arc<Mutex<Bucket>>>,
+    strangers: Rates<String>,
 }
 
 pub type App = Arc<AppState>;
@@ -274,8 +270,8 @@ impl AppState {
                 .time_to_idle(Duration::from_secs(24 * 3600))
                 .build(),
             stranger_lookups: Semaphore::new(4),
-            strangers: moka::sync::Cache::builder().max_capacity(10_000).time_to_idle(Duration::from_secs(600)).build(),
-            rates: moka::sync::Cache::builder().max_capacity(10_000).time_to_idle(Duration::from_secs(3600)).build(),
+            strangers: Rates::bounded(MAX_STRANGERS, Rate::new(10 * STRANGER_RATE, 10 * STRANGER_BURST)),
+            rates: Rates::unbounded(),
             cfg,
             db,
             objects,
@@ -296,8 +292,9 @@ impl AppState {
                     None
                 } else {
                     let rate = Rate::new(STRANGER_RATE, STRANGER_BURST);
-                    let bucket = self.strangers.get_with_by_ref(addr, || full(rate));
-                    take(&bucket, rate, "stranger", "too many requests with unknown API keys")?;
+                    if !self.strangers.take(addr, rate, Instant::now()) {
+                        return Err(rate_limited("stranger", "too many requests with unknown API keys"));
+                    }
                     Some(self.stranger_lookups.acquire().await.map_err(|_| AqsError::internal())?)
                 };
                 let before = self.revocations.load(Ordering::SeqCst);
@@ -407,7 +404,10 @@ impl AppState {
     pub async fn check_rate(&self, project: Uuid) -> Result<(), AqsError> {
         let l = self.limits(project).await?;
         let rate = Rate::new(l.requests_per_second, l.request_burst);
-        take(&self.rates.get_with(project, || full(rate)), rate, "project", "too many requests for this project")
+        if self.rates.take(&project, rate, Instant::now()) {
+            return Ok(());
+        }
+        Err(rate_limited("project", "too many requests for this project"))
     }
 
     /// Organization keys have no project, and so no limits that could be changed. The highest
@@ -415,7 +415,10 @@ impl AppState {
     pub fn check_org_rate(&self, org: Uuid) -> Result<(), AqsError> {
         let l = ProjectLimits::default().capped(&self.cfg.max_limits);
         let rate = Rate::new(l.requests_per_second, l.request_burst);
-        take(&self.rates.get_with(org, || full(rate)), rate, "organization", "too many requests for this organization")
+        if self.rates.take(&org, rate, Instant::now()) {
+            return Ok(());
+        }
+        Err(rate_limited("organization", "too many requests for this organization"))
     }
 
     pub fn queue_gauge(&self) {
