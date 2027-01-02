@@ -13,6 +13,7 @@ use aqs_store::{Db, Objects, Principal, StoreResult, identity::SecretRow, quotas
 use metrics::{counter, gauge};
 use std::{
     collections::{HashMap, HashSet},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Mutex,
         atomic::{AtomicI64, AtomicU64, Ordering},
@@ -44,6 +45,7 @@ const STRANGER_RATE: i32 = 10;
 const STRANGER_BURST: i32 = 100;
 /// How many of them have a limit of their own. All others share ten times that of one.
 const MAX_STRANGERS: usize = 10_000;
+const KEY_LOOKUPS: &str = "key lookups";
 
 /// Requests per second and burst of an `admin` key that manages keys while its project is over
 /// its limit.
@@ -222,6 +224,18 @@ pub struct Live {
     pub finished: CancellationToken,
 }
 
+/// Who counts as one client. With IPv6 a client usually has a network of at least a /64, and
+/// could use another address for each request.
+fn network_of(addr: &str) -> String {
+    // Some proxies add the port.
+    let ip = addr.parse::<IpAddr>().or_else(|_| addr.parse::<SocketAddr>().map(|a| a.ip()));
+    match ip.map(|ip| ip.to_canonical()) {
+        Ok(IpAddr::V6(ip)) => Ipv6Addr::from_bits(ip.to_bits() & !u128::from(u64::MAX)).to_string() + "/64",
+        Ok(ip) => ip.to_string(),
+        Err(_) => addr.to_owned(),
+    }
+}
+
 /// No rate is below one per second, so one second is enough.
 fn rate_limited(who: &'static str, message: &str) -> AqsError {
     counter!("aqs_rate_limited_total", "who" => who).increment(1);
@@ -277,6 +291,7 @@ impl AppState {
     pub fn new(cfg: ServerConfig, db: Db, objects: Objects, secrets: Secrets) -> App {
         let cached = Duration::from_secs(10);
         let (deps_tx, deps_rx) = watch::channel((false, false));
+        counter!("aqs_busy_rejections_total", "what" => KEY_LOOKUPS).increment(0);
         Arc::new(Self {
             pool: Pool::new(Duration::from_secs(cfg.execution.warm_secs), cfg.execution.max_workers),
             results: ResultReader::new(objects.clone(), secrets.clone(), cfg.results.cache_bytes),
@@ -337,10 +352,16 @@ impl AppState {
                     None
                 } else {
                     let rate = Rate::new(STRANGER_RATE, STRANGER_BURST);
-                    if !self.strangers.take(addr, rate, Instant::now()) {
+                    if !self.strangers.take(network_of(addr).as_str(), rate, Instant::now()) {
                         return Err(rate_limited("stranger", "too many requests with unknown API keys"));
                     }
-                    Some(self.stranger_lookups.acquire().await.map_err(|_| AqsError::internal())?)
+                    let Ok(place) = timeout(GATE_WAIT, self.stranger_lookups.acquire()).await else {
+                        counter!("aqs_busy_rejections_total", "what" => KEY_LOOKUPS).increment(1);
+                        let message = "too many unknown API keys are being looked up, try again";
+                        let wait = try_again_after(Duration::ZERO);
+                        return Err(AqsError::new(ErrorCode::Unavailable, message).retry_after(wait));
+                    };
+                    Some(place.map_err(|_| AqsError::internal())?)
                 };
                 let before = self.revocations.load(Ordering::SeqCst);
                 let Some(row) = self.db.find_secret(prefix).await? else {
@@ -579,6 +600,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_ipv6_network_is_one_client() {
+        let same = |a, b| network_of(a) == network_of(b);
+        assert!(same("2001:db8:1:2::1", "2001:db8:1:2:ffff:ffff:ffff:ffff"));
+        assert!(same("2001:db8:1:2::1", "[2001:0db8:0001:0002::7]:443"));
+        assert!(!same("2001:db8:1:2::1", "2001:db8:1:3::1"));
+        assert!(same("203.0.113.7", "::ffff:203.0.113.7") && same("203.0.113.7", "203.0.113.7:51000"));
+        assert!(!same("203.0.113.7", "203.0.113.8") && !same("::ffff:203.0.113.7", "::ffff:203.0.113.8"));
+        assert!(same("unknown", "unknown") && !same("unknown", "_hidden"));
+    }
 
     #[test]
     fn short_sql_has_room_beyond_the_quota_and_only_text_fills_it() {
