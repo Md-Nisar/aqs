@@ -9,6 +9,6 @@ pub mod queries;
 pub mod quotas;
 pub mod records;
 
-pub use db::{Db, Scope, StoreError, StoreResult};
+pub use db::{Db, Scope, ServerLock, StoreError, StoreResult};
 pub use identity::Principal;
 pub use objects::Objects;

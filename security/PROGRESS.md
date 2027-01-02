@@ -37,6 +37,7 @@ The first three are older than this work. The first two showed in the `coverage`
 | `sec_04_every_read_of_a_result…` | 60 readers at once wait for a database connection. After 3 s some get `503`, and the test allows only `200` and `429`. Reproduced with 15% of one CPU. In the release build, 200 readers at once get no `503` | Fixed on `main` (#51): 20 readers, as many as there are connections |
 | `scripts/https_test.py`, new certificate files | After a reload, nginx answers some connections with the old certificate for a moment. The test went on after the first new one | Fixed in the test: it waits for 20 new ones in a row |
 | `red_team.py`, attack on AUD-04 | The server refuses it so fast that the phase could end before the first query of the victim, which counted as broken | Fixed in the script: the attack goes on for 3 s |
+| `red_team.py`, several steps | On a fast runner the key of the attacker reached its request limit, and an attack that got `429` was not tried | Fixed in the script: steps that are not about the limit wait as `Retry-After` says and try again |
 
 ## Next
 

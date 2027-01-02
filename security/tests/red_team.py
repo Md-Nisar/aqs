@@ -82,7 +82,21 @@ def connection(direct=False, timeout=60):
     return c
 
 
-def call(key, method, path, body=None, headers=None, direct=False, timeout=60):
+# Set for the steps that are not about the request limit. An attack that gets 429 was not tried, so
+# they wait as the answer says and try again.
+patient = False
+
+
+def call(*a, **kw):
+    for _ in range(20):
+        r = call_once(*a, **kw)
+        if not patient or r.code != "RATE_LIMITED":
+            break
+        time.sleep(int(r.headers["Retry-After"]))
+    return r
+
+
+def call_once(key, method, path, body=None, headers=None, direct=False, timeout=60):
     c = connection(direct, timeout)
     data = body if isinstance(body, (bytes, type(None))) else json.dumps(body)
     h = {"Content-Type": "application/json"} | ({"Authorization": f"Bearer {key}"} if key else {}) | (headers or {})
@@ -821,6 +835,7 @@ try:
     w = World()
     for step in (works, recon, smuggling, authentication, authorization, injection, uploads, browser, logic, exhaustion, containment):
         t = time.time()
+        patient = step in (injection, uploads, browser, logic)
         try:
             step(w)
         except Exception as e:  # the other steps still say something

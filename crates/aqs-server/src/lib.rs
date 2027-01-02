@@ -8,6 +8,7 @@ mod fair;
 mod housekeeping;
 mod ingest;
 mod json;
+mod only;
 mod paced;
 mod pool;
 mod rates;
@@ -67,6 +68,8 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
     let db = Db::connect(&cfg.database.url, cfg.database.max_connections).await.context("PostgreSQL")?;
     db.check_role().await?;
     db.check_schema().await?;
+    let lock_wait = Duration::from_secs(cfg.database.lock_wait_secs);
+    let lock = only::acquire(&db, lock_wait).await?;
     db.ensure_partitions(3).await?;
 
     let app = AppState::new(cfg, db, objects, secrets);
@@ -118,9 +121,14 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
     let serve = axum::serve(api, api::router(app.clone()).into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(stop.clone().cancelled_owned());
     let grace = Duration::from_secs(app.cfg.shutdown_grace_secs);
+    // Until the process ends, also while it finishes its work. When another server has taken
+    // over, that one has already marked the running queries as failed, so stop at once.
+    let db = app.db.clone();
+    let only = tokio::spawn(async move { only::keep(&db, lock, lock_wait).await });
     tokio::select! {
         r = serve => r?,
         () = async { stop.cancelled().await; tokio::time::sleep(grace).await } => {}
+        e = only => return Err(e?),
     }
     // Let running work finish; the next start marks the rest as retryable.
     app.tasks.close();

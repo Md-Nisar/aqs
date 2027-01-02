@@ -335,3 +335,66 @@ async fn retention_keeps_pace() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
+
+/// Sessions of servers that hold the lock on this database.
+const LOCKS: &str = "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted
+    AND database = (SELECT oid FROM pg_database WHERE datname = current_database())";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_server_on_the_same_database_does_not_start() {
+    let s = Stack::with(1, &[("AQS_DATABASE__LOCK_WAIT_SECS", "2")]).await;
+    let a = s.project("a").await;
+    let id = a.submit(SLOW).await;
+    a.wait_state(&id, "RUNNING").await;
+
+    let second = tokio::task::spawn_blocking({
+        let mut c = s.second_server();
+        move || c.output().unwrap()
+    });
+    let second = tokio::time::timeout(Duration::from_secs(20), second).await.expect("it runs").unwrap();
+    let said = String::from_utf8_lossy(&second.stderr).into_owned();
+    assert!(!second.status.success() && said.contains("another AQS server uses this database"), "{said}");
+    // The running query did not notice.
+    let v = a.get(&format!("/v1/queries/{id}")).await.ok(200);
+    assert_ne!(v["state"], "FAILED", "{v}");
+    a.post(&format!("/v1/queries/{id}/cancel"), json!({})).await;
+    assert_eq!(a.wait_final(&id).await["state"], "CANCELLED");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_keeps_others_out_after_its_connection_was_lost_or_stops() {
+    let mut s = Stack::with(1, &[("AQS_DATABASE__LOCK_WAIT_SECS", "2")]).await;
+    let a = s.project("a").await;
+    let first = s.sql::<i32>(LOCKS).await;
+    assert_eq!(first.len(), 1);
+    s.execute(&format!("SELECT pg_terminate_backend({})", first[0])).await;
+    let until = Instant::now() + Duration::from_secs(15);
+    while s.sql::<i32>(LOCKS).await.first().is_none_or(|pid| *pid == first[0]) {
+        assert!(Instant::now() < until, "the lock was not taken again");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(a.rows("SELECT 1").await, json!([[1]]));
+
+    // Another one is faster: this one must stop, and say that it failed.
+    let other = "DO $$ BEGIN PERFORM pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory'
+        AND database = (SELECT oid FROM pg_database WHERE datname = current_database());
+        PERFORM pg_advisory_xact_lock(x'6171732d73657276'::bigint); PERFORM pg_sleep(20); END $$";
+    let stopped = async {
+        let until = Instant::now() + Duration::from_secs(18);
+        loop {
+            if let Some(code) = s.server.as_mut().unwrap().ended() {
+                return code;
+            }
+            assert!(Instant::now() < until, "it still runs");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let (admin, other) = (s.admin_db.clone(), other.to_owned());
+    let holder = tokio::spawn(async move {
+        use sqlx::{Connection, Executor};
+        let mut c = sqlx::PgConnection::connect(&admin).await.unwrap();
+        let _ = c.execute(sqlx::AssertSqlSafe(other)).await;
+    });
+    assert_eq!(stopped.await, 1);
+    holder.abort();
+}
