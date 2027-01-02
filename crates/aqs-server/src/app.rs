@@ -69,6 +69,8 @@ const LISTS_PER_PROJECT: usize = 2;
 const SMALL_SQL: usize = 64 << 10;
 /// How much such text a project can store beyond its quota.
 const SMALL_SQL_BEYOND_QUOTA: i64 = 64 << 20;
+/// The same for results that are small enough to be kept with their query.
+const SMALL_RESULTS_BEYOND_QUOTA: i64 = 256 << 20;
 
 const GATE_WAIT: Duration = Duration::from_secs(5);
 
@@ -153,29 +155,56 @@ impl Gate {
 }
 
 /// Signals of a job that is queued or running in this process.
-/// What a project stored when we last looked, and the text of queries accepted since then.
+/// What a project stored when we last looked, and what was accepted since then. When its storage
+/// is full, short SQL and small results have some more room each, so that it can still read its
+/// data. Each fills only its own room: a project must not lose it because of the other one, or
+/// because its quota is now below its data.
 struct Look {
     stored: Stored,
     text: AtomicI64,
+    results: AtomicI64,
 }
 
 impl Look {
-    fn total(&self) -> i64 {
-        self.stored.total().saturating_add(self.text.load(Ordering::Relaxed))
+    fn new(stored: Stored) -> Self {
+        Self { stored, text: AtomicI64::new(0), results: AtomicI64::new(0) }
     }
 
-    /// Counts the text of a query, if there is room for it. Without room, short SQL has some
-    /// more, so that a full project can still read its data. Only text counts there: a project
-    /// must not lose it because of its results, or because its quota is now below its data.
+    fn text(&self) -> i64 {
+        self.stored.sql.saturating_add(self.text.load(Ordering::Relaxed))
+    }
+
+    fn results(&self) -> i64 {
+        self.stored.results.saturating_add(self.results.load(Ordering::Relaxed))
+    }
+
+    fn files(&self) -> i64 {
+        Stored { results: 0, sql: 0, ..self.stored }.total()
+    }
+
+    /// How much of `part`, which is the text or the results, does not fit into the quota.
+    fn beyond(&self, part: i64, limit: i64) -> i64 {
+        self.files().saturating_add(part).saturating_sub(limit).min(part)
+    }
+
+    /// Counts the text of a query, if there is room for it.
     fn add_text(&self, bytes: usize, limit: i64) -> bool {
         let fits = |added: i64| {
             let added = added.saturating_add(bytes as i64);
-            let total = self.stored.total().saturating_add(added);
             let text = self.stored.sql.saturating_add(added);
-            let beyond = total.saturating_sub(self.stored.results).saturating_sub(limit).min(text);
-            (total <= limit || bytes <= SMALL_SQL && beyond <= SMALL_SQL_BEYOND_QUOTA).then_some(added)
+            let total = self.files().saturating_add(self.results()).saturating_add(text);
+            let small = bytes <= SMALL_SQL && self.beyond(text, limit) <= SMALL_SQL_BEYOND_QUOTA;
+            (total <= limit || small).then_some(added)
         };
         self.text.try_update(Ordering::Relaxed, Ordering::Relaxed, fits).is_ok()
+    }
+
+    /// How large the next result may be. A small one has up to `small` bytes.
+    fn room_for_result(&self, small: usize, limit: i64) -> Option<u64> {
+        let total = self.files().saturating_add(self.results()).saturating_add(self.text());
+        let left = u64::try_from(limit.saturating_sub(total)).unwrap_or(0);
+        let small = if self.beyond(self.results(), limit) < SMALL_RESULTS_BEYOND_QUOTA { small as u64 } else { 0 };
+        Some(left.max(small)).filter(|room| *room > 0)
     }
 }
 
@@ -383,18 +412,24 @@ impl AppState {
         if left > 0 { Ok(Some(left as u64)) } else { Err(self.storage_full(limit)) }
     }
 
-    /// The same for results, up to 10 seconds old. Small results always fit, so that a full
-    /// project can still read its data.
+    /// The same for results, up to 10 seconds old.
     pub async fn room_for_result(&self, project: Uuid) -> Result<Option<u64>, AqsError> {
         let Some(limit) = self.limits(project).await?.max_stored_bytes else { return Ok(None) };
-        let total = self.stored(project).await?.total();
-        let left = u64::try_from(limit.saturating_sub(total)).unwrap_or(0);
-        Ok(Some(left.max(self.cfg.results.inline_bytes as u64)))
+        let room = self.stored(project).await?.room_for_result(self.cfg.results.inline_bytes, limit);
+        room.map(Some).ok_or_else(|| self.storage_full(limit))
+    }
+
+    /// Counts a result until the next look, so that results that come quickly do not all fit
+    /// into the same room. One that the last look has already seen counts twice until then.
+    pub async fn count_result(&self, project: Uuid, bytes: i64) {
+        if let Some(look) = self.stored.get(&project).await {
+            look.results.fetch_add(bytes, Ordering::Relaxed);
+        }
     }
 
     /// What a project stores, up to 10 seconds old. Requests at the same time share one look.
     async fn stored(&self, project: Uuid) -> Result<Arc<Look>, AqsError> {
-        let load = async { Ok(Arc::new(Look { stored: self.db.stored(project).await?, text: AtomicI64::new(0) })) };
+        let load = async { Ok(Arc::new(Look::new(self.db.stored(project).await?))) };
         self.stored.try_get_with(project, load).await.map_err(|e: Arc<AqsError>| (*e).clone())
     }
 
@@ -535,10 +570,7 @@ mod tests {
     #[test]
     fn short_sql_has_room_beyond_the_quota_and_only_text_fills_it() {
         const MB: i64 = 1 << 20;
-        let look = |current, results, sql| Look {
-            stored: Stored { current, replaced: 0, uploads: 0, results, sql },
-            text: AtomicI64::new(0),
-        };
+        let look = |current, results, sql| Look::new(Stored { current, replaced: 0, uploads: 0, results, sql });
         let (short, long) = (SMALL_SQL, SMALL_SQL + 1);
         // All text fits while there is room.
         assert!(look(0, 0, 0).add_text(long, MB));
@@ -551,7 +583,31 @@ mod tests {
         // 64 MB beyond the quota, also for text that was accepted since the last look.
         let l = look(MB, 0, 0);
         assert_eq!((0..2000).filter(|_| l.add_text(short, MB)).count(), 1024);
-        assert_eq!(l.total(), 65 * MB);
+        assert_eq!(l.text(), 64 * MB);
         assert!(!look(0, 0, 65 * MB).add_text(1, MB));
+    }
+
+    #[test]
+    fn small_results_have_room_beyond_the_quota_and_only_results_fill_it() {
+        const MB: i64 = 1 << 20;
+        let look = |current, results, sql| Look::new(Stored { current, replaced: 0, uploads: 0, results, sql });
+        let room = |l: Look, limit: i64| l.room_for_result(MB as usize, limit);
+        assert_eq!(room(look(0, 0, 0), 10 * MB), Some(10 << 20));
+        assert_eq!(room(look(10 * MB, 0, 0), 10 * MB), Some(1 << 20));
+        // Text, or data from before the quota was lowered, do not use up the room of the results.
+        assert_eq!(room(look(0, 0, 1000 * MB), MB), Some(1 << 20));
+        assert_eq!(room(look(1000 * MB, 10 * MB, 0), MB), Some(1 << 20));
+        // Results within the quota do not either.
+        assert_eq!(room(look(50 * MB, 950 * MB, 0), 1000 * MB), Some(1 << 20));
+        // 256 MB beyond the quota, also for results that were saved since the last look.
+        let l = look(MB, 0, 0);
+        let saved = (0..1000).take_while(|_| {
+            let fits = l.room_for_result(MB as usize, MB).is_some();
+            l.results.fetch_add(MB, Ordering::Relaxed);
+            fits
+        });
+        assert_eq!(saved.count(), 256);
+        // That leaves the room of the text alone.
+        assert!(l.add_text(SMALL_SQL, MB) && !l.add_text(SMALL_SQL + 1, MB));
     }
 }
