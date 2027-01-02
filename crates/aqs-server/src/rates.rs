@@ -1,6 +1,13 @@
 //! How many requests may come, and how fast.
 
-use std::time::Instant;
+use crate::app::lock_unpoisoned;
+use std::{
+    borrow::Borrow,
+    collections::HashMap,
+    hash::Hash,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 /// Requests per second in the long run, and how many at once after a pause.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -17,14 +24,14 @@ impl Rate {
 
 /// Each request takes one token. They come back at the rate, up to the burst.
 #[derive(Debug)]
-pub struct Bucket {
+struct Bucket {
     rate: Rate,
     tokens: f64,
     at: Instant,
 }
 
 impl Bucket {
-    pub fn full(rate: Rate, now: Instant) -> Self {
+    fn full(rate: Rate, now: Instant) -> Self {
         Self { rate, tokens: rate.burst, at: now }
     }
 
@@ -38,13 +45,78 @@ impl Bucket {
         self.rate = rate;
     }
 
-    pub fn take(&mut self, rate: Rate, now: Instant) -> bool {
+    /// A full bucket is as good as a new one.
+    fn is_full(&self, now: Instant) -> bool {
+        let passed = now.saturating_duration_since(self.at).as_secs_f64();
+        self.tokens + passed * self.rate.per_second >= self.rate.burst
+    }
+
+    fn take(&mut self, rate: Rate, now: Instant) -> bool {
         self.refill(rate, now);
         let ok = self.tokens >= 1.0;
         if ok {
             self.tokens -= 1.0;
         }
         ok
+    }
+}
+
+/// Below this number of buckets it is not worth looking for full ones.
+const FEW: usize = 1024;
+
+/// A bucket for everyone who sends requests. Only full ones are removed, because anyone else
+/// would start again with a full one.
+pub struct Rates<K> {
+    /// At most this many buckets. Who comes when there is no more room shares `others`.
+    max: usize,
+    others: Option<Rate>,
+    buckets: Mutex<Buckets<K>>,
+}
+
+struct Buckets<K> {
+    all: HashMap<K, Bucket>,
+    others: Option<Bucket>,
+    /// The next number of buckets at which to look for full ones, and when at the earliest.
+    sweep_at: usize,
+    sweep_after: Option<Instant>,
+}
+
+impl<K: Hash + Eq> Rates<K> {
+    /// For keys of which there cannot be too many, like projects.
+    pub fn unbounded() -> Self {
+        Self::new(usize::MAX, None)
+    }
+
+    /// For keys that anyone can make up. `others` is the rate of all who do not fit together.
+    pub fn bounded(max: usize, others: Rate) -> Self {
+        Self::new(max, Some(others))
+    }
+
+    fn new(max: usize, others: Option<Rate>) -> Self {
+        let buckets = Buckets { all: HashMap::new(), others: None, sweep_at: FEW.min(max), sweep_after: None };
+        Self { max, others, buckets: Mutex::new(buckets) }
+    }
+
+    /// Whether one more request of `key` may come now.
+    pub fn take<Q>(&self, key: &Q, rate: Rate, now: Instant) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ToOwned<Owned = K> + ?Sized,
+    {
+        let mut b = lock_unpoisoned(&self.buckets);
+        if let Some(bucket) = b.all.get_mut(key) {
+            return bucket.take(rate, now);
+        }
+        // Looking at all of them takes a while, so not for every request when none are full.
+        if b.all.len() >= b.sweep_at && b.sweep_after.is_none_or(|t| now >= t) {
+            b.all.retain(|_, bucket| !bucket.is_full(now));
+            b.sweep_at = (2 * b.all.len()).max(FEW).min(self.max);
+            b.sweep_after = Some(now + Duration::from_secs(1));
+        }
+        if let Some(others) = self.others.filter(|_| b.all.len() >= self.max) {
+            return b.others.get_or_insert_with(|| Bucket::full(others, now)).take(others, now);
+        }
+        b.all.entry(key.to_owned()).or_insert_with(|| Bucket::full(rate, now)).take(rate, now)
     }
 }
 
@@ -71,6 +143,35 @@ mod tests {
         assert_eq!(burst(&mut b, rate, after, 20), 5);
         assert_eq!(burst(&mut b, rate, start, 20), 0);
         assert_eq!(burst(&mut b, rate, after, 20), 0);
+    }
+
+    #[test]
+    fn a_full_store_forgets_nobody_who_is_over_the_limit() {
+        let (rate, others, start) = (Rate::new(1, 2), Rate::new(1, 10), Instant::now());
+        let rates = Rates::<u32>::bounded(5000, others);
+        let take = |k: u32, at: Instant| rates.take(&k, rate, at);
+        for k in 0..5000 {
+            assert!(take(k, start) && take(k, start) && !take(k, start), "{k}");
+        }
+        // No bucket is full, so nobody new fits. They share one, and the others keep theirs.
+        assert_eq!((5000..50_000).filter(|k| take(*k, start)).count(), 10);
+        assert!((0..5000).all(|k| !take(k, start)));
+        assert_eq!(lock_unpoisoned(&rates.buckets).all.len(), 5000);
+        // One has sent a request since. Only its bucket is not full after two seconds.
+        let later = start + Duration::from_secs(1);
+        assert!(take(7, later) && !take(7, later));
+        let later = start + Duration::from_secs(2);
+        assert!(take(50_000, later) && take(50_000, later) && !take(50_000, later));
+        assert_eq!(lock_unpoisoned(&rates.buckets).all.len(), 2);
+        assert!(take(7, later) && !take(7, later));
+    }
+
+    #[test]
+    fn projects_always_have_a_bucket_of_their_own() {
+        let (rate, start) = (Rate::new(1, 1), Instant::now());
+        let rates = Rates::<u32>::unbounded();
+        assert!((0..20_000).all(|k| rates.take(&k, rate, start)));
+        assert!((0..20_000).all(|k| !rates.take(&k, rate, start)));
     }
 
     #[test]
