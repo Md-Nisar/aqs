@@ -8,7 +8,7 @@ use crate::{
     results::ResultReader,
     secrets::{Secrets, digest, key_prefix, same},
 };
-use aqs_core::{AqsError, ErrorCode, ProjectLimits};
+use aqs_core::{AqsError, ErrorCode, ProjectLimits, Role};
 use aqs_store::{Db, Objects, Principal, StoreResult, identity::SecretRow, quotas::Stored, records::Usage};
 use metrics::{counter, gauge};
 use std::{
@@ -44,6 +44,11 @@ const STRANGER_RATE: i32 = 10;
 const STRANGER_BURST: i32 = 100;
 /// How many of them have a limit of their own. All others share ten times that of one.
 const MAX_STRANGERS: usize = 10_000;
+
+/// Requests per second and burst of an `admin` key that manages keys while its project is over
+/// its limit.
+const KEY_MANAGEMENT_RATE: i32 = 1;
+const KEY_MANAGEMENT_BURST: i32 = 20;
 
 /// Places for JSON bodies of the full size, which are 2 MB. It takes 16 projects to fill them.
 const BODIES: usize = 96;
@@ -218,8 +223,10 @@ pub struct AppState {
     prefixes: moka::future::Cache<Uuid, Arc<str>>,
     /// Adding this up for every query would take too long.
     stored: moka::future::Cache<Uuid, Arc<Look>>,
-    /// Of projects and organizations.
+    /// Of projects, organizations and their keys.
     rates: Rates<Uuid>,
+    /// Of `admin` keys for the management of keys, when their project is over its limit.
+    key_management: Rates<Uuid>,
     /// Prefixes of keys that were in the database when they were last looked up.
     known_keys: moka::sync::Cache<String, ()>,
     /// Lookups of all other keys: how many at once, and how often for each address.
@@ -272,6 +279,7 @@ impl AppState {
             stranger_lookups: Semaphore::new(4),
             strangers: Rates::bounded(MAX_STRANGERS, Rate::new(10 * STRANGER_RATE, 10 * STRANGER_BURST)),
             rates: Rates::unbounded(),
+            key_management: Rates::unbounded(),
             cfg,
             db,
             objects,
@@ -342,7 +350,9 @@ impl AppState {
         l.validate(&self.cfg.max_limits)?;
         self.db.set_limits(project, l).await?;
         self.limits.invalidate(&project).await;
-        lock_unpoisoned(&self.queue).set_limits(project, l);
+        let l = l.clone().capped(&self.cfg.max_limits);
+        self.rates.change(&project, Rate::new(l.requests_per_second, l.request_burst), Instant::now());
+        lock_unpoisoned(&self.queue).set_limits(project, &l);
         self.queue_changed.notify_one();
         Ok(())
     }
@@ -400,11 +410,18 @@ impl AppState {
         quota_exceeded("storage", aqs_store::quotas::storage_full(limit))
     }
 
-    /// Per-project request rate. Keyed by project, not by address.
-    pub async fn check_rate(&self, project: Uuid) -> Result<(), AqsError> {
+    /// The request rate of a project, which its keys share. `manages_keys` is for requests that
+    /// manage keys: they have some room of their own, so that an `admin` key can always revoke
+    /// the keys that use up the limit.
+    pub async fn check_rate(&self, project: Uuid, caller: &Principal, manages_keys: bool) -> Result<(), AqsError> {
         let l = self.limits(project).await?;
         let rate = Rate::new(l.requests_per_second, l.request_burst);
-        if self.rates.take(&project, rate, Instant::now()) {
+        let now = Instant::now();
+        if self.rates.take_part(&project, &caller.key_id, rate, now) {
+            return Ok(());
+        }
+        let own = Rate::new(KEY_MANAGEMENT_RATE, KEY_MANAGEMENT_BURST);
+        if manages_keys && caller.role == Role::Admin && self.key_management.take(&caller.key_id, own, now) {
             return Ok(());
         }
         Err(rate_limited("project", "too many requests for this project"))
@@ -412,10 +429,10 @@ impl AppState {
 
     /// Organization keys have no project, and so no limits that could be changed. The highest
     /// rate that the operator allows holds for them too.
-    pub fn check_org_rate(&self, org: Uuid) -> Result<(), AqsError> {
+    pub fn check_org_rate(&self, org: Uuid, key: Uuid) -> Result<(), AqsError> {
         let l = ProjectLimits::default().capped(&self.cfg.max_limits);
         let rate = Rate::new(l.requests_per_second, l.request_burst);
-        if self.rates.take(&org, rate, Instant::now()) {
+        if self.rates.take_part(&org, &key, rate, Instant::now()) {
             return Ok(());
         }
         Err(rate_limited("organization", "too many requests for this organization"))

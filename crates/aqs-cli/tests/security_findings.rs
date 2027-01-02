@@ -380,7 +380,8 @@ async fn sec_07_the_highest_request_rate_holds_for_organization_keys() {
     let most = 5 + t.elapsed().as_secs() as usize + 1;
     let ok = answers.iter().filter(|r| r.status == 200).count();
     println!("SEC-07: {ok} of 60 requests of an organization key, at most {most} allowed");
-    assert!((5..=most).contains(&ok), "{ok} requests, at most {most} allowed");
+    // One key leaves one of the five to others.
+    assert!((4..=most).contains(&ok), "{ok} requests, at most {most} allowed");
     assert!(answers.iter().all(|r| matches!(r.status.as_u16(), 200 | 429)));
 }
 

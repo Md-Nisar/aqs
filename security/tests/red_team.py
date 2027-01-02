@@ -93,7 +93,10 @@ def call(key, method, path, body=None, headers=None, direct=False, timeout=60):
         if data is not None:
             data = data.encode() if isinstance(data, str) else data
             c.putheader("Content-Length", str(len(data)))
-        c.endheaders(data)
+        try:
+            c.endheaders(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # The server refused the body before it had all of it. The answer says why.
         return Reply(c.getresponse())
     finally:
         c.close()
@@ -511,8 +514,8 @@ def logic(w):
     assert call(w.org_b, "PUT", f"/v1/projects/{w.b_id}/limits", limits | {"max_queued": 5, "max_running": 1, "requests_per_second": 1000, "request_burst": 1000, "max_stored_bytes": 3_000_000}).status == 200
     time.sleep(1)
     slow = "SELECT count(*) FROM range(100000000000) a"
-    got = collections.Counter(r.status for r in parallel(150, lambda _: call(w.b, "POST", "/v1/queries", {"sql": slow, "timeout_ms": 8000}, direct=True)))
-    attack("150 queries at once into a queue of 5", got[202] + got[200] + got[201] <= 7 and got[429] > 100, dict(got))
+    got = collections.Counter(r.code or r.status for r in parallel(150, lambda _: call(w.b, "POST", "/v1/queries", {"sql": slow, "timeout_ms": 8000}, direct=True)))
+    attack("150 queries at once into a queue of 5", got[202] + got[200] + got[201] <= 7 and got["QUEUE_FULL"] > 100, dict(got))
     got = collections.Counter(r.status for r in parallel(20, lambda i: call(w.b, "PUT", f"/v1/datasets/mine/files/r{i}.csv", b"x" * 1_000_000, direct=True), 20))
     used = call(w.b, "GET", "/v1/quotas").v["stored_bytes_total"]
     attack("20 uploads of 1 MB at once into a quota of 3 MB", used <= 3_000_000 and got[403] >= 17, f"{dict(got)}, {used} bytes stored")

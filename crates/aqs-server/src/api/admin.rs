@@ -145,7 +145,9 @@ pub async fn list_keys(State(app): State<App>, caller: Caller, Params(p): Params
     let limit = list_limit(p.limit);
     let project = caller.project()?;
     let read = move |db: Db| async move { db.list_keys(project, p.after, limit + 1).await };
-    let (all, _place) = read_list(&app, &caller, read).await?;
+    // In places of this key: others could hold those of the project, and an admin who wants to
+    // revoke such a key has to find it first.
+    let (all, _place) = gated(&app, &app.lists, caller.principal.key_id, read).await?;
     let (keys, next) = first_page(all, limit, |k| k.id);
     sized_json(&app, &caller, StatusCode::OK, &KeyList { keys, next }).await
 }

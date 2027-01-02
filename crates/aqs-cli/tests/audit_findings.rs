@@ -394,13 +394,17 @@ async fn aud_07_lists_of_one_project_do_not_take_every_database_connection() {
         async move { a.get("/v1/queries?state=FAILED").await.status.as_u16() }
     })));
     sleep(Duration::from_millis(300)).await;
-    let running = running(&s, "FROM queries").await;
+    let mut most = 0;
+    for _ in 0..10 {
+        most = most.max(running(&s, "ORDER BY created_at DESC, id DESC LIMIT").await);
+        sleep(Duration::from_millis(50)).await;
+    }
     let (failed, worst) = ten_requests(&b).await;
     let statuses = attack.await.unwrap();
     println!(
-        "AUD-07: during 100 slow lists: {running} run at once; of another project, {failed} of 10 requests failed, slowest {worst:?}"
+        "AUD-07: during 100 slow lists: {most} run at once; of another project, {failed} of 10 requests failed, slowest {worst:?}"
     );
-    assert!((1..=2).contains(&running), "{running} lists of one project");
+    assert!((1..=2).contains(&most), "{most} lists of one project");
     assert!(failed == 0 && worst < Duration::from_secs(1), "{failed} failed, slowest {worst:?}");
     assert!(statuses.contains(&200) && statuses.iter().all(|s| matches!(s, 200 | 429)), "{statuses:?}");
 }
