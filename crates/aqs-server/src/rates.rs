@@ -25,11 +25,6 @@ impl Rate {
     fn part(self) -> Self {
         Self { per_second: self.per_second / 5.0, burst: (self.burst / 5.0).max(1.0) }
     }
-
-    /// What those who have used up their part leave to others. Nothing when the burst is 1.
-    fn reserve(self) -> f64 {
-        (self.burst / 5.0).ceil().min(self.burst - 1.0)
-    }
 }
 
 /// Each request takes one token. They come back at the rate, up to the burst.
@@ -37,12 +32,15 @@ impl Rate {
 struct Bucket {
     rate: Rate,
     tokens: f64,
+    /// The most tokens that there can have been so far. After a raise of the limit this is less
+    /// than the new burst until the bucket has filled up.
+    most: f64,
     at: Instant,
 }
 
 impl Bucket {
     fn full(rate: Rate, now: Instant) -> Self {
-        Self { rate, tokens: rate.burst, at: now }
+        Self { rate, tokens: rate.burst, most: rate.burst, at: now }
     }
 
     /// A new rate holds from now on. It never adds tokens: otherwise changing it again and
@@ -51,6 +49,7 @@ impl Bucket {
         // Threads can come here in another order than they looked at the clock.
         let passed = now.saturating_duration_since(self.at).as_secs_f64();
         self.tokens = (self.tokens + passed * self.rate.per_second).min(self.rate.burst).min(rate.burst);
+        self.most = self.most.min(rate.burst).max(self.tokens);
         self.at = self.at.max(now);
         self.rate = rate;
     }
@@ -61,14 +60,20 @@ impl Bucket {
         self.tokens + passed * self.rate.per_second >= self.rate.burst
     }
 
-    /// Whether it has a token and `reserve` more.
-    fn has(&mut self, reserve: f64, rate: Rate, now: Instant) -> bool {
+    fn has_one(&mut self, rate: Rate, now: Instant) -> bool {
         self.refill(rate, now);
-        self.tokens >= 1.0 + reserve
+        self.tokens >= 1.0
+    }
+
+    /// The same for those who have used up their part. They leave a fifth to others, or nothing
+    /// when the burst is 1.
+    fn has_one_to_spare(&mut self, rate: Rate, now: Instant) -> bool {
+        self.refill(rate, now);
+        self.tokens >= 1.0 + (self.most / 5.0).ceil().min(self.most - 1.0)
     }
 
     fn take(&mut self, rate: Rate, now: Instant) -> bool {
-        let ok = self.has(0.0, rate, now);
+        let ok = self.has_one(rate, now);
         if ok {
             self.tokens -= 1.0;
         }
@@ -134,13 +139,20 @@ impl<K: Hash + Eq> Rates<K> {
         let mut b = lock_unpoisoned(&self.buckets);
         let part = rate.part();
         let (bucket, part) = self.bucket(&mut b, member, part, now);
-        let within = bucket.has(0.0, part, now);
+        let within = bucket.has_one(part, now);
         let (bucket, rate) = self.bucket(&mut b, group, rate, now);
-        let ok = bucket.has(if within { 0.0 } else { rate.reserve() }, rate, now) && bucket.take(rate, now);
+        let ok = (within || bucket.has_one_to_spare(rate, now)) && bucket.take(rate, now);
         if ok && within {
             self.bucket(&mut b, member, part, now).0.take(part, now);
         }
         ok
+    }
+
+    /// Makes `rate` hold from now on, and not only from the next request on.
+    pub fn change(&self, key: &K, rate: Rate, now: Instant) {
+        if let Some(bucket) = lock_unpoisoned(&self.buckets).all.get_mut(key) {
+            bucket.refill(rate, now);
+        }
     }
 
     /// The bucket of `key`, and the rate that holds for it.
@@ -229,6 +241,22 @@ mod tests {
         // With a burst of 1 there is nothing to leave.
         let small = Rate::new(1, 1);
         assert!(rates.take_part(&10, &11, small, start) && !rates.take_part(&10, &11, small, start));
+    }
+
+    #[test]
+    fn a_higher_limit_does_not_slow_a_lone_member_down() {
+        let (low, high, start) = (Rate::new(50, 100), Rate::new(50, 5000), Instant::now());
+        let rates = Rates::<u32>::unbounded();
+        assert!(rates.take_part(&0, &1, low, start));
+        // The bucket has far less than a fifth of the new burst. 100 tries each second, for 20 seconds.
+        let got = (0..2000).filter(|i| rates.take_part(&0, &1, high, start + Duration::from_millis(10 * i))).count();
+        assert!((1060..=1100).contains(&got), "{got}");
+        // Others still find what was kept for them before.
+        let at = start + Duration::from_secs(20);
+        assert!((18..=21).contains(&(0..100).filter(|_| rates.take_part(&0, &2, high, at)).count()));
+        // After a pause the new burst is there, and a fifth of it is kept.
+        let later = at + Duration::from_secs(200);
+        assert_eq!((0..9000).filter(|_| rates.take_part(&0, &1, high, later)).count(), 4000);
     }
 
     #[test]

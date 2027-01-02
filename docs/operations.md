@@ -55,7 +55,7 @@ Workers read `AQS_WORKER__MEMORY_MB`, `__THREADS`, `__SPILL_MB`, `__SPILL_DIR`, 
 
 **With several organizations, set at least `MAX_RUNNING`, `WEIGHT` and the two quotas.** With the defaults one of them can take nearly all workers. A lower maximum also holds for limits that were saved before. It counts for each project, and an organization can create more projects. `org_admin` keys themselves get 50 requests per second with a burst of 100, or these maximums if they are lower.
 
-**All keys of a project share its request limit,** and all `org_admin` keys share that of the organization. A fifth of the limit is kept for keys that use little of it. So one key alone gets the whole `requests_per_second`, but only 80% of `request_burst` at once, and a busy key does not lock out the others. With a burst of 1 there is nothing to keep. `admin` keys can list, create, rotate and revoke keys also when their project is over the limit, 20 times at once and then once per second.
+**All keys of a project share its request limit,** and all `org_admin` keys share that of the organization. A fifth of the limit is kept for keys that use little of it. So one key alone gets the whole `requests_per_second`, but only 80% of `request_burst` at once, and a busy key does not lock out the others. With a burst of 1 there is nothing to keep. A higher limit works at once, but the larger burst has to fill up first. `admin` keys can list, create, rotate and revoke keys also when their project is over the limit, 20 times at once and then once per second.
 
 ## Sizing
 

@@ -599,6 +599,22 @@ async fn changing_the_request_rate_adds_no_requests() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_higher_request_rate_works_from_the_change_on() {
+    let s = Stack::start(0).await;
+    let a = s.project("a").await;
+    s.set_limits(&a, json!({ "requests_per_second": 1, "request_burst": 5 })).await;
+    let many = async |n: usize| {
+        let answers = futures_util::future::join_all((0..n).map(|_| a.get("/v1/limits"))).await;
+        answers.iter().filter(|r| r.status == 200).count()
+    };
+    assert!(many(20).await < 10);
+    s.set_limits(&a, json!({ "requests_per_second": 1000, "request_burst": 1000 })).await;
+    // No request comes in this time, and still it counts.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(many(300).await, 300);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_busy_key_does_not_lock_out_the_others() {
     let s = Stack::start(0).await;
     let a = s.project("a").await;

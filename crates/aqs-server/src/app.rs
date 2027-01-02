@@ -350,7 +350,9 @@ impl AppState {
         l.validate(&self.cfg.max_limits)?;
         self.db.set_limits(project, l).await?;
         self.limits.invalidate(&project).await;
-        lock_unpoisoned(&self.queue).set_limits(project, l);
+        let l = l.clone().capped(&self.cfg.max_limits);
+        self.rates.change(&project, Rate::new(l.requests_per_second, l.request_burst), Instant::now());
+        lock_unpoisoned(&self.queue).set_limits(project, &l);
         self.queue_changed.notify_one();
         Ok(())
     }
