@@ -278,6 +278,11 @@ async fn queue_limit_rate_limit_and_noisy_neighbour() {
     let r = noisy.post("/v1/queries", json!({ "sql": "SELECT 1" })).await;
     assert!(r.headers.contains_key("retry-after"));
     assert_eq!(r.fails(429, "QUEUE_FULL")["error"]["retryable"], true);
+    // The longer the running query takes, the longer the wait for a place.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let r = noisy.post("/v1/queries", json!({ "sql": "SELECT 1" })).await;
+    let wait: u64 = r.headers["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((4..=20).contains(&wait), "{wait}");
 
     // A full queue next door does not matter.
     for _ in 0..5 {

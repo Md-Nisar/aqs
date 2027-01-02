@@ -71,7 +71,8 @@ The full contract is at `/v1/openapi.json` and in [docs/openapi.json](docs/opena
 - **Errors say whether to retry:** `retryable`, plus a `Retry-After` header where waiting helps.
 - **One row may have at most 16 MB, and about 8 MB as JSON.** A larger row fails the query with `RESULT_TOO_LARGE`; one too large only for JSON can still be read as Arrow.
 - **Cast `UHUGEINT` and `TIMETZ` results to `VARCHAR`.** They have no exact form in Arrow, so they are refused.
-- **Repeat a request after `429 RATE_LIMITED`.** A project can have 8 uploads and 8 large result reads open at once.
+- **Repeat a request after `429` and `503`,** but not at once. Wait for the seconds in `Retry-After`. If the next try fails too, double the wait each time, up to a minute, and add a random part so that your clients do not all come back together. Give up after a few tries. To repeat `POST /v1/queries` safely, send an `Idempotency-Key`.
+- **`GET /v1/limits` shows the limits of a project.** All its keys share `requests_per_second`. It can have 8 uploads and 8 large result reads open at once.
 - **Lists come in pages** of at most 1,000 entries: pass `next` as `before` for queries, versions and the audit log, and as `after` for the others.
 - **Names and types of the columns of a result** may have 1 MB together.
 - **Give keys an end** with `expires_in_secs`, above all those for people and CI. Such a key cannot make or rotate one that works for longer, so its successor comes from an admin key without an end.

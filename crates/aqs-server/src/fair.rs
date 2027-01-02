@@ -42,6 +42,8 @@ struct Group<T> {
     turn_ends: Option<Instant>,
     /// With the time each one started.
     running: Vec<(Uuid, Instant)>,
+    /// Seconds that the last jobs ran, on average. The latest counts most.
+    usual: Option<f64>,
     /// Admitted but still being saved.
     reserved: usize,
     queue: VecDeque<Entry<T>>,
@@ -55,6 +57,7 @@ impl<T> Group<T> {
             charged: 0.0,
             turn_ends: None,
             running: vec![],
+            usual: None,
             reserved: 0,
             queue: VecDeque::new(),
         }
@@ -105,6 +108,15 @@ impl<T> FairQueue<T> {
         }
         g.reserved += 1;
         true
+    }
+
+    /// How long it takes until one of the project's jobs ends and makes room, as far as its
+    /// last jobs tell. The jobs that run now may all take longer than those did.
+    pub fn wait_for_room(&self, project: Uuid, now: Instant) -> Duration {
+        let Some(g) = self.groups.get(&project) else { return Duration::ZERO };
+        let youngest = g.running.iter().map(|(_, at)| now.duration_since(*at).as_secs_f64()).reduce(f64::min);
+        let usual = g.usual.unwrap_or(0.0).max(youngest.unwrap_or(0.0));
+        Duration::from_secs_f64(usual / g.running.len().max(1) as f64)
     }
 
     /// Applies changed limits to jobs that already wait.
@@ -169,7 +181,9 @@ impl<T> FairQueue<T> {
             && let Some(at) = g.running.iter().position(|(job, _)| *job == id)
         {
             let (_, started) = g.running.swap_remove(at);
-            g.charge(now.duration_since(started));
+            let ran = now.duration_since(started);
+            g.usual = Some(g.usual.map_or(ran.as_secs_f64(), |usual| 0.8 * usual + 0.2 * ran.as_secs_f64()));
+            g.charge(ran);
             g.charged = g.charged.min(self.clock + MAX_DEBT.as_secs_f64() / g.weight);
         }
         self.forget_idle();
@@ -417,5 +431,30 @@ mod tests {
         add(&mut q, c, &l, 6);
         assert_eq!(q.groups[&c].charged, q.clock);
         assert!(q.clock > 0.9);
+    }
+
+    #[test]
+    fn the_wait_for_room_follows_the_last_jobs() {
+        let (mut q, p, start) = (FairQueue::default(), Uuid::new_v4(), Instant::now());
+        let l = limits(2, 100, 1);
+        let secs = |s: u64| start + Duration::from_secs(s);
+        assert_eq!(q.wait_for_room(p, start), Duration::ZERO);
+        let ids: Vec<Uuid> = (0..6).map(|_| Uuid::new_v4()).collect();
+        for (i, id) in ids.iter().enumerate() {
+            assert!(q.reserve(p, &l));
+            q.push(p, *id, secs(3600), i as u32);
+        }
+        // Nothing has ended yet: as long as the youngest job runs already, for two at a time.
+        q.next(start, &HashSet::new());
+        q.next(start, &HashSet::new());
+        assert_eq!(q.wait_for_room(p, secs(8)), Duration::from_secs(4));
+        // Both took 20 seconds. The next two are expected to do the same.
+        q.finish(p, ids[0], secs(20));
+        q.finish(p, ids[1], secs(20));
+        q.next(secs(20), &HashSet::new());
+        q.next(secs(20), &HashSet::new());
+        assert_eq!(q.wait_for_room(p, secs(21)), Duration::from_secs(10));
+        // They take longer, so the estimate grows.
+        assert_eq!(q.wait_for_room(p, secs(80)), Duration::from_secs(30));
     }
 }
