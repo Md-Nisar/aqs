@@ -31,6 +31,8 @@ pub struct DatabaseConfig {
     /// URL of the service role, not of the schema owner.
     pub url: String,
     pub max_connections: u32,
+    /// How long a server waits for another one on the same database to end, before it gives up.
+    pub lock_wait_secs: u64,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -135,7 +137,7 @@ impl Default for ServerConfig {
 
 impl Default for DatabaseConfig {
     fn default() -> Self {
-        Self { url: String::new(), max_connections: 20 }
+        Self { url: String::new(), max_connections: 20, lock_wait_secs: 30 }
     }
 }
 

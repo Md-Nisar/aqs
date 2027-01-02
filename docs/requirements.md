@@ -68,7 +68,7 @@ Left out, as the review says: result cache, JSON as a source format, exports, ex
 
 - **For internal services only, for now.** That is the current scope; the isolation between projects stays as the review asks.
 - **Not for open sign-up.** A kernel exploit could leave the container. The review requires gVisor or microVMs and a penetration test first. The same holds if an internal service lets its own users write SQL and they are strangers.
-- **One server.** Upgrades and host failures mean downtime.
+- **One server.** Upgrades and host failures mean downtime. A second server on the same database refuses to start.
 - **HTTPS is not yet run against Let's Encrypt itself,** only against its test server. That needs a public domain.
 - **Not yet run against AWS S3 itself.** The AWS setup is tested against RustFS under the AWS host name, with TLS. `scripts/aws_test.py` runs the same test with an AWS account.
 - **No soak test longer than 6 hours.** A very slow leak would not show in the [measured run](operations.md#soak-test). Random SQL, damaged files and damaged messages are tested in CI, nightly with a new seed.

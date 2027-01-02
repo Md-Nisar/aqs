@@ -137,6 +137,11 @@ impl Process {
     pub fn pid(&self) -> u32 {
         self.0.id()
     }
+    /// The exit code, once it has ended by itself.
+    #[allow(dead_code, reason = "not every test binary uses it")]
+    pub fn ended(&mut self) -> Option<i32> {
+        self.0.try_wait().unwrap().and_then(|s| s.code())
+    }
     /// SIGTERM, then waits for the end.
     pub fn stop(mut self) {
         Command::new("kill").arg(self.pid().to_string()).status().unwrap();
@@ -350,6 +355,18 @@ impl Stack {
             .env("AQS_DATABASE__URL", &self.admin_db)
             .output()
             .unwrap()
+    }
+
+    /// Another server on the same database, with addresses and workers of its own.
+    #[allow(dead_code, reason = "not every test binary uses it")]
+    pub fn second_server(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_aqs"));
+        c.arg("server").env_remove("AQS_HTTPFS_EXTENSION").envs(self.envs.clone());
+        for listener in ["AQS_LISTEN", "AQS_INTERNAL_LISTEN"] {
+            c.env(listener, format!("127.0.0.1:{}", free_port()));
+        }
+        c.env("AQS_WORKER_SOCKET", self.dir.path().join("second.sock"));
+        c
     }
 
     pub fn add_worker(&mut self) {

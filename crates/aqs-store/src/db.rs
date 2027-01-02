@@ -1,6 +1,6 @@
 use aqs_core::{AqsError, ErrorCode};
 use sqlx::{
-    PgPool, Postgres, Transaction,
+    ConnectOptions, PgConnection, PgPool, Postgres, Transaction,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 use std::{str::FromStr, time::Duration};
@@ -89,6 +89,26 @@ pub enum Scope {
     System,
 }
 
+/// `aqs-serv` in ASCII. PostgreSQL keeps advisory locks apart for each database.
+const SERVER_LOCK: i64 = i64::from_be_bytes(*b"aqs-serv");
+
+/// For a connection outside the pool, which has such a limit itself. PostgreSQL may have stopped
+/// without closing it.
+async fn in_time<T>(f: impl Future<Output = StoreResult<T>>) -> StoreResult<T> {
+    tokio::time::timeout(Duration::from_secs(5), f).await.unwrap_or(Err(sqlx::Error::PoolTimedOut.into()))
+}
+
+/// Proof that no other server uses the database. PostgreSQL takes it back when the connection
+/// ends, so it needs a connection of its own that is never used for anything else.
+pub struct ServerLock(PgConnection);
+
+impl ServerLock {
+    /// Fails when the connection is gone, and the lock with it.
+    pub async fn check(&mut self) -> StoreResult<()> {
+        in_time(async { Ok(sqlx::query("SELECT 1").execute(&mut self.0).await.map(drop)?) }).await
+    }
+}
+
 #[derive(Clone)]
 pub struct Db {
     pool: PgPool,
@@ -105,6 +125,25 @@ impl Db {
             .connect_with(options)
             .await?;
         Ok(Self { pool })
+    }
+
+    /// `None` when another server has it.
+    pub async fn lock_for_server(&self) -> StoreResult<Option<ServerLock>> {
+        // When the host of a server dies, nothing closes its connection. PostgreSQL then notices
+        // after 25 seconds, and not after hours, and another server can take over.
+        let options = (*self.pool.connect_options()).clone().application_name("aqs-server-lock").options([
+            ("tcp_keepalives_idle", "10"),
+            ("tcp_keepalives_interval", "5"),
+            ("tcp_keepalives_count", "3"),
+            ("idle_session_timeout", "0"),
+        ]);
+        in_time(async {
+            let mut conn = options.connect().await?;
+            let lock = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)").bind(SERVER_LOCK);
+            let locked: bool = lock.fetch_one(&mut conn).await?;
+            Ok(locked.then_some(ServerLock(conn)))
+        })
+        .await
     }
 
     /// Refuses roles that would silently switch row-level security off.

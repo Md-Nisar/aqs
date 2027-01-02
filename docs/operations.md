@@ -19,6 +19,7 @@ The server reads a TOML file (`--config` or `AQS_CONFIG`), then environment vari
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `AQS_DATABASE__URL` | required | The service role. The server refuses a role that bypasses row-level security, such as a superuser |
+| `AQS_DATABASE__LOCK_WAIT_SECS` | 30 | [Only one server](#only-one-server) may use a database. How long a new one waits for the end of the one before |
 | `AQS_STORAGE__BUCKET`, `__REGION`, `__ENDPOINT` | bucket required | Leave the endpoint empty for AWS |
 | `AQS_STORAGE__ACCESS_KEY_ID`, `__SECRET_ACCESS_KEY` | instance role | Needs get, put, delete and list on the bucket |
 | `AQS_STORAGE__WORKER_ENDPOINT` | same endpoint | If workers reach the store under another name |
@@ -41,6 +42,15 @@ The server reads a TOML file (`--config` or `AQS_CONFIG`), then environment vari
 | `AQS_LOG` | `info` | Log filter; logs are JSON |
 
 Workers read `AQS_WORKER__MEMORY_MB`, `__THREADS`, `__SPILL_MB`, `__SPILL_DIR`, `__SOCKET`, `__HTTP_PROXY`, `__REQUIRE_SANDBOX` and `__REQUIRE_LANDLOCK`. **`MEMORY_MB` must equal the container's memory limit;** DuckDB gets 60% of it. All others are in `crates/aqs-server/src/config.rs` and `crates/aqs-worker/src/config.rs`.
+
+### Only one server
+
+Limits, places and the queue are in the memory of the server, and at its start it takes over all queries that run. So it holds a lock in PostgreSQL (`pg_advisory_lock`) for as long as it runs:
+
+- A second server on the same database waits for 30 seconds and then ends with `another AQS server uses this database`. Stop the old one before you start the new one; rolling updates do not work.
+- When the host of a server dies, PostgreSQL gives the lock back after about 25 seconds.
+- A server that loses its connection takes the lock again. If another one was faster, it ends at once.
+- The lock belongs to a session. Connect to PostgreSQL directly, or through a pooler in session mode, not in transaction mode. It is one connection more than `AQS_DATABASE__MAX_CONNECTIONS`.
 
 ### Unknown keys
 
@@ -226,6 +236,7 @@ GitHub mails a failed nightly run to whoever last changed the schedule in `ci.ym
 | --- | --- |
 | `503` on every request | PostgreSQL is down. Running queries save their state when it is back within a minute |
 | Queries fail with `STORAGE_UNAVAILABLE` | Check the store and `/readyz`. Clients can retry |
+| The server ends with `another AQS server uses this database` | Another one runs, maybe on another host: [only one may](#only-one-server). `SELECT client_addr FROM pg_stat_activity WHERE application_name = 'aqs-server-lock'` shows where |
 | `aqs_workers` is 0 | `docker compose logs worker`. "cannot connect" means the socket volume; "sandbox" means the kernel refuses seccomp or `no_new_privs` |
 | One project fills its queue | Lower `max_running` or `weight` with `PUT /v1/projects/{id}/limits`. It works at once |
 | A project gets `QUOTA_EXCEEDED` | See [Quotas](#quotas). A higher limit works at once |
