@@ -4,16 +4,15 @@ use crate::{
     config::ServerConfig,
     fair::FairQueue,
     pool::Pool,
+    rates::{Bucket, Rate},
     results::ResultReader,
     secrets::{Secrets, digest, key_prefix, same},
 };
 use aqs_core::{AqsError, ErrorCode, ProjectLimits};
 use aqs_store::{Db, Objects, Principal, StoreResult, identity::SecretRow, quotas::Stored, records::Usage};
-use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
 use metrics::{counter, gauge};
 use std::{
     collections::{HashMap, HashSet},
-    num::NonZeroU32,
     sync::{
         Arc, Mutex,
         atomic::{AtomicI64, AtomicU64, Ordering},
@@ -179,14 +178,17 @@ pub struct Live {
     pub finished: CancellationToken,
 }
 
-/// Requests per second, burst, and the limiter built from them.
-type Rate = (i32, i32, Arc<DefaultDirectRateLimiter>);
+/// Takes a request out of a bucket. No rate is below one per second, so one second is enough.
+fn take(bucket: &Mutex<Bucket>, rate: Rate, who: &'static str, message: &str) -> Result<(), AqsError> {
+    if lock_unpoisoned(bucket).take(rate, Instant::now()) {
+        return Ok(());
+    }
+    counter!("aqs_rate_limited_total", "who" => who).increment(1);
+    Err(AqsError::new(ErrorCode::RateLimited, message).retry_after(1))
+}
 
-fn check(limiter: &DefaultDirectRateLimiter, who: &'static str, message: &str) -> Result<(), AqsError> {
-    limiter.check().map_err(|_| {
-        counter!("aqs_rate_limited_total", "who" => who).increment(1);
-        AqsError::new(ErrorCode::RateLimited, message).retry_after(1)
-    })
+fn full(rate: Rate) -> Arc<Mutex<Bucket>> {
+    Arc::new(Mutex::new(Bucket::full(rate, Instant::now())))
 }
 
 pub struct AppState {
@@ -221,12 +223,12 @@ pub struct AppState {
     prefixes: moka::future::Cache<Uuid, Arc<str>>,
     /// Adding this up for every query would take too long.
     stored: moka::future::Cache<Uuid, Arc<Look>>,
-    rates: moka::sync::Cache<Uuid, Rate>,
+    rates: moka::sync::Cache<Uuid, Arc<Mutex<Bucket>>>,
     /// Prefixes of keys that were in the database when they were last looked up.
     known_keys: moka::sync::Cache<String, ()>,
     /// Lookups of all other keys: how many at once, and how often for each address.
     stranger_lookups: Semaphore,
-    strangers: moka::sync::Cache<String, Arc<DefaultDirectRateLimiter>>,
+    strangers: moka::sync::Cache<String, Arc<Mutex<Bucket>>>,
 }
 
 pub type App = Arc<AppState>;
@@ -293,8 +295,9 @@ impl AppState {
                 let _place = if self.known_keys.get(prefix).is_some() {
                     None
                 } else {
-                    let limiter = self.strangers.get_with_by_ref(addr, || new_limiter(STRANGER_RATE, STRANGER_BURST));
-                    check(&limiter, "stranger", "too many requests with unknown API keys")?;
+                    let rate = Rate::new(STRANGER_RATE, STRANGER_BURST);
+                    let bucket = self.strangers.get_with_by_ref(addr, || full(rate));
+                    take(&bucket, rate, "stranger", "too many requests with unknown API keys")?;
                     Some(self.stranger_lookups.acquire().await.map_err(|_| AqsError::internal())?)
                 };
                 let before = self.revocations.load(Ordering::SeqCst);
@@ -403,19 +406,16 @@ impl AppState {
     /// Per-project request rate. Keyed by project, not by address.
     pub async fn check_rate(&self, project: Uuid) -> Result<(), AqsError> {
         let l = self.limits(project).await?;
-        let key = (l.requests_per_second, l.request_burst);
-        // One step, so that requests arriving together share one limiter.
-        let new = || (key.0, key.1, new_limiter(key.0, key.1));
-        let (_, _, limiter) = self.rates.entry(project).or_insert_with_if(new, |r| (r.0, r.1) != key).into_value();
-        check(&limiter, "project", "too many requests for this project")
+        let rate = Rate::new(l.requests_per_second, l.request_burst);
+        take(&self.rates.get_with(project, || full(rate)), rate, "project", "too many requests for this project")
     }
 
     /// Organization keys have no project, and so no limits that could be changed. The highest
     /// rate that the operator allows holds for them too.
     pub fn check_org_rate(&self, org: Uuid) -> Result<(), AqsError> {
         let l = ProjectLimits::default().capped(&self.cfg.max_limits);
-        let new = || (l.requests_per_second, l.request_burst, new_limiter(l.requests_per_second, l.request_burst));
-        check(&self.rates.get_with(org, new).2, "organization", "too many requests for this organization")
+        let rate = Rate::new(l.requests_per_second, l.request_burst);
+        take(&self.rates.get_with(org, || full(rate)), rate, "organization", "too many requests for this organization")
     }
 
     pub fn queue_gauge(&self) {
@@ -488,11 +488,6 @@ pub fn next_month(now: time::OffsetDateTime) -> time::OffsetDateTime {
 fn quota_exceeded(what: &'static str, e: AqsError) -> AqsError {
     counter!("aqs_quota_rejections_total", "what" => what).increment(1);
     e
-}
-
-fn new_limiter(per_second: i32, burst: i32) -> Arc<DefaultDirectRateLimiter> {
-    let n = |v: i32| NonZeroU32::new(v.max(1) as u32).expect("at least 1");
-    Arc::new(RateLimiter::direct(Quota::per_second(n(per_second)).allow_burst(n(burst))))
 }
 
 /// Repeats a store operation while its dependency is down, for a limited time.

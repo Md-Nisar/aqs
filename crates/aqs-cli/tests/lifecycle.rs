@@ -583,6 +583,22 @@ async fn log_messages_name_the_request() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn changing_the_request_rate_adds_no_requests() {
+    let s = Stack::start(0).await;
+    let a = s.project("a").await;
+    let started = Instant::now();
+    let mut ok = 0;
+    for i in 0..10 {
+        // Each change is a new limit. A burst of 20 has room for all 30 requests only in parts.
+        s.set_limits(&a, json!({ "requests_per_second": 1, "request_burst": 20 + i % 2 })).await;
+        let answers = futures_util::future::join_all((0..30).map(|_| a.get("/v1/limits"))).await;
+        ok += answers.iter().filter(|r| r.status == 200).count();
+    }
+    let most = 21 + started.elapsed().as_secs() as usize + 1;
+    assert!((20..=most).contains(&ok), "{ok} requests, at most {most} allowed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn storage_quota_holds_and_keeps_data_readable() {
     let mut s = Stack::start(2).await;
     let (a, b) = (s.project("a").await, s.project("b").await);

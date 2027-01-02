@@ -10,6 +10,7 @@ mod ingest;
 mod json;
 mod paced;
 mod pool;
+mod rates;
 mod results;
 mod scheduler;
 pub mod secrets;
