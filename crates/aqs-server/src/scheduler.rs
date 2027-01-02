@@ -360,6 +360,7 @@ async fn finish(
     if !done {
         return Err((AqsError::internal(), true));
     }
+    app.count_result(project, result.byte_count).await;
     observe_end(QueryState::Succeeded, None);
     let s = &out.stats;
     counter!("aqs_bytes_scanned_total").increment(s.bytes_scanned);

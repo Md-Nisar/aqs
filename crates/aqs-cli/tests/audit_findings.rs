@@ -242,17 +242,17 @@ async fn aud_06_sql_text_counts_against_the_storage_quota() {
 
 /// A finished query whose text counts with this size.
 async fn leave_text(s: &Stack, a: &Api, bytes: i64) -> String {
-    let id = s
-        .sql::<String>(&format!(
-            "INSERT INTO queries (id, created_at, project_id, api_key_id, state, sql_encrypted, sql_bytes,
-               sql_fingerprint, timeout_ms, max_result_bytes, deadline, finished_at)
-             SELECT ('{}')::uuid, date_trunc('milliseconds', now()), '{1}', (SELECT id FROM api_keys WHERE project_id = '{1}'),
-               'SUCCEEDED', 'x', {bytes}, '', 1, 1, now(), now() RETURNING id::text",
-            uuid::Uuid::new_v4(),
-            a.project
-        ))
-        .await;
-    id[0].clone()
+    let id = aqs_core::id::new_id();
+    let ms = aqs_core::id::created_at(id).unwrap().unix_timestamp_nanos() / 1_000_000;
+    s.execute(&format!(
+        "INSERT INTO queries (id, created_at, project_id, api_key_id, state, sql_encrypted, sql_bytes,
+           sql_fingerprint, timeout_ms, max_result_bytes, deadline, finished_at)
+         SELECT '{id}', timestamptz 'epoch' + {ms} * interval '1 ms', '{0}', (SELECT id FROM api_keys WHERE project_id = '{0}'),
+           'SUCCEEDED', 'x', {bytes}, '', 1, 1, now(), now()",
+        a.project
+    ))
+    .await;
+    id.to_string()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -280,6 +280,44 @@ async fn aud_06_short_sql_has_a_limit_too_when_the_storage_is_full() {
     s.execute(&format!("DELETE FROM queries WHERE project_id = '{}' AND sql_bytes > 1000000", a.project)).await;
     let until = Instant::now() + Duration::from_secs(15);
     while a.post("/v1/queries", json!({ "sql": sql })).await.status != 202 {
+        assert!(Instant::now() < until, "still full");
+        sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn aud_06_small_results_have_a_limit_too_when_the_storage_is_full() {
+    let s = Stack::start(1).await;
+    let a = s.project("a").await;
+    s.set_limits(&a, json!({ "max_stored_bytes": 1_000_000 })).await;
+    // All but 100 KB of the 256 MB for results beyond the quota is taken.
+    let old = leave_text(&s, &a, 1).await;
+    s.execute(&format!(
+        "INSERT INTO query_results (query_id, query_created_at, project_id, schema, row_count, byte_count, segment_count,
+           inline_data, expires_at)
+         SELECT id, created_at, project_id, '[]', 0, {}, 0, '', now() + interval '1 day' FROM queries WHERE id = '{old}'",
+        1_000_000 + (256 << 20) - 100_000
+    ))
+    .await;
+    // Each leaves about 470 KB, which cannot be compressed.
+    let sql = |i: usize| format!("SELECT md5((range + {i}000000)::VARCHAR) AS x FROM range(24000)");
+    a.query("SELECT 1").await;
+    let mut ok = 0;
+    for i in 1..=10 {
+        let v = a.query(&sql(i)).await;
+        if v["state"] == "SUCCEEDED" {
+            ok += 1;
+        } else {
+            assert_eq!(v["error"]["code"], "QUOTA_EXCEEDED", "{v}");
+        }
+    }
+    println!("AUD-06: storage full, room for 1 result: {ok} of 10 saved");
+    assert_eq!(ok, 1);
+
+    // Space comes back with the results.
+    a.delete(&format!("/v1/queries/{old}")).await.ok(204);
+    let until = Instant::now() + Duration::from_secs(15);
+    while a.query(&sql(0)).await["state"] != "SUCCEEDED" {
         assert!(Instant::now() < until, "still full");
         sleep(Duration::from_millis(500)).await;
     }
