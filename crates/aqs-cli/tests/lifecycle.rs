@@ -595,7 +595,39 @@ async fn changing_the_request_rate_adds_no_requests() {
         ok += answers.iter().filter(|r| r.status == 200).count();
     }
     let most = 21 + started.elapsed().as_secs() as usize + 1;
-    assert!((20..=most).contains(&ok), "{ok} requests, at most {most} allowed");
+    assert!((16..=most).contains(&ok), "{ok} requests, at most {most} allowed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_key_does_not_lock_out_the_others() {
+    let s = Stack::start(0).await;
+    let a = s.project("a").await;
+    s.set_limits(&a, json!({ "requests_per_second": 1, "request_burst": 50 })).await;
+    let (busy, busy_id) = a.new_key("reader").await;
+    let (quiet, _) = a.new_key("reader").await;
+    let many = async |k: &Api, n: usize| {
+        let answers = futures_util::future::join_all((0..n).map(|_| k.get("/v1/limits"))).await;
+        answers.iter().filter(|r| r.status == 200).count()
+    };
+    let got = many(&busy, 200).await;
+    assert!((30..=45).contains(&got), "{got} of a burst of 50");
+    for _ in 0..3 {
+        quiet.get("/v1/limits").await.ok(200);
+    }
+
+    // Together they use up the limit. Only the management of keys still works.
+    many(&quiet, 50).await;
+    many(&a, 50).await;
+    a.get("/v1/limits").await.fails(429, "RATE_LIMITED");
+    busy.get("/v1/keys").await.fails(429, "RATE_LIMITED");
+    let keys = a.get("/v1/keys").await.ok(200);
+    assert!(keys["keys"].as_array().unwrap().iter().any(|k| k["id"] == busy_id.as_str()), "{keys}");
+    a.delete(&format!("/v1/keys/{busy_id}")).await.ok(204);
+    busy.get("/v1/limits").await.fails(401, "UNAUTHENTICATED");
+    // That room has an end too.
+    let answers = futures_util::future::join_all((0..60).map(|_| a.get("/v1/keys"))).await;
+    let managed = answers.iter().filter(|r| r.status == 200).count();
+    assert!((10..=30).contains(&managed), "{managed}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

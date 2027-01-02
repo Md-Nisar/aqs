@@ -20,6 +20,16 @@ impl Rate {
     pub fn new(per_second: i32, burst: i32) -> Self {
         Self { per_second: per_second.max(1).into(), burst: burst.max(1).into() }
     }
+
+    /// The part of a limit that one member of a group always has, when few others are busy.
+    fn part(self) -> Self {
+        Self { per_second: self.per_second / 5.0, burst: (self.burst / 5.0).max(1.0) }
+    }
+
+    /// What those who have used up their part leave to others. Nothing when the burst is 1.
+    fn reserve(self) -> f64 {
+        (self.burst / 5.0).ceil().min(self.burst - 1.0)
+    }
 }
 
 /// Each request takes one token. They come back at the rate, up to the burst.
@@ -51,9 +61,14 @@ impl Bucket {
         self.tokens + passed * self.rate.per_second >= self.rate.burst
     }
 
-    fn take(&mut self, rate: Rate, now: Instant) -> bool {
+    /// Whether it has a token and `reserve` more.
+    fn has(&mut self, reserve: f64, rate: Rate, now: Instant) -> bool {
         self.refill(rate, now);
-        let ok = self.tokens >= 1.0;
+        self.tokens >= 1.0 + reserve
+    }
+
+    fn take(&mut self, rate: Rate, now: Instant) -> bool {
+        let ok = self.has(0.0, rate, now);
         if ok {
             self.tokens -= 1.0;
         }
@@ -104,8 +119,38 @@ impl<K: Hash + Eq> Rates<K> {
         Q: Hash + Eq + ToOwned<Owned = K> + ?Sized,
     {
         let mut b = lock_unpoisoned(&self.buckets);
-        if let Some(bucket) = b.all.get_mut(key) {
-            return bucket.take(rate, now);
+        let (bucket, rate) = self.bucket(&mut b, key, rate, now);
+        bucket.take(rate, now)
+    }
+
+    /// The same for a member of a group that shares the limit `rate`. Each member has a fifth
+    /// of it to itself. Beyond that it can have all that others leave, but for a reserve, so
+    /// that a busy member does not lock the others out.
+    pub fn take_part<Q>(&self, group: &Q, member: &Q, rate: Rate, now: Instant) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ToOwned<Owned = K> + ?Sized,
+    {
+        let mut b = lock_unpoisoned(&self.buckets);
+        let part = rate.part();
+        let (bucket, part) = self.bucket(&mut b, member, part, now);
+        let within = bucket.has(0.0, part, now);
+        let (bucket, rate) = self.bucket(&mut b, group, rate, now);
+        let ok = bucket.has(if within { 0.0 } else { rate.reserve() }, rate, now) && bucket.take(rate, now);
+        if ok && within {
+            self.bucket(&mut b, member, part, now).0.take(part, now);
+        }
+        ok
+    }
+
+    /// The bucket of `key`, and the rate that holds for it.
+    fn bucket<'a, Q>(&self, b: &'a mut Buckets<K>, key: &Q, rate: Rate, now: Instant) -> (&'a mut Bucket, Rate)
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ToOwned<Owned = K> + ?Sized,
+    {
+        if b.all.contains_key(key) {
+            return (b.all.get_mut(key).expect("it was there"), rate);
         }
         // Looking at all of them takes a while, so not for every request when none are full.
         if b.all.len() >= b.sweep_at && b.sweep_after.is_none_or(|t| now >= t) {
@@ -114,9 +159,9 @@ impl<K: Hash + Eq> Rates<K> {
             b.sweep_after = Some(now + Duration::from_secs(1));
         }
         if let Some(others) = self.others.filter(|_| b.all.len() >= self.max) {
-            return b.others.get_or_insert_with(|| Bucket::full(others, now)).take(others, now);
+            return (b.others.get_or_insert_with(|| Bucket::full(others, now)), others);
         }
-        b.all.entry(key.to_owned()).or_insert_with(|| Bucket::full(rate, now)).take(rate, now)
+        (b.all.entry(key.to_owned()).or_insert_with(|| Bucket::full(rate, now)), rate)
     }
 }
 
@@ -164,6 +209,26 @@ mod tests {
         assert!(take(50_000, later) && take(50_000, later) && !take(50_000, later));
         assert_eq!(lock_unpoisoned(&rates.buckets).all.len(), 2);
         assert!(take(7, later) && !take(7, later));
+    }
+
+    #[test]
+    fn a_busy_member_leaves_room_for_others_and_can_use_the_whole_rate() {
+        let (rate, start) = (Rate::new(50, 100), Instant::now());
+        let rates = Rates::<u32>::unbounded();
+        let take = |key: u32, at: Instant| rates.take_part(&0, &key, rate, at);
+        assert_eq!((0..500).filter(|_| take(1, start)).count(), 80);
+        // Alone, it then gets the whole rate: 100 tries each second, for 20 seconds.
+        let busy = (1..=2000).filter(|i| take(1, start + Duration::from_millis(10 * i))).count();
+        assert!((995..=1001).contains(&busy), "{busy}");
+        // Another one that sends less than a fifth of the limit never notices.
+        for i in 2000..4000 {
+            let at = start + Duration::from_millis(10 * i);
+            (0..3).for_each(|_| _ = take(1, at));
+            assert!(i % 12 != 0 || take(2, at), "{i}");
+        }
+        // With a burst of 1 there is nothing to leave.
+        let small = Rate::new(1, 1);
+        assert!(rates.take_part(&10, &11, small, start) && !rates.take_part(&10, &11, small, start));
     }
 
     #[test]

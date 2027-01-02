@@ -344,8 +344,11 @@ async fn authenticate(State(app): State<App>, mut req: Request, next: Next) -> A
     })?;
     let _ = ids.who.set(principal.clone());
     match principal.project_id {
-        Some(project) => app.check_rate(project).await?,
-        None => app.check_org_rate(principal.org_id)?,
+        Some(project) => {
+            let route = req.extensions().get::<MatchedPath>().map_or("", MatchedPath::as_str);
+            app.check_rate(project, &principal, route.starts_with("/v1/keys")).await?
+        }
+        None => app.check_org_rate(principal.org_id, principal.key_id)?,
     }
     if req.uri().path().contains("%00") {
         return Err(AqsError::invalid("the path must not contain NUL characters").into());
