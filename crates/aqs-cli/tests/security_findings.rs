@@ -372,6 +372,47 @@ async fn sec_07_the_operator_can_force_quotas_and_weights() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn sec_06_one_ipv6_network_has_one_limit_for_wrong_keys() {
+    let s = Stack::with(0, &[("AQS_TRUST_FORWARDED_FOR", "true")]).await;
+    let client = s.org.http.clone();
+    let ask = async |from: String, key: usize| {
+        let key = format!("aqs_{key:012x}_{}", "A".repeat(43));
+        let r = client.get(format!("{}/v1/queries", s.base)).header("x-forwarded-for", from).bearer_auth(key);
+        r.send().await.unwrap().status().as_u16()
+    };
+    let started = Instant::now();
+    let answers = futures_util::future::join_all((0..400).map(|i| ask(format!("2001:db8:0:1::{i:x}"), i))).await;
+    let looked_up = answers.iter().filter(|s| **s == 401).count();
+    let allowed = 101 + 10 * started.elapsed().as_secs() as usize + 10;
+    println!("SEC-06: 400 wrong keys from 400 addresses of one network: {looked_up} looked up, {allowed} allowed");
+    assert!((100..=allowed).contains(&looked_up) && answers.iter().all(|s| matches!(s, 401 | 429)));
+    assert_eq!(ask("2001:db8:0:2::1".into(), 1000).await, 401, "another network");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sec_06_unknown_keys_do_not_wait_without_limit() {
+    let s = Stack::start(0).await;
+    let client = s.org.http.clone();
+    s.org.get("/v1/projects").await.ok(200);
+    // While the table is locked, lookups do not end.
+    let admin = s.execute("DO $$ BEGIN LOCK TABLE api_key_secrets; PERFORM pg_sleep(9); END $$");
+    let strangers = async {
+        sleep(Duration::from_secs(1)).await;
+        futures_util::future::join_all((0..12).map(async |i| {
+            let (key, started) = (format!("aqs_{i:012x}_{}", "A".repeat(43)), Instant::now());
+            let r = client.get(format!("{}/v1/queries", s.base)).bearer_auth(key).send().await.unwrap();
+            (r.status().as_u16(), r.headers().contains_key("retry-after"), started.elapsed())
+        }))
+        .await
+    };
+    let ((), answers) = tokio::join!(admin, strangers);
+    println!("SEC-06: 12 unknown keys while lookups hang: {answers:?}");
+    let refused: Vec<_> = answers.iter().filter(|a| a.0 == 503).collect();
+    assert_eq!(refused.len(), 8, "all but those with the 4 places");
+    assert!(refused.iter().all(|a| a.1 && (4..7).contains(&a.2.as_secs())));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn sec_07_the_highest_request_rate_holds_for_organization_keys() {
     let settings = [("AQS_MAX_LIMITS__REQUESTS_PER_SECOND", "1"), ("AQS_MAX_LIMITS__REQUEST_BURST", "5")];
     let s = Stack::with(0, &settings).await;

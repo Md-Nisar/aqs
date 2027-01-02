@@ -25,7 +25,7 @@ The server reads a TOML file (`--config` or `AQS_CONFIG`), then environment vari
 | `AQS_SECRETS__MASTER_KEY` | required | 64 hex digits |
 | `AQS_LISTEN` | `0.0.0.0:8080` | The API. [Put HTTPS in front](#https) |
 | `AQS_INTERNAL_LISTEN` | `127.0.0.1:9090` | `/metrics`, `/readyz`. Never expose it |
-| `AQS_TRUST_FORWARDED_FOR` | `false` | Set to `true` only behind your own proxy, so that the audit log has client addresses |
+| `AQS_TRUST_FORWARDED_FOR` | `false` | Set to `true` only behind your own proxy. It decides which address the audit log shows, and whom the [limit for unknown keys](#unknown-keys) applies to |
 | `AQS_RESULTS__TTL_SECS` | 86400 | Life of results |
 | `AQS_RETENTION__SQL_TEXT_SECS` | 2592000 | Life of encrypted SQL text |
 | `AQS_RETENTION__REPLACED_VERSIONS_SECS` | 604800 | How long a replaced dataset version can be restored before its files are deleted. At least `AQS_RETENTION__DATASET_GRACE_SECS` (2 hours) applies, because queries may still read them. To keep them for good, set 3153600000 (100 years) |
@@ -41,6 +41,14 @@ The server reads a TOML file (`--config` or `AQS_CONFIG`), then environment vari
 | `AQS_LOG` | `info` | Log filter; logs are JSON |
 
 Workers read `AQS_WORKER__MEMORY_MB`, `__THREADS`, `__SPILL_MB`, `__SPILL_DIR`, `__SOCKET`, `__HTTP_PROXY`, `__REQUIRE_SANDBOX` and `__REQUIRE_LANDLOCK`. **`MEMORY_MB` must equal the container's memory limit;** DuckDB gets 60% of it. All others are in `crates/aqs-server/src/config.rs` and `crates/aqs-worker/src/config.rs`.
+
+### Unknown keys
+
+Requests with keys that the server does not know are limited for each client: 10 per second, with a burst of 100. A client is an IPv4 address or an IPv6 network (/64). A key that was good since the start of the server does not count.
+
+- **Behind a proxy, set `AQS_TRUST_FORWARDED_FOR=true`.** Otherwise all clients have the address of the proxy and share one limit, so one of them can keep the first requests of the others out.
+- **Without a proxy, leave it at `false`.** Otherwise a client can name another address in each request, and the limit does not hold.
+- The server looks up 4 unknown keys at a time. A request that waits longer than 5 seconds for that gets `503` with `Retry-After`.
 
 ### The most an organization may set
 
